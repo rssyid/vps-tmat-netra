@@ -15,10 +15,19 @@ ROOT = Path(__file__).resolve().parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from serve import muat_stasiun, open_db, teks_info, teks_ringkasan  # noqa: E402
+from aturan import (  # noqa: E402
+    muat_aturan,
+    muat_env,
+    muat_stasiun,
+    open_db,
+    teks_info,
+    teks_ringkasan,
+)
 
 
 def main() -> int:
+    muat_env()
+    aturan = muat_aturan()
     pilihan = sys.argv[1] if len(sys.argv) > 1 else ""
     if pilihan not in ("ringkasan", "info"):
         print("Pilihan tidak dikenal: " + pilihan, file=sys.stderr)
@@ -30,7 +39,11 @@ def main() -> int:
     conn = open_db(db)
     try:
         if pilihan == "ringkasan":
-            print(teks_ringkasan(conn, muat_stasiun(conn), datetime.now(timezone.utc)))
+            print(
+                teks_ringkasan(
+                    conn, muat_stasiun(conn), datetime.now(timezone.utc), aturan
+                )
+            )
         else:
             print(teks_info(conn))
     finally:

@@ -1,26 +1,30 @@
 # TMAT Monitor
 
-Dashboard arsip tinggi muka air tanah (TMAT) per jam untuk 57 alat di perkebunan KPN Plantations (Riau dan Kalimantan Barat). Data diambil dari Grafana Netra360, disimpan ke SQLite, lalu ditampilkan sebagai halaman web ringan tanpa build step dan dikirim sebagai laporan WhatsApp terjadwal.
+Dashboard arsip tinggi muka air tanah (TMAT) per jam untuk 57 alat di perkebunan KPN Plantations (Riau dan Kalimantan Barat). Data diambil dari Grafana Netra360, disimpan ke SQLite, lalu ditampilkan sebagai aplikasi web ringan tanpa build step dan dikirim sebagai laporan WhatsApp terjadwal.
 
 ## Isi
 
-- `serve.py` — dashboard web (Python standar, `ThreadingHTTPServer`) dan pembentuk teks WhatsApp.
-- `archive_hourly.py` — ambil data per jam dari Grafana, simpan ke `data/tmat.db`.
-- `ekspor.py` — unduh data Excel dari dashboard.
-- `wa_harian.py` — cetak teks WhatsApp (gabungan, atau per kategori dan PT).
-- `wa_menu.py` — teks menu WhatsApp (`ringkasan`, `info`).
-- `kirim_wa.sh` — kirim pesan WhatsApp lewat Hermes, dipanggil cron 07.15 dan 16.15 WIB.
-- `src/netra_client.py`, `src/parser.py` — klien Grafana dan parser data.
-- `assets/` — font dan grafik.
-- `tests/` — tes unit.
-- `PRODUCT.md`, `DESIGN.md` — catatan produk dan desain.
-- `contoh/tmat.db` — database contoh untuk mencoba dashboard.
+- `aturan.py` - satu sumber kebenaran ambang batas (`.env`), helper waktu WIB, pemisahan `masalah_alat` vs `indikator_perhatian`, pembuka SQLite baca-saja, dan pembentuk teks WhatsApp serta ringkasan menu.
+- `serve.py` - dashboard web bergaya CargoRix (Python standar, `ThreadingHTTPServer`, mode terang dan gelap) serta API JSON (`/api/matriks.json`, `/api/stasiun/<imei>.json`).
+- `archive_hourly.py` - ambil data per jam dari Grafana, simpan ke `data/tmat.db`.
+- `ekspor.py` - unduh data Excel dari dashboard.
+- `wa_harian.py` - cetak teks WhatsApp (gabungan, `daftar`, atau per kategori dan PT) memakai `aturan.py`.
+- `wa_menu.py` - teks menu WhatsApp (`ringkasan`, `info`) memakai `aturan.py`.
+- `kirim_wa.sh` - kirim pesan WhatsApp lewat Hermes, dipanggil cron 07.15 dan 16.15 WIB.
+- `src/netra_client.py`, `src/parser.py` - klien Grafana dan parser data.
+- `assets/app.css` - sistem desain CargoRix (mode terang default dan mode gelap `[data-theme="dark"]`).
+- `assets/dashboard.js` - sidebar, ganti tema, Command Palette (`Ctrl+K`), filter/urut instan, tooltip matriks, laci detail cepat 3 hari, modal pratinjau WhatsApp, dan muat ulang JSON.
+- `assets/grafik.js` - grafik SVG 3 tab (`TMAT & hujan`, `Baterai`, `Jaringan`), ekspor PNG 2x sesuai tema, serta pengurutan dan paginasi tabel jam.
+- `assets/fonts/` - font lokal `Mona Sans` dan `JetBrains Mono`.
+- `tests/` - tes unit (`test_archive.py`, `test_aturan.py`, `test_serve.py`).
+- `PRODUCT.md`, `DESIGN.md` - catatan produk dan sistem desain.
+- `contoh/tmat.db` - database contoh untuk mencoba dashboard.
 
 ## Coba dengan database contoh
 
 `contoh/tmat.db` berisi 500 baris `reading` terbaru, 57 stasiun, dan 79 baris `run`. Ini salinan data asli 26 Desember 2026 tanpa perubahan.
 
-Tanggal tidak digeser. Kalau dibuka beberapa hari kemudian, semua alat akan terbaca "Tidak kirim" karena dibandingkan dengan jam sekarang. Tampilan dan grafik tetap berfungsi.
+Tanggal tidak digeser. Kalau dibuka beberapa hari kemudian, status pengiriman alat akan berubah mengikuti selisih terhadap jam sekarang. Tampilan, API, dan grafik tetap berfungsi.
 
 ```bash
 python3 -m venv .venv
@@ -28,13 +32,23 @@ python3 -m venv .venv
 .venv/bin/python serve.py --port 3002 --db contoh/tmat.db
 ```
 
-Buka http://localhost:3002.
+Buka `http://localhost:3002`.
 
-Teks WhatsApp dari database contoh:
+Teks WhatsApp dan ringkasan dari database contoh:
 
 ```bash
 TMAT_DB=contoh/tmat.db .venv/bin/python wa_harian.py
+TMAT_DB=contoh/tmat.db .venv/bin/python wa_harian.py daftar
+TMAT_DB=contoh/tmat.db .venv/bin/python wa_menu.py ringkasan
 ```
+
+## Endpoint web dan JSON
+
+- `GET /` - dashboard utama (ringkasan interaktif, `Perlu dicek`, matriks 24 jam).
+- `GET /stasiun/<imei>` - detail stasiun, grafik 3 tab, dan tabel jam.
+- `GET /api/matriks.json` - payload JSON lengkap untuk dasbor dan paket WhatsApp (`Cache-Control: no-store`, gzip opsional).
+- `GET /api/stasiun/<imei>.json?hari=3` (atau `?dari=&sampai=`) - deret waktu 10 kolom untuk laci ringkas dan integrasi.
+- `GET /unduh/matriks.xlsx` dan `GET /unduh/stasiun/<imei>.xlsx` - ekspor Excel.
 
 ## Jalankan dengan data asli
 
@@ -60,14 +74,37 @@ Contoh cron:
 WA_DRY=1 bash kirim_wa.sh
 ```
 
-## Ambang status
+## Ambang status dan variabel lingkungan
 
-- Pengiriman: Aktif (`<= 3 jam`), Terlambat (`3` sampai `24 jam`), Tidak kirim (`> 24 jam`), Tidak ada data.
-- Baterai: Lemah (`<= 30%`), Waspada (`31` sampai `50%`), Normal (`> 50%`).
-- Jaringan: Baik (`< 150 ms`), Waspada (`150` sampai `500 ms`), Lemah (`> 500 ms`).
+Seluruh ambang batas dikelola di `aturan.py` dan dapat disesuaikan lewat `.env`:
+
+| Variabel | Default | Arti |
+| --- | --- | --- |
+| `ACTIVE_MAX_HOURS` | `3` | `Aktif` jika umur data `<=` nilai ini (jam) |
+| `LATE_MAX_HOURS` | `24` | `Terlambat` jika di atas `ACTIVE_MAX_HOURS` sampai `<=` nilai ini; di atas itu `Tidak kirim` |
+| `BATTERY_LOW_MAX` | `30` | `Baterai lemah` (`<=` nilai ini, masuk `Perlu dicek` dan WhatsApp) |
+| `BATTERY_WARN_MAX` | `50` | `Baterai waspada` (informasi di web saja) |
+| `RTT_GOOD_MAX` | `150` | `Baik` jika RTT `<` nilai ini (ms) |
+| `RTT_WARN_MAX` | `500` | `Waspada` sampai `<=` nilai ini; `Sinyal lemah` di atasnya (informasi di web saja) |
+| `TMAT_DRY_MAX` | `-40` | Zona `Kering` jika TMAT `<` nilai ini (cm) |
+| `TMAT_SHALLOW_MIN` | `-10` | Zona `Sangat dangkal` jika TMAT `>` nilai ini (cm) |
+
+Catatan: `Perlu dicek` di web, ringkasan bot, dan pesan WhatsApp hanya memuat gangguan pengiriman dan `Baterai lemah`. `Baterai waspada` serta `Sinyal lemah` tetap terlihat sebagai indikator perhatian dan filter di web.
+
+## Fitur interaktif
+
+- Sidebar dapat dilipat (desktop) atau menjadi laci geser (HP), lengkap dengan tombol ganti tema terang/gelap.
+- Command Palette global (`Ctrl+K` / `Cmd+K` / `/`) untuk lompat ke stasiun, PT, atau aksi.
+- Kartu distribusi bertumpuk yang bisa diklik sebagai filter cepat.
+- Pencarian, filter multi-kriteria, dan pengurutan instan tersinkron ke URL serta ekspor Excel.
+- Tooltip adaptif di setiap sel jam matriks 24 jam.
+- Laci detail cepat 3 hari dengan grafik mini SVG.
+- Modal pratinjau dan salin WhatsApp per kategori dan PT.
+- Penyegaran JSON langsung dan sakelar muat ulang otomatis 5 menit (mati secara default).
+- Grafik stasiun 3 tab (`TMAT & hujan`, `Baterai`, `Jaringan`) dengan zoom dan ekspor PNG 2x sesuai tema.
 
 ## Tes
 
 ```bash
-.venv/bin/python -m unittest discover -s tests
+.venv/bin/python -m unittest discover -s tests -v
 ```

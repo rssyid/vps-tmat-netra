@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Halaman arsip TMAT per jam. Baca SQLite, satu file, tanpa build.
+"""Halaman arsip TMAT per jam. Baca SQLite, SSR HTML + JSON API, tanpa build.
 
     python3 serve.py --port 3002 --host 0.0.0.0
 """
@@ -12,55 +12,200 @@ import html
 import json
 import sqlite3
 from datetime import datetime, timedelta, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import Any
 from urllib.parse import parse_qs, quote, urlparse
 
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-
+from aturan import (
+    BULAN,
+    BULAN_SINGKAT,
+    KATEGORI_TIDAK_UPLOAD,
+    NAMA_ZONA,
+    WIB,
+    AturanAmbang,
+    daftar_paket_wa,
+    daftar_perlu_dicek,
+    durasi,
+    indikator_perhatian,
+    kategori_masalah,
+    label_jam,
+    label_lengkap,
+    label_singkat,
+    label_tanggal,
+    label_tanggal_iso,
+    label_waktu,
+    masalah_alat,
+    muat_aturan,
+    muat_env,
+    muat_stasiun,
+    num,
+    open_db,
+    parse_hour,
+    sejak_masalah,
+    status_baterai,
+    status_pengiriman,
+    status_sinyal,
+    teks_info,
+    teks_ringkasan,
+    teks_whatsapp,
+    waktu_ringkas,
+    wib,
+    zona,
+)
 from ekspor import xlsx_matriks, xlsx_stasiun
+
+__all__ = [
+    "AREA",
+    "ASET",
+    "BULAN",
+    "BULAN_SINGKAT",
+    "DEFAULT_DB",
+    "KATEGORI_TIDAK_UPLOAD",
+    "NAMA_ZONA",
+    "NETRA_SINGLE",
+    "ROOT",
+    "WIB",
+    "AturanAmbang",
+    "Handler",
+    "build_matriks_payload",
+    "build_stasiun_payload",
+    "daftar_paket_wa",
+    "daftar_perlu_dicek",
+    "durasi",
+    "halaman_matriks",
+    "halaman_stasiun",
+    "indikator_perhatian",
+    "jam_terakhir",
+    "kategori_masalah",
+    "label_jam",
+    "label_lengkap",
+    "label_singkat",
+    "label_tanggal",
+    "label_tanggal_iso",
+    "label_waktu",
+    "masalah_alat",
+    "muat_aturan",
+    "muat_env",
+    "muat_stasiun",
+    "num",
+    "open_db",
+    "parse_hour",
+    "rentang_hari",
+    "sejak_masalah",
+    "status_baterai",
+    "status_pengiriman",
+    "status_sinyal",
+    "teks_info",
+    "teks_ringkasan",
+    "teks_whatsapp",
+    "waktu_ringkas",
+    "wib",
+    "zona",
+]
 
 ROOT = Path(__file__).resolve().parent
 DEFAULT_DB = ROOT / "data" / "tmat.db"
 ASET = ROOT / "assets"
-WIB = timezone(timedelta(hours=7))
-BULAN = [
-    "", "Januari", "Februari", "Maret", "April", "Mei", "Juni",
-    "Juli", "Agustus", "September", "Oktober", "November", "Desember",
-]
-BULAN_SINGKAT = [
-    "", "Jan", "Feb", "Mar", "Apr", "Mei", "Jun",
-    "Jul", "Agu", "Sep", "Okt", "Nov", "Des",
-]
 NETRA_SINGLE = (
     "https://datalab.netra360.id/d/tmat-kpn-single/tmat-single-view"
     "?orgId=19&var-station="
 )
 AREA = ["Kalbar", "Riau"]
 
-SCRIPT_WA = """<script>
-(function(){
-  var ta=document.getElementById('teks-wa');
-  var status=document.getElementById('status-wa');
-  var cadangan=document.getElementById('cadangan-wa');
-  function salin(){
-    if(!ta||!ta.value){return;}
-    ta.focus(); ta.select();
-    try{ ta.setSelectionRange(0, ta.value.length); }catch(e){}
-    var ok=false;
-    try{ ok=document.execCommand('copy'); }catch(e){ ok=false; }
-    if(ok){
-      status.textContent='Teks tersalin. Tempel langsung di WhatsApp.';
-      cadangan.hidden=true;
-    }else{
-      status.textContent='Salin otomatis ditolak browser. Salin teks dari kotak di bawah.';
-      cadangan.hidden=false; cadangan.open=true;
-    }
-  }
-  var b=document.getElementById('tombol-wa'); if(b){b.addEventListener('click', salin);}
-  var b2=document.getElementById('salin-ulang'); if(b2){b2.addEventListener('click', salin);}
-})();
-</script>"""
+ANTI_FOUC_HEAD = (
+    "<script>(function(){try{"
+    "var t=localStorage.getItem('tmat-theme');"
+    "document.documentElement.dataset.theme=t==='dark'?'dark':'light';"
+    "}catch(e){}})();</script>"
+)
+ANTI_FOUC_BODY = (
+    "<script>(function(){try{"
+    "if(window.innerWidth>960&&localStorage.getItem('tmat-sidebar')==='collapsed'){"
+    "document.body.classList.add('sidebar-collapsed');"
+    "}"
+    "}catch(e){}})();</script>"
+)
+FAVICON_DATA = (
+    "data:image/svg+xml,"
+    "%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E"
+    "%3Crect width='32' height='32' rx='8' fill='%239DE500'/%3E"
+    "%3Cg fill='none' stroke='%232B4408' stroke-width='2.4' "
+    "stroke-linecap='round' stroke-linejoin='round'%3E"
+    "%3Cpath d='M8 10h16'/%3E"
+    "%3Cpath d='M6 16c3-3.5 6.5-3.5 10 0s7 3.5 10 0'/%3E"
+    "%3Cpath d='M6 22c3-3.5 6.5-3.5 10 0s7 3.5 10 0'/%3E"
+    "%3C/g%3E%3C/svg%3E"
+)
 
+# Ikon SVG satu gaya garis (stroke 1.75, round cap/join)
+IKON_BRAND = (
+    '<svg class="ikon" viewBox="0 0 24 24" aria-hidden="true">'
+    '<path d="M3 12c2.5-3 5.5-3 8 0s5.5 3 10 0"/>'
+    '<path d="M3 17c2.5-3 5.5-3 8 0s5.5 3 10 0"/>'
+    '<path d="M6 7h12"/>'
+    "</svg>"
+)
+IKON_SIDEBAR = (
+    '<svg class="ikon" viewBox="0 0 24 24" aria-hidden="true">'
+    '<rect x="3" y="4" width="18" height="16" rx="2.5"/>'
+    '<path d="M9 4v16"/>'
+    "</svg>"
+)
+IKON_RINGKASAN = (
+    '<svg class="ikon" viewBox="0 0 24 24" aria-hidden="true">'
+    '<rect x="3" y="3" width="7" height="7" rx="1.5"/>'
+    '<rect x="14" y="3" width="7" height="7" rx="1.5"/>'
+    '<rect x="3" y="14" width="7" height="7" rx="1.5"/>'
+    '<rect x="14" y="14" width="7" height="7" rx="1.5"/>'
+    "</svg>"
+)
+IKON_PERINGATAN = (
+    '<svg class="ikon" viewBox="0 0 24 24" aria-hidden="true">'
+    '<path d="M12 3.5 21 19a1.5 1.5 0 0 1-1.3 2.2H4.3A1.5 1.5 0 0 1 3 19z"/>'
+    '<path d="M12 9.5v4.5M12 17h.01"/>'
+    "</svg>"
+)
+IKON_MATRIKS = (
+    '<svg class="ikon" viewBox="0 0 24 24" aria-hidden="true">'
+    '<rect x="3" y="4" width="18" height="16" rx="2"/>'
+    '<path d="M3 10h18M9 10v10M15 10v10"/>'
+    "</svg>"
+)
+IKON_AREA = (
+    '<svg class="ikon" viewBox="0 0 24 24" aria-hidden="true">'
+    '<path d="M12 21s-6.5-5.6-6.5-11a6.5 6.5 0 0 1 13 0c0 5.4-6.5 11-6.5 11z"/>'
+    '<circle cx="12" cy="10" r="2.2"/>'
+    "</svg>"
+)
+IKON_WA = (
+    '<svg class="ikon" viewBox="0 0 24 24" aria-hidden="true">'
+    '<path d="M21 11.5a8.4 8.4 0 0 1-12.4 7.4L3 20l1.2-5.4A8.5 8.5 0 1 1 21 11.5z"/>'
+    '<path d="M9 10.5c1 2 2.5 3.5 4.5 4.5"/>'
+    "</svg>"
+)
+IKON_CARI = (
+    '<svg class="ikon" viewBox="0 0 24 24" aria-hidden="true">'
+    '<circle cx="11" cy="11" r="7"/>'
+    '<path d="m20 20-3.5-3.5"/>'
+    "</svg>"
+)
+IKON_MUAT_ULANG = (
+    '<svg class="ikon" viewBox="0 0 24 24" aria-hidden="true">'
+    '<path d="M20 11a8 8 0 1 0 2.3 5.7"/>'
+    '<path d="M20 4v7h-7"/>'
+    "</svg>"
+)
+IKON_BULAN = (
+    '<svg class="ikon" viewBox="0 0 24 24" aria-hidden="true">'
+    '<path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>'
+    "</svg>"
+)
+IKON_TUTUP = (
+    '<svg class="ikon" viewBox="0 0 24 24" aria-hidden="true">'
+    '<path d="M6 6l12 12M18 6 6 18"/>'
+    "</svg>"
+)
 IKON_SALIN = (
     '<svg class="ikon" viewBox="0 0 16 16" aria-hidden="true">'
     '<rect x="5.5" y="5.5" width="8" height="8.5" rx="1.5"/>'
@@ -92,410 +237,45 @@ IKON_TURUN = (
     '<path d="M6 2.5v7m0 0-3-3m3 3 3-3"/>'
     "</svg>"
 )
+IKON_FILTER = (
+    '<svg class="ikon" viewBox="0 0 16 16" aria-hidden="true">'
+    '<path d="M2 3.5h12l-4.5 5v4l-3-1.5v-2.5z"/>'
+    "</svg>"
+)
+IKON_RESET = (
+    '<svg class="ikon" viewBox="0 0 16 16" aria-hidden="true">'
+    '<path d="M3 8a5 5 0 1 0 1.5-3.5L3 6"/>'
+    '<path d="M3 2.5V6h3.5"/>'
+    "</svg>"
+)
 
-FONTS = """
-@font-face{font-family:"Mona Sans";font-style:normal;font-weight:200 900;font-display:swap;
-src:url("/assets/fonts/mona-sans-var.woff2") format("woff2")}
-@font-face{font-family:"JetBrains Mono";font-style:normal;font-weight:400;font-display:swap;
-src:url("/assets/fonts/jetbrains-mono-400.woff2") format("woff2")}
-@font-face{font-family:"JetBrains Mono";font-style:normal;font-weight:600;font-display:swap;
-src:url("/assets/fonts/jetbrains-mono-600.woff2") format("woff2")}
-"""
-
-CSS = """
-:root{
---bg:#FFFFFF;--bg-subtle:#FAFAFA;--bg-hover:#F4F4F5;--bg-track:#F4F4F5;
---ink:#09090B;--ink-2:#3F3F46;--muted:#71717A;
---line:#E4E4E7;--line-strong:#D4D4D8;--line-soft:#F4F4F5;
---btn-dark:#18181B;--btn-dark-hover:#27272A;
---red:#B91C1C;--red-dot:#DC2626;--red-bg:#FEF2F2;--red-line:#FECACA;
---amber:#B45309;--amber-dot:#D97706;--amber-bg:#FFFBEB;--amber-line:#FDE68A;
---green:#15803D;--green-dot:#16A34A;--green-bg:#F0FDF4;--green-line:#BBF7D0;
---dry:#9A3412;--dry-bg:#FFF4ED;--dry-bar:#EA580C;
---wet:#1D4ED8;--wet-bg:#EFF6FF;--wet-bar:#2563EB;
---ideal-bar:#D4D4D8;--kosong-bar:#F4F4F5;
---seri-tmat:#18181B;--seri-hujan:#3B82F6;--seri-tanah:#A16207;--seri-hujan-garis:#DBEAFE;
---sans:"Mona Sans",system-ui,-apple-system,"Segoe UI",sans-serif;
---mono:"JetBrains Mono",ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
---r:6px;--r-sm:4px}
-*{box-sizing:border-box}
-html{-webkit-text-size-adjust:100%;scrollbar-color:var(--line-strong) var(--bg-subtle)}
-body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.5 var(--sans);
-font-variant-numeric:tabular-nums;caret-color:var(--ink);-webkit-font-smoothing:antialiased}
-::selection{background:#E4E4E7;color:var(--ink)}
-a{color:var(--ink);text-decoration:none;text-underline-offset:3px}
-a:hover{text-decoration:underline}
-a:focus-visible,button:focus-visible,select:focus-visible,input:focus-visible,summary:focus-visible{
-outline:2px solid var(--ink);outline-offset:2px;border-radius:var(--r-sm)}
-.ikon{width:14px;height:14px;flex:0 0 14px;fill:none;stroke:currentColor;stroke-width:1.75;
-stroke-linecap:round;stroke-linejoin:round}
-.ikon-kecil{width:11px;height:11px;vertical-align:-1px;margin-left:3px;fill:none;stroke:currentColor;
-stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
-.dot{display:inline-block;width:7px;height:7px;border-radius:50%;flex:0 0 7px}
-.dot-ok{background:var(--green-dot)}
-.dot-amber{background:var(--amber-dot)}
-.dot-red{background:var(--red-dot)}
-.dot-dry{background:var(--dry-bar)}
-.dot-wet{background:var(--wet-bar)}
-.wrap{max-width:1360px;margin:0 auto;padding:0 24px}
-.topbar{background:var(--bg-subtle);border-bottom:1px solid var(--line);padding:11px 0}
-.topbar-inner{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px 16px}
-.crumb{display:flex;flex-wrap:wrap;align-items:center;gap:6px;min-width:0}
-.crumb a{color:var(--muted);font-size:14px;font-weight:500}
-.crumb a:hover{color:var(--ink);text-decoration:none}
-.crumb .sep{color:var(--line-strong);font-size:14px;user-select:none}
-.topbar h1{font-size:15px;font-weight:600;line-height:1.3;letter-spacing:-0.015em;margin:0;color:var(--ink)}
-.topbar .dateline{margin:0;color:var(--muted);font-size:12px;line-height:1.4}
-.topbar .dateline .angka{font-family:var(--mono);color:var(--ink-2)}
-main.wrap{padding-top:16px;padding-bottom:44px}
-.status-strip{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;
-gap:8px 16px;padding:0 0 12px;border-bottom:1px solid var(--line)}
-.stat-group{display:flex;flex-wrap:wrap;align-items:center;gap:6px 14px;font-size:13px;color:var(--ink-2)}
-.stat-item{display:inline-flex;align-items:center;gap:6px;color:var(--ink-2);text-decoration:none}
-a.stat-item:hover{color:var(--ink);text-decoration:underline}
-.stat-item b{font-family:var(--mono);font-weight:600;color:var(--ink)}
-.stat-item.is-kritis b,.stat-item.is-kritis{color:var(--red)}
-.stat-item.is-kering b{color:var(--dry)}
-.stat-item.is-hujan b{color:var(--wet)}
-.toolbar{display:flex;flex-wrap:wrap;align-items:center;gap:8px 10px;padding:10px 0;
-border-bottom:1px solid var(--line);margin:0 0 22px}
-.toolbar .label{color:var(--muted);font-size:12px;font-weight:500}
-.toolbar .kanan{margin-left:auto;display:flex;flex-wrap:wrap;align-items:center;gap:8px}
-.grup-chip{display:inline-flex;flex-wrap:wrap;gap:6px;align-items:center}
-.seg{display:inline-flex;align-items:center;background:var(--bg-track);padding:3px;border-radius:var(--r);
-gap:2px}
-.seg a{display:inline-flex;align-items:center;justify-content:center;min-height:28px;padding:0 10px;
-border-radius:var(--r-sm);font-size:12.5px;font-weight:500;color:var(--ink-2);text-decoration:none;
-transition:background-color 120ms ease,color 120ms ease}
-.seg a:hover{color:var(--ink);text-decoration:none}
-.seg a[aria-current=page]{background:var(--bg);color:var(--ink);font-weight:600;
-box-shadow:0 1px 2px rgba(9,9,11,.08)}
-.btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;min-height:34px;
-padding:0 11px;border:1px solid var(--line-strong);border-radius:var(--r);background:var(--bg);
-color:var(--ink);font:500 12.5px/1.2 var(--sans);cursor:pointer;text-decoration:none;
-transition:background-color 120ms ease,border-color 120ms ease}
-.btn:hover{background:var(--bg-hover);border-color:#A1A1AA;text-decoration:none}
-.btn[aria-current=page]{background:var(--btn-dark);color:#FFFFFF;border-color:var(--btn-dark)}
-.btn[aria-current=page]:hover{background:var(--btn-dark-hover);border-color:var(--btn-dark-hover)}
-.btn-dark{background:var(--btn-dark);color:#FFFFFF;border-color:var(--btn-dark);font-weight:500}
-.btn-dark:hover{background:var(--btn-dark-hover);border-color:var(--btn-dark-hover);color:#FFFFFF}
-.btn-ghost{border-color:transparent;background:transparent;color:var(--muted);padding:0 8px}
-.btn-ghost:hover{background:var(--bg-hover);border-color:transparent;color:var(--ink)}
-.btn-kecil{min-height:30px;padding:0 9px;font-size:12px}
-select,.tanggal{min-height:34px;padding:0 10px;font:500 12.5px/1.2 var(--sans);color:var(--ink);
-border:1px solid var(--line-strong);border-radius:var(--r);background:var(--bg);cursor:pointer}
-select:hover,.tanggal:hover{border-color:#A1A1AA}
-.seksi{margin:0 0 28px}
-.kepala-bagian{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;
-gap:8px 16px;margin:0 0 6px}
-.seksi-judul{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
-.seksi h2{font-size:15px;font-weight:600;letter-spacing:-0.015em;line-height:1.3;margin:0;color:var(--ink)}
-.cnt{display:inline-flex;align-items:center;justify-content:center;min-width:20px;height:20px;
-padding:0 6px;border-radius:999px;background:var(--bg-track);color:var(--ink-2);
-font-family:var(--mono);font-size:11.5px;font-weight:600}
-.cnt.is-kritis{background:var(--red-bg);color:var(--red)}
-p.note{margin:0 0 12px;color:var(--muted);font-size:12.5px;max-width:74ch;line-height:1.5}
-.isu-list{list-style:none;margin:0;padding:0;border-top:1px solid var(--line);border-bottom:1px solid var(--line)}
-.isu-list li{padding:9px 4px;border-bottom:1px solid var(--line-soft);display:flex;flex-wrap:wrap;
-align-items:center;justify-content:space-between;gap:6px 14px;transition:background-color 120ms ease}
-.isu-list li:last-child{border-bottom:0}
-.isu-list li:hover{background:var(--bg-subtle)}
-.isu-utama{min-width:0;flex:1 1 360px}
-.isu-baris1{display:flex;flex-wrap:wrap;align-items:center;gap:6px 8px}
-.isu-nama{font-size:13.5px;font-weight:600;color:var(--ink);display:inline-flex;align-items:center;
-gap:7px;text-decoration:none}
-.isu-nama:hover{text-decoration:underline}
-.isu-ket{margin:2px 0 0 14px;color:var(--muted);font-size:12px;line-height:1.45}
-.isu-ket time,.isu-ket .angka{color:var(--ink-2);font-family:var(--mono);font-size:11.5px}
-.isu-link{display:inline-flex;align-items:center;gap:4px;font-size:12px;font-weight:500;
-color:var(--muted);padding:4px 6px;border-radius:var(--r-sm)}
-.isu-link:hover{color:var(--ink);background:var(--bg-hover);text-decoration:none}
-.tag{display:inline-flex;align-items:center;gap:5px;padding:1px 7px;border-radius:var(--r-sm);
-font-size:11.5px;font-weight:600;line-height:1.4;white-space:nowrap;border:1px solid transparent}
-.s-tidak{background:var(--red-bg);color:var(--red);border-color:var(--red-line)}
-.s-lambat{background:var(--amber-bg);color:var(--amber);border-color:var(--amber-line)}
-.s-aktif{background:var(--green-bg);color:var(--green);border-color:var(--green-line)}
-.st-tenang{display:inline-flex;align-items:center;gap:6px;font-size:12.5px;font-weight:500;color:var(--ink-2)}
-.val-tenang{font-family:var(--mono);font-size:12px;font-weight:500;color:var(--ink)}
-.aman-bar{display:flex;align-items:center;gap:8px;padding:10px 12px;border-top:1px solid var(--line);
-border-bottom:1px solid var(--line);background:var(--bg-subtle);color:var(--ink-2);font-size:13px;font-weight:500}
-.salin-teks,.sr-only{position:absolute;left:-9999px;width:1px;height:1px;overflow:hidden;opacity:0}
-.teks-wa{white-space:pre-wrap;background:var(--bg-subtle);border:1px solid var(--line);
-border-radius:var(--r);padding:12px;font:12.5px/1.45 var(--mono);margin:8px 0;
-max-height:280px;overflow:auto;color:var(--ink)}
-.leg-kpn{display:flex;flex-wrap:wrap;align-items:center;gap:6px 14px;font-size:12px;color:var(--muted)}
-.leg-item{display:inline-flex;align-items:center;gap:6px;white-space:nowrap}
-.sw{display:inline-block;width:10px;height:10px;border-radius:2px;border:1px solid var(--line-strong)}
-.sw-dry{background:var(--dry-bg);border-color:#FDBA74}
-.sw-ideal{background:var(--bg);border-color:var(--line-strong)}
-.sw-wet{background:var(--wet-bg);border-color:#93C5FD}
-.scroll{overflow:auto;max-height:calc(100vh - 110px);border:1px solid var(--line);
-border-radius:var(--r);background:var(--bg)}
-table{border-collapse:collapse;width:100%}
-caption{text-align:left;padding:8px 12px;color:var(--muted);font-size:11.5px;
-background:var(--bg-subtle);border-bottom:1px solid var(--line)}
-th,td{padding:6px 6px;text-align:right;font-size:12.5px;white-space:nowrap;
-border-bottom:1px solid var(--line-soft)}
-thead th{position:sticky;background:var(--bg-subtle);color:var(--muted);font-size:11.5px;
-font-weight:600;z-index:1}
-thead tr:first-child th{top:0;border-bottom:1px solid var(--line)}
-thead tr:first-child th.jam{text-align:left;padding-left:8px;border-left:1px solid var(--line);color:var(--ink-2)}
-thead tr:nth-child(2) th{top:28px;border-bottom:1px solid var(--line);font-family:var(--mono);
-font-size:11px;font-weight:500;color:var(--muted)}
-thead tr:nth-child(2) th.hari-baru,td.hari-baru{border-left:1px solid var(--line)}
-th.alat,td.alat{position:sticky;left:0;background:var(--bg);text-align:left;
-z-index:2;min-width:210px;padding-left:12px;border-right:1px solid var(--line)}
-thead th.alat{z-index:3;background:var(--bg-subtle)}
-tbody tr:hover th.alat,tbody tr:hover td{background-color:var(--bg-subtle)}
-tbody tr:hover td.dangkal{background-color:#DBEAFE}
-tbody tr:hover td.kering{background-color:#FFEDD5}
-.alat a.nama{display:inline-flex;align-items:center;min-height:24px;color:var(--ink);
-font-weight:600;font-size:13px;text-decoration:none}
-.alat a.nama:hover{text-decoration:underline}
-.alat .lokasi{display:block;color:var(--muted);font-size:11px;line-height:1.3;margin-top:1px}
-.alat .lokasi b{font-weight:600;color:var(--ink-2)}
-th.status,td.status{text-align:left;min-width:104px;white-space:normal}
-th.akhir,td.akhir{min-width:68px;font-family:var(--mono);font-weight:600}
-th.baterai,td.baterai{text-align:left;min-width:86px;white-space:normal}
-th.jaringan,td.jaringan{text-align:left;min-width:88px;white-space:normal}
-td.status .d,td.baterai .d,td.jaringan .d{display:block;color:var(--muted);font-size:11px;
-font-family:var(--mono);margin-top:1px}
-td.v{min-width:40px;font-family:var(--mono);font-size:11.5px;color:var(--ink-2)}
-td.jam,th.jam{padding-left:4px;padding-right:4px}
-td.dangkal{background:var(--wet-bg);color:var(--wet);font-weight:600}
-td.kering{background:var(--dry-bg);color:var(--dry);font-weight:600}
-td.kosong{color:#A1A1AA}
-tr.grup th{background:var(--bg-subtle);text-align:left;font-size:11px;font-weight:600;
-color:var(--muted);letter-spacing:.06em;border-bottom:1px solid var(--line);position:static;
-padding:6px 12px}
-.pita-sel{display:none}
-.pita-24{display:grid;grid-template-columns:repeat(24,minmax(0,1fr));gap:2px;height:6px;
-margin-top:6px;width:100%}
-.pita-24 span{display:block;border-radius:1px;background:var(--kosong-bar)}
-.pita-24 span.kering{background:var(--dry-bar)}
-.pita-24 span.ideal{background:var(--ideal-bar)}
-.pita-24 span.dangkal{background:var(--wet-bar)}
-.pita-ket{display:block;font-size:11.5px;color:var(--muted);margin-top:4px;line-height:1.35}
-.sorot{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));border-top:1px solid var(--line);
-border-bottom:1px solid var(--line);margin:0 0 14px}
-.sorot > div{padding:12px 16px 12px 0;border-right:1px solid var(--line-soft);padding-left:16px}
-.sorot > div:first-child{padding-left:0}
-.sorot > div:last-child{border-right:0}
-.sorot dt{color:var(--muted);font-size:11.5px;font-weight:500}
-.sorot dd{margin:3px 0 0;font-family:var(--mono);font-size:20px;font-weight:600;
-letter-spacing:-0.02em;line-height:1.2;color:var(--ink)}
-.sorot dd small{display:block;font-family:var(--sans);font-size:12px;font-weight:400;
-color:var(--muted);letter-spacing:0;margin-top:3px;line-height:1.35}
-.grafik{margin:0;padding:10px 0 6px;border-top:1px solid var(--line);border-bottom:1px solid var(--line);
-position:relative}
-.grafik-identitas{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 10px;padding:0 0 6px}
-.grafik-identitas b{font-weight:600;font-size:14px;color:var(--ink)}
-.grafik-identitas span{color:var(--muted);font-size:12.5px}
-.grafik-kepala{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;
-gap:8px 14px;padding:0 0 8px}
-.legenda-series{display:flex;flex-wrap:wrap;gap:4px 16px;font-size:12.5px}
-.legenda-series label{display:inline-flex;align-items:center;gap:7px;min-height:32px;cursor:pointer;
-color:var(--ink-2);font-weight:500}
-.legenda-series input[type="checkbox"]{accent-color:var(--btn-dark);width:15px;height:15px;margin:0;
-cursor:pointer}
-.legenda-series label::before{content:"";display:inline-block;flex:0 0 14px;width:14px}
-.legenda-series label.leg-tmat::before{height:2px;background:var(--seri-tmat)}
-.legenda-series label.leg-tanah::before{height:0;border-top:2px dashed var(--seri-tanah)}
-.legenda-series label.leg-hujan::before{height:9px;width:9px;flex-basis:9px;border-radius:1px;
-background:var(--seri-hujan)}
-.grafik-tombol{display:flex;flex-wrap:wrap;gap:6px}
-.grafik .plot{width:100%;height:330px;display:block;overflow:hidden;border:0;background:var(--bg);
-cursor:crosshair;touch-action:pan-y}
-.grafik .g-grid{stroke:var(--line-soft);stroke-width:1}
-.grafik .g-axis{stroke:var(--line);stroke-width:1}
-.grafik .g-batas-kering{stroke:var(--dry);stroke-width:1;stroke-dasharray:4 3;opacity:.7}
-.grafik .g-batas-dangkal{stroke:var(--wet);stroke-width:1;stroke-dasharray:4 3;opacity:.7}
-.grafik .g-batas-teks{font-size:11px;font-weight:600;paint-order:stroke;stroke:var(--bg);
-stroke-width:3px;stroke-linejoin:round;font-family:var(--sans)}
-.grafik .g-batas-teks-kering{fill:var(--dry)}
-.grafik .g-batas-teks-dangkal{fill:var(--wet)}
-.grafik .g-label{fill:var(--muted);font-size:11px;font-family:var(--mono)}
-.grafik .g-judul-sumbu{fill:var(--muted);font-size:11px;font-family:var(--sans);font-weight:500}
-.grafik .g-silang{stroke:var(--ink);stroke-width:1;stroke-dasharray:2 3;pointer-events:none}
-.grafik .g-titik{stroke:#FFFFFF;stroke-width:1.5;pointer-events:none}
-.grafik .g-titik-tmat{fill:var(--seri-tmat)}
-.grafik .g-titik-tanah{fill:var(--seri-tanah)}
-.grafik .g-titik-hujan{fill:var(--seri-hujan)}
-.grafik .g-garis{fill:none;stroke-width:1.85;stroke-linejoin:round;stroke-linecap:round}
-.grafik .g-tmat{stroke:var(--seri-tmat)}
-.grafik .g-tanah{stroke:var(--seri-tanah);stroke-width:1.35;stroke-dasharray:5 3}
-.grafik .g-batang{fill:var(--seri-hujan)}
-.grafik .g-hujan-grid{stroke:var(--seri-hujan-garis);stroke-width:1;stroke-dasharray:3 4}
-.grafik .g-pilih{fill:var(--ink);opacity:.08;stroke:var(--ink);stroke-width:1}
-.grafik .g-hit{cursor:crosshair}
-.grafik-tip{position:absolute;z-index:4;background:var(--btn-dark);color:#FFFFFF;border-radius:var(--r);
-padding:7px 10px;font-size:12px;line-height:1.45;white-space:nowrap;pointer-events:none;
-box-shadow:0 6px 18px rgba(9,9,11,.18)}
-.pager{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin:8px 0 10px}
-.pager .label{color:var(--muted);font-size:12px;font-weight:500}
-.kosong-panel{font-size:14px;padding:14px 0;max-width:60ch;color:var(--ink-2)}
-.catatan{color:var(--muted);font-size:12px;max-width:76ch;margin:8px 0 0;line-height:1.5}
-.tabel-sub{margin:0 0 8px;color:var(--muted);font-size:12px;line-height:1.45}
-.kaki{padding:16px 0 32px;border-top:1px solid var(--line);color:var(--muted);font-size:12px;line-height:1.5}
-.kaki p{margin:0 0 3px}
-table th a{color:inherit;text-decoration:none;display:inline-flex;align-items:center}
-table th a:hover{color:var(--ink);text-decoration:underline}
-.tabel-jam th[scope=row]{text-align:left;font-weight:500;color:var(--ink);font-family:var(--mono);
-font-size:11.5px;padding-left:12px}
-.tabel-jam th[scope=col]:first-child{text-align:left;padding-left:12px}
-@media (prefers-reduced-motion:reduce){
-  *{transition-duration:.01ms!important;animation-duration:.01ms!important;scroll-behavior:auto!important}
-}
-@media (max-width:900px){
-  .wrap{padding:0 16px}
-  main.wrap{padding-top:12px}
-  .btn,.btn-kecil,select,.tanggal{min-height:44px;font-size:13px}
-  .seg a{min-height:44px;padding:0 12px;font-size:13px}
-  .isu-nama,.isu-link,.legenda-series label{min-height:44px}
-  .isu-ket{margin-left:0}
-  .toolbar .kanan{margin-left:0;width:100%}
-  .sorot{grid-template-columns:1fr 1fr}
-  .sorot > div{padding:10px 10px 10px 0;border-bottom:1px solid var(--line-soft)}
-  .sorot > div:nth-child(2n){border-right:0;padding-left:12px;padding-right:0}
-  .sorot > div:nth-last-child(-n+2){border-bottom:0}
-  .scroll.matriks-wrap{max-height:none;overflow:visible;border:0;border-radius:0;background:transparent}
-  .tabel-matriks{display:block}
-  .tabel-matriks caption{display:block;padding:8px 0;background:transparent;border-bottom:1px solid var(--line)}
-  .tabel-matriks thead{display:none}
-  .tabel-matriks tbody{display:block}
-  .tabel-matriks tr.grup{display:block}
-  .tabel-matriks tr.grup th{display:block;padding:8px 0 6px;background:transparent;
-  border-bottom:1px solid var(--line);margin-top:10px}
-  .tabel-matriks tr.baris-alat{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:0;
-  padding:10px 0 12px;background:transparent;border-bottom:1px solid var(--line)}
-  .tabel-matriks tr.baris-alat:hover th.alat,.tabel-matriks tr.baris-alat:hover td{background:transparent}
-  .tabel-matriks th.alat{position:static;grid-column:1 / 3;min-width:0;padding:0 8px 6px 0;border:0;
-  white-space:normal;background:transparent}
-  .tabel-matriks .alat a.nama{min-height:44px;font-size:14.5px}
-  .tabel-matriks .alat .lokasi{margin-top:-6px}
-  .tabel-matriks td.jam{display:none}
-  .tabel-matriks td.status{grid-column:3 / 4;grid-row:1;display:flex;flex-direction:column;
-  align-items:flex-end;justify-content:center;padding:0 0 6px;border:0;text-align:right;white-space:normal}
-  .tabel-matriks td.akhir,.tabel-matriks td.baterai,.tabel-matriks td.jaringan{
-  display:block;min-width:0;padding:6px 8px 6px 0;border:0;border-top:1px solid var(--line-soft);
-  text-align:left;white-space:normal;background:transparent}
-  .tabel-matriks td.akhir.kering{background:var(--dry-bg);padding-left:8px;border-radius:var(--r-sm)}
-  .tabel-matriks td.akhir.dangkal{background:var(--wet-bg);padding-left:8px;border-radius:var(--r-sm)}
-  .tabel-matriks td.baterai,.tabel-matriks td.jaringan{padding-left:10px;border-left:1px solid var(--line-soft)}
-  .tabel-matriks td.akhir::before,.tabel-matriks td.baterai::before,.tabel-matriks td.jaringan::before{
-  content:attr(data-label);display:block;font-family:var(--sans);font-size:11px;font-weight:500;
-  color:var(--muted);margin-bottom:2px}
-  .tabel-matriks td.akhir.kering::before{color:var(--dry)}
-  .tabel-matriks td.akhir.dangkal::before{color:var(--wet)}
-  .tabel-matriks td.akhir{font-size:14px}
-  .tabel-matriks td.pita-sel{display:block;grid-column:1 / -1;padding:6px 0 0;border:0;text-align:left;
-  white-space:normal}
-  .grafik .plot{height:290px}
-}
-"""
+KOLOM_TABEL = [
+    ("waktu", "Waktu", "hour_iso"),
+    ("tmat", "TMAT cm", "tmat_cm"),
+    ("hujan", "Hujan mm", "rain_mm"),
+    ("tanah", "Tanah %", "soil_pct"),
+    ("baterai", "Baterai %", "batt_soc"),
+    ("jaringan", "Jaringan ms", "rtt_ms"),
+    ("satelit", "Satelit", "sat"),
+]
+URUT_KOLOM = {k: kol for k, _, kol in KOLOM_TABEL}
 
 
 def esc(value: object) -> str:
-    return html.escape(str(value if value is not None else ""))
+    return html.escape(str(value if value is not None else ""), quote=True)
 
 
-def num(value: float | None, decimals: int = 1) -> str:
-    if value is None:
-        return "–"
-    return f"{value:.{decimals}f}".replace(".", ",")
-
-
-def parse_hour(hour_iso: str) -> datetime:
-    return datetime.strptime(hour_iso, "%Y-%m-%dT%H:%M:%SZ").replace(
-        tzinfo=timezone.utc
+def json_embed(obj: object) -> str:
+    """Serialisasi JSON aman untuk disisipkan di dalam tag <script>."""
+    return json.dumps(obj, ensure_ascii=False, separators=(",", ":")).replace(
+        "</", "<\\/"
     )
 
 
-def wib(hour_iso: str) -> datetime:
-    return parse_hour(hour_iso).astimezone(WIB)
-
-
-def label_jam(hour_iso: str) -> str:
-    return wib(hour_iso).strftime("%H.00")
-
-
-def label_tanggal(hour_iso: str) -> str:
-    dt = wib(hour_iso)
-    return f"{dt.day} {BULAN[dt.month]}"
-
-
-def label_singkat(hour_iso: str) -> str:
-    dt = wib(hour_iso)
-    return f"{dt.day} {BULAN_SINGKAT[dt.month]}"
-
-
-def label_lengkap(hour_iso: str) -> str:
-    dt = wib(hour_iso)
-    return f"{dt.day} {BULAN[dt.month]} {dt.year} pukul {dt.strftime('%H.%M')} WIB"
-
-
-def zona(value: float | None) -> str:
-    if value is None:
-        return "kosong"
-    if value > -10:
-        return "dangkal"
-    if value >= -40:
-        return "ideal"
-    return "kering"
-
-
-NAMA_ZONA = {
-    "dangkal": "Sangat dangkal",
-    "ideal": "Ideal",
-    "kering": "Kering",
-    "kosong": "Tanpa angka",
-}
-
-
-def durasi(jam: float) -> str:
-    if jam < 1:
-        return "kurang dari 1 jam"
-    if jam < 24:
-        return f"{int(jam)} jam"
-    return f"{int(jam // 24)} hari"
-
-
-def status_pengiriman(
-    terakhir_iso: str | None, sekarang: datetime
-) -> tuple[str, str, str]:
-    """Kembalikan (status, durasi, kelas CSS) dari jam kirim terakhir."""
-    if not terakhir_iso:
-        return "Tidak ada data", "belum ada di arsip", "s-tidak"
-    selisih = (sekarang - parse_hour(terakhir_iso)).total_seconds()
-    jam = max(0.0, selisih / 3600.0)
-    teks = durasi(jam)
-    if jam <= 3:
-        return "Aktif", teks, "s-aktif"
-    if jam <= 24:
-        return "Terlambat", teks, "s-lambat"
-    return "Tidak kirim", teks, "s-tidak"
-
-
-def status_baterai(soc: float | None) -> tuple[str, str]:
-    """Ambang SOC: 30 ke bawah lemah, 31 sampai 50 waspada."""
-    if soc is None:
-        return "–", ""
-    if soc <= 30:
-        return "Lemah", "s-tidak"
-    if soc <= 50:
-        return "Waspada", "s-lambat"
-    return "Normal", "s-aktif"
-
-
-def status_sinyal(rtt: float | None) -> tuple[str, str]:
-    """rtt per jam: di bawah 150 ms baik, 150 sampai 500 waspada, di atas 500 lemah."""
-    if rtt is None:
-        return "–", ""
-    if rtt > 500:
-        return "Lemah", "s-tidak"
-    if rtt >= 150:
-        return "Waspada", "s-lambat"
-    return "Baik", "s-aktif"
+def asset_url(rel: str) -> str:
+    p = ASET / rel
+    v = int(p.stat().st_mtime) if p.is_file() else 0
+    return f"/assets/{rel}?v={v}"
 
 
 def qs(**kwargs: str) -> str:
@@ -503,10 +283,9 @@ def qs(**kwargs: str) -> str:
     return "?" + "&amp;".join(bagian) if bagian else ""
 
 
-def open_db(path: Path) -> sqlite3.Connection:
-    conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=10)
-    conn.row_factory = sqlite3.Row
-    return conn
+def qs_raw(**kwargs: str) -> str:
+    bagian = [f"{k}={quote(str(v))}" for k, v in kwargs.items() if v]
+    return "?" + "&".join(bagian) if bagian else ""
 
 
 def jam_terakhir(conn: sqlite3.Connection) -> list[str]:
@@ -525,103 +304,6 @@ def jam_terakhir(conn: sqlite3.Connection) -> list[str]:
     ]
 
 
-def muat_stasiun(conn: sqlite3.Connection) -> list[sqlite3.Row]:
-    """Satu baris per alat, ditempel nilai dari jam kirim terakhirnya."""
-    return conn.execute(
-        """SELECT s.imei, s.name, s.region, s.pt, s.estate, s.block,
-                  r.hour_iso AS terakhir, r.tmat_cm AS nilai_terakhir,
-                  r.batt_soc, r.batt_v, r.batt_cur, r.batt_temp,
-                  r.rtt_ms, r.uplink_mode
-           FROM station s
-           LEFT JOIN reading r ON r.imei = s.imei
-             AND r.hour_iso = (SELECT MAX(hour_iso) FROM reading WHERE imei = s.imei)
-           ORDER BY s.pt, s.estate, s.name"""
-    ).fetchall()
-
-
-def sejak_masalah(
-    conn: sqlite3.Connection, imei: str, syarat_ok: str, syarat_masalah: str
-) -> str | None:
-    """Jam pertama masalah beruntun yang sedang terjadi sekarang."""
-    ok = conn.execute(
-        f"SELECT MAX(hour_iso) AS h FROM reading WHERE imei = ? AND {syarat_ok}",
-        (imei,),
-    ).fetchone()["h"]
-    return conn.execute(
-        f"""SELECT MIN(hour_iso) AS h FROM reading
-            WHERE imei = ? AND {syarat_masalah} AND hour_iso > COALESCE(?, '')""",
-        (imei, ok),
-    ).fetchone()["h"]
-
-
-def masalah_alat(
-    conn: sqlite3.Connection, s: sqlite3.Row, sekarang: datetime
-) -> list[tuple[str, str, str, str, str]]:
-    """(teks, kelas, waktu data, sejak, sejak ISO). Kosong berarti aman."""
-    masalah: list[tuple[str, str, str, str, str]] = []
-    status, lama, kelas = status_pengiriman(s["terakhir"], sekarang)
-    waktu = label_lengkap(s["terakhir"]) if s["terakhir"] else ""
-    if kelas != "s-aktif":
-        if s["nilai_terakhir"] is None:
-            masalah.append(("Tidak ada data", kelas, "", "", ""))
-        else:
-            masalah.append((f"{status} {lama}", kelas, waktu, waktu, s["terakhir"] or ""))
-    label_b, kelas_b = status_baterai(s["batt_soc"])
-    if kelas_b in ("s-tidak", "s-lambat"):
-        syarat_ok, syarat_masalah = (
-            ("batt_soc > 30", "batt_soc <= 30")
-            if kelas_b == "s-tidak"
-            else ("batt_soc > 50", "batt_soc <= 50")
-        )
-        mulai = sejak_masalah(conn, s["imei"], syarat_ok, syarat_masalah)
-        masalah.append(
-            (
-                f"Baterai {label_b.lower()} {num(s['batt_soc'], 0)}%",
-                kelas_b,
-                waktu,
-                label_lengkap(mulai) if mulai else waktu,
-                mulai or s["terakhir"] or "",
-            )
-        )
-    label_s, kelas_s = status_sinyal(s["rtt_ms"])
-    if kelas_s == "s-tidak":
-        mulai = sejak_masalah(conn, s["imei"], "rtt_ms <= 500", "rtt_ms > 500")
-        masalah.append(
-            (
-                f"Sinyal lemah {num(s['rtt_ms'], 0)} ms",
-                kelas_s,
-                waktu,
-                label_lengkap(mulai) if mulai else waktu,
-                mulai or s["terakhir"] or "",
-            )
-        )
-    return masalah
-
-
-def render(judul: str, isi: str, kepala: str) -> str:
-    return f"""<!doctype html>
-<html lang="id"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>{esc(judul)}</title><style>{FONTS}{CSS}</style></head>
-<body>{kepala}<main class="wrap">{isi}</main></body></html>"""
-
-
-def masthead(
-    judul: str, dateline: str, induk: tuple[str, str] | None = None
-) -> str:
-    jejak = (
-        f'<a href="{induk[1]}">{esc(induk[0])}</a><span class="sep" aria-hidden="true">/</span>'
-        if induk
-        else ""
-    )
-    return (
-        f'<header class="topbar"><div class="wrap"><div class="topbar-inner">'
-        f'<div class="crumb">{jejak}<h1>{esc(judul)}</h1></div>'
-        f'<p class="dateline">{dateline}</p>'
-        "</div></div></header>"
-    )
-
-
 def label_band(jam: list[str]) -> list[tuple[str, int]]:
     """Kelompokkan kolom jam per tanggal WIB, supaya tanggal tidak dicetak 24 kali."""
     band: list[tuple[str, int]] = []
@@ -634,182 +316,579 @@ def label_band(jam: list[str]) -> list[tuple[str, int]]:
     return band
 
 
-def label_waktu(dt: datetime) -> str:
-    w = dt.astimezone(WIB)
-    return f"{w.day} {BULAN[w.month]} {w.year} pukul {w.strftime('%H.%M')} WIB"
+def _jenis_perhatian(teks: str) -> str:
+    rendah = teks.lower()
+    if "sinyal" in rendah:
+        return "sinyal-lemah"
+    return "baterai-waspada"
 
 
-def waktu_ringkas(nilai: datetime | str) -> str:
-    """dd/mm/yyyy HH:MM WIB, untuk teks WhatsApp."""
-    dt = parse_hour(nilai) if isinstance(nilai, str) else nilai
-    w = dt.astimezone(WIB)
-    return f"{w:%d/%m/%Y %H:%M} WIB"
-
-
-def daftar_perlu_dicek(
-    conn: sqlite3.Connection,
-    stasiun: list[sqlite3.Row],
-    sekarang: datetime,
-    area: str,
-    pt: str,
-) -> list[dict]:
-    hasil = []
-    for s in stasiun:
-        if area and s["region"] != area:
-            continue
-        if pt and s["pt"] != pt:
-            continue
-        masalah = masalah_alat(conn, s, sekarang)
-        if not masalah:
-            continue
-        hasil.append({"s": s, "masalah": masalah})
-    return hasil
-
-
-KATEGORI_TIDAK_UPLOAD = ("Tidak kirim", "Terlambat", "Tidak ada data")
-
-
-def _masuk_kategori(teks: str, kategori: str) -> bool:
-    if kategori == "tidak-upload":
-        return teks.startswith(KATEGORI_TIDAK_UPLOAD)
-    if kategori == "baterai":
-        return teks.startswith("Baterai lemah")
-    return teks.startswith(KATEGORI_TIDAK_UPLOAD) or teks.startswith("Baterai lemah")
-
-
-def teks_whatsapp(
-    daftar: list[dict],
-    total: int,
-    area: str,
-    pt: str,
-    sekarang: datetime,
-    kategori: str = "semua",
-) -> str:
-    """Teks WhatsApp. kategori: semua (gabungan), tidak-upload, atau baterai.
-
-    Sinyal lemah dan baterai waspada tidak masuk pesan; keduanya hanya di dashboard.
-    """
-    saring = []
-    for d in daftar:
-        masalah = [m for m in d["masalah"] if _masuk_kategori(m[0], kategori)]
-        if masalah:
-            saring.append({"s": d["s"], "masalah": masalah})
-    if not saring:
-        return ""
-    semua = [m for d in saring for m in d["masalah"]]
-    tidak = sum(1 for m in semua if m[0].startswith(KATEGORI_TIDAK_UPLOAD))
-    baterai = len(semua) - tidak
-    judul_pt = f" — {pt}" if pt else ""
-    if kategori == "semua":
-        judul = "⚠️ *TMAT perlu dicek*"
-    elif kategori == "tidak-upload":
-        judul = f"📵 *TMAT tidak upload{judul_pt}*"
-    else:
-        judul = f"🔋 *TMAT baterai lemah{judul_pt}*"
-    baris = [judul, waktu_ringkas(sekarang)]
-    if kategori == "semua":
-        saringan = ", ".join(
-            x for x in (f"Area {area}" if area else "", f"PT {pt}" if pt else "") if x
-        )
-        if saringan:
-            baris += [f"Filter: {saringan}", ""]
-    di_pt = f" di {pt}" if pt else ""
-    if kategori == "tidak-upload":
-        baris.append(f"{total} alat{di_pt}, {len(saring)} tidak mengirim.")
-    elif kategori == "baterai":
-        baris.append(f"{total} alat{di_pt}, {len(saring)} baterai di bawah 30%.")
-    else:
-        baris.append(f"{total} alat{di_pt}, {len(saring)} perlu dicek.")
-        rincian = ", ".join(
-            x
-            for x in (
-                f"tidak upload {tidak}" if tidak else "",
-                f"baterai {baterai}" if baterai else "",
-            )
-            if x
-        )
-        baris.append(f"Rincian: {rincian}.")
-    baris += ["", "*Detail*"]
-    for i, d in enumerate(saring, 1):
-        s = d["s"]
-        lokasi = " · ".join(
-            x
-            for x in (
-                "" if pt else s["pt"],
-                s["region"],
-                (s["uplink_mode"] or "").upper(),
-            )
-            if x
-        )
-        baris.append(f"{i}. *{s['name']}*")
-        baris.append(f"Lokasi: {lokasi}")
-        for teks, _kelas, _waktu, sejak, sejak_iso in d["masalah"]:
-            if not sejak:
-                baris.append(f"- {teks}")
-                continue
-            kapan = waktu_ringkas(sejak_iso) if sejak_iso else sejak
-            lama = ""
-            if sejak_iso and not teks.startswith(("Tidak kirim", "Terlambat", "Tidak ada")):
-                jam = (sekarang - parse_hour(sejak_iso)).total_seconds() / 3600
-                if jam >= 1:
-                    lama = f" ({durasi(jam)})"
-            baris.append(f"- {teks}, sejak {kapan}{lama}")
-        baris.append("")
-    return "\n".join(baris).rstrip()
-
-
-def teks_ringkasan(
-    conn: sqlite3.Connection, stasiun: list[sqlite3.Row], sekarang: datetime
-) -> str:
-    hitung: dict[str, int] = {}
-    for s in stasiun:
-        status = status_pengiriman(s["terakhir"], sekarang)[0]
-        hitung[status] = hitung.get(status, 0) + 1
-    perlu = daftar_perlu_dicek(conn, stasiun, sekarang, "", "")
-    baris = [
-        "*Ringkasan TMAT*",
-        waktu_ringkas(sekarang),
-        "",
-        f"{len(stasiun)} alat terdaftar.",
-        f"Aktif: {hitung.get('Aktif', 0)}",
-        f"Terlambat: {hitung.get('Terlambat', 0)}",
-        f"Tidak kirim: {hitung.get('Tidak kirim', 0)}",
-        f"Tidak ada data: {hitung.get('Tidak ada data', 0)}",
-        "",
-        f"Perlu dicek: {len(perlu)} alat.",
+def _format_masalah_json(
+    daftar: list[tuple[str, str, str, str, str]],
+) -> list[dict[str, str]]:
+    return [
+        {
+            "teks": teks,
+            "kelas": kelas,
+            "kategori": kategori_masalah(teks),
+            "waktu": waktu,
+            "sejak": sejak,
+            "sejak_iso": sejak_iso,
+        }
+        for teks, kelas, waktu, sejak, sejak_iso in daftar
     ]
-    for area in sorted({s["region"] for s in stasiun if s["region"]}):
-        jumlah = sum(1 for s in stasiun if s["region"] == area)
-        kena = sum(1 for d in perlu if d["s"]["region"] == area)
-        baris.append(f"- {area}: {jumlah} alat, {kena} perlu dicek")
-    return "\n".join(baris)
 
 
-def teks_info(conn: sqlite3.Connection) -> str:
-    jam = conn.execute("SELECT MAX(hour_iso) AS h FROM reading").fetchone()["h"]
-    run = conn.execute(
-        "SELECT run_at, status, reading_count FROM run ORDER BY run_at DESC LIMIT 1"
-    ).fetchone()
-    baris = ["*Info data TMAT*"]
-    if jam:
-        baris.append(f"Data terakhir: {waktu_ringkas(jam)}")
-    else:
-        baris.append("Belum ada data di arsip.")
-    if run:
-        baris.append(
-            f"Arsip terakhir: {waktu_ringkas(run['run_at'])}, "
-            f"{run['status']}, {run['reading_count']} baris"
+def _format_perhatian_json(
+    daftar: list[tuple[str, str, str, str, str]],
+) -> list[dict[str, str]]:
+    return [
+        {
+            "teks": teks,
+            "kelas": kelas,
+            "jenis": _jenis_perhatian(teks),
+            "waktu": waktu,
+            "sejak": sejak,
+            "sejak_iso": sejak_iso,
+        }
+        for teks, kelas, waktu, sejak, sejak_iso in daftar
+    ]
+
+
+def _daftar_area(stasiun: list[sqlite3.Row]) -> list[str]:
+    unik = {s["region"] for s in stasiun if s["region"]}
+    hasil = [a for a in AREA if a in unik or not unik]
+    for a in sorted(unik):
+        if a not in hasil:
+            hasil.append(a)
+    return hasil or list(AREA)
+
+
+def build_matriks_payload(
+    conn: sqlite3.Connection,
+    sekarang: datetime | None = None,
+    aturan: AturanAmbang | None = None,
+) -> dict[str, Any]:
+    """Bangun payload JSON lengkap untuk dasbor dan /api/matriks.json."""
+    sekarang = sekarang or datetime.now(timezone.utc)
+    a = aturan if aturan is not None else muat_aturan()
+    jam = jam_terakhir(conn)
+    stasiun = muat_stasiun(conn)
+
+    jam_labels: list[dict[str, Any]] = []
+    for i, h in enumerate(jam):
+        tgl = label_tanggal(h)
+        jam_s = label_jam(h)
+        jam_labels.append(
+            {
+                "iso": h,
+                "jam": jam_s,
+                "tanggal": tgl,
+                "singkat": f"{label_singkat(h)} {jam_s} WIB",
+                "hari_baru": i == 0 or tgl != label_tanggal(jam[i - 1]),
+            }
         )
-    return "\n".join(baris)
+
+    cells_by_imei: dict[str, list[dict[str, Any]]] = {}
+    hujan_24: dict[str, float] = {}
+    if jam:
+        for r in conn.execute(
+            """SELECT imei, hour_iso, tmat_cm, rain_mm, soil_pct, batt_soc, rtt_ms
+               FROM reading
+               WHERE hour_iso >= ?
+               ORDER BY hour_iso""",
+            (jam[0],),
+        ):
+            imei = r["imei"]
+            tmat_v = r["tmat_cm"]
+            rain_v = r["rain_mm"]
+            if rain_v is not None and rain_v > 0:
+                hujan_24[imei] = hujan_24.get(imei, 0.0) + float(rain_v)
+            cells_by_imei.setdefault(imei, []).append(
+                {
+                    "h": r["hour_iso"],
+                    "t": tmat_v,
+                    "r": rain_v,
+                    "s": r["soil_pct"],
+                    "b": r["batt_soc"],
+                    "n": r["rtt_ms"],
+                    "z": zona(tmat_v, a),
+                }
+            )
+
+    daftar_perlu_raw: list[dict[str, Any]] = []
+    stations_json: list[dict[str, Any]] = []
+    for s in stasiun:
+        imei = s["imei"]
+        status, lama, kelas = status_pengiriman(s["terakhir"], sekarang, a)
+        age_hours: float | None = None
+        if s["terakhir"]:
+            age_hours = round(
+                max(0.0, (sekarang - parse_hour(s["terakhir"])).total_seconds() / 3600.0),
+                2,
+            )
+        label_b, kelas_b = status_baterai(s["batt_soc"], a)
+        label_s, kelas_s = status_sinyal(s["rtt_ms"], a)
+        z = zona(s["nilai_terakhir"], a)
+        masalah_raw = masalah_alat(conn, s, sekarang, a)
+        perhatian_raw = indikator_perhatian(conn, s, a)
+        if masalah_raw:
+            daftar_perlu_raw.append({"s": s, "masalah": masalah_raw})
+        stations_json.append(
+            {
+                "imei": imei,
+                "name": s["name"],
+                "region": s["region"] or "",
+                "pt": s["pt"] or "",
+                "estate": s["estate"] or "",
+                "block": s["block"] or "",
+                "uplink": (s["uplink_mode"] or ""),
+                "netra_url": f"{NETRA_SINGLE}{imei}",
+                "terakhir": s["terakhir"],
+                "terakhir_jam": label_jam(s["terakhir"]) if s["terakhir"] else "",
+                "terakhir_label": label_lengkap(s["terakhir"]) if s["terakhir"] else "",
+                "status": status,
+                "status_kelas": kelas,
+                "lama": lama,
+                "age_hours": age_hours,
+                "tmat_cm": s["nilai_terakhir"],
+                "zona": z,
+                "zona_label": NAMA_ZONA[z],
+                "batt_soc": s["batt_soc"],
+                "batt_v": s["batt_v"],
+                "batt_temp": s["batt_temp"],
+                "batt_label": label_b,
+                "batt_kelas": kelas_b,
+                "rtt_ms": s["rtt_ms"],
+                "sinyal_label": label_s,
+                "sinyal_kelas": kelas_s,
+                "hujan_24": round(hujan_24.get(imei, 0.0), 1),
+                "perlu_dicek": bool(masalah_raw),
+                "masalah": _format_masalah_json(masalah_raw),
+                "perhatian": _format_perhatian_json(perhatian_raw),
+                "cells": cells_by_imei.get(imei, []),
+            }
+        )
+
+    area_list = _daftar_area(stasiun)
+    pt_list = sorted({s["pt"] for s in stasiun if s["pt"]})
+    paket_wa = daftar_paket_wa(stasiun, daftar_perlu_raw, sekarang, "", "", a)
+
+    return {
+        "generated_at": iso_utc(sekarang),
+        "generated_label": label_waktu(sekarang),
+        "latest_hour": jam[-1] if jam else None,
+        "latest_label": label_lengkap(jam[-1]) if jam else "",
+        "aturan": a.ke_dict(),
+        "jam": jam,
+        "jam_labels": jam_labels,
+        "area_list": area_list,
+        "pt_list": pt_list,
+        "stations": stations_json,
+        "paket_wa": paket_wa,
+    }
 
 
-def label_tanggal_iso(tgl: str) -> str:
-    """Ubah YYYY-MM-DD menjadi format EYD, misalnya 10 Desember 2026."""
-    try:
-        d = datetime.strptime(tgl, "%Y-%m-%d").date()
-    except ValueError:
-        return tgl
-    return f"{d.day} {BULAN[d.month]} {d.year}"
+def build_stasiun_payload(
+    conn: sqlite3.Connection,
+    imei: str,
+    dari: str = "",
+    sampai: str = "",
+    hari: int = 14,
+    sekarang: datetime | None = None,
+    aturan: AturanAmbang | None = None,
+) -> dict[str, Any] | None:
+    """Bangun payload JSON untuk /api/stasiun/<imei>.json dan panel cepat drawer."""
+    sekarang = sekarang or datetime.now(timezone.utc)
+    a = aturan if aturan is not None else muat_aturan()
+    s = conn.execute(
+        """SELECT s.imei, s.name, s.region, s.pt, s.estate, s.block,
+                  r.hour_iso AS terakhir, r.tmat_cm AS nilai_terakhir,
+                  r.rain_mm, r.soil_pct, r.batt_soc, r.batt_v,
+                  r.batt_cur, r.batt_temp, r.rtt_ms, r.uplink_mode, r.sat
+           FROM station s
+           LEFT JOIN reading r ON r.imei = s.imei
+             AND r.hour_iso = (SELECT MAX(hour_iso) FROM reading WHERE imei = s.imei)
+           WHERE s.imei = ?""",
+        (imei,),
+    ).fetchone()
+    if s is None:
+        return None
+
+    dari_iso, sampai_iso, dari_s, sampai_s = rentang_hari(dari, sampai, hari=hari)
+    rentang_eyd = f"{label_tanggal_iso(dari_s)} sampai {label_tanggal_iso(sampai_s)}"
+    rows_db = conn.execute(
+        """SELECT hour_iso, tmat_cm, rain_mm, soil_pct, batt_soc, batt_v,
+                  batt_temp, rtt_ms, uplink_mode, sat
+           FROM reading
+           WHERE imei = ? AND hour_iso >= ? AND hour_iso < ?
+           ORDER BY hour_iso""",
+        (imei, dari_iso, sampai_iso),
+    ).fetchall()
+
+    rows_arr = [
+        [
+            int(parse_hour(r["hour_iso"]).timestamp() * 1000),
+            r["tmat_cm"],
+            r["rain_mm"],
+            r["soil_pct"],
+            r["batt_soc"],
+            r["batt_v"],
+            r["batt_temp"],
+            r["rtt_ms"],
+            r["uplink_mode"],
+            r["sat"],
+        ]
+        for r in rows_db
+    ]
+
+    status_lbl, lama, status_cls = status_pengiriman(s["terakhir"], sekarang, a)
+    masalah_raw = masalah_alat(conn, s, sekarang, a)
+    perhatian_raw = indikator_perhatian(conn, s, a)
+
+    terakhir_obj: dict[str, Any] | None = None
+    if s["terakhir"]:
+        z = zona(s["nilai_terakhir"], a)
+        lbl_b, cls_b = status_baterai(s["batt_soc"], a)
+        lbl_s, cls_s = status_sinyal(s["rtt_ms"], a)
+        terakhir_obj = {
+            "hour_iso": s["terakhir"],
+            "waktu_label": label_lengkap(s["terakhir"]),
+            "tmat_cm": s["nilai_terakhir"],
+            "zona": z,
+            "zona_label": NAMA_ZONA[z],
+            "rain_mm": s["rain_mm"],
+            "soil_pct": s["soil_pct"],
+            "batt_soc": s["batt_soc"],
+            "batt_v": s["batt_v"],
+            "batt_temp": s["batt_temp"],
+            "batt_label": lbl_b,
+            "batt_kelas": cls_b,
+            "rtt_ms": s["rtt_ms"],
+            "sinyal_label": lbl_s,
+            "sinyal_kelas": cls_s,
+            "sat": s["sat"],
+            "uplink": s["uplink_mode"] or "",
+        }
+
+    return {
+        "station": {
+            "imei": s["imei"],
+            "name": s["name"],
+            "region": s["region"] or "",
+            "pt": s["pt"] or "",
+            "estate": s["estate"] or "",
+            "block": s["block"] or "",
+            "uplink": s["uplink_mode"] or "",
+            "netra_url": f"{NETRA_SINGLE}{s['imei']}",
+        },
+        "status": {
+            "label": status_lbl,
+            "lama": lama,
+            "kelas": status_cls,
+        },
+        "aturan": a.ke_dict(),
+        "rentang": {
+            "dari": dari_s,
+            "sampai": sampai_s,
+            "label": rentang_eyd,
+        },
+        "terakhir": terakhir_obj,
+        "masalah": _format_masalah_json(masalah_raw),
+        "perhatian": _format_perhatian_json(perhatian_raw),
+        "rows": rows_arr,
+    }
+
+
+def _sidebar_counts(
+    conn: sqlite3.Connection | None,
+    sekarang: datetime,
+    aturan: AturanAmbang,
+) -> tuple[list[sqlite3.Row], dict[str, int], dict[str, int], dict[str, int], int]:
+    if conn is None:
+        return [], {}, {}, {}, 0
+    stasiun = muat_stasiun(conn)
+    area_cnt: dict[str, int] = {}
+    pt_cnt: dict[str, int] = {}
+    pt_masalah: dict[str, int] = {}
+    total_masalah = 0
+    for s in stasiun:
+        reg = s["region"] or ""
+        if reg:
+            area_cnt[reg] = area_cnt.get(reg, 0) + 1
+        pt_n = s["pt"] or ""
+        if pt_n:
+            pt_cnt[pt_n] = pt_cnt.get(pt_n, 0) + 1
+        if masalah_alat(conn, s, sekarang, aturan):
+            total_masalah += 1
+            if pt_n:
+                pt_masalah[pt_n] = pt_masalah.get(pt_n, 0) + 1
+    return stasiun, area_cnt, pt_cnt, pt_masalah, total_masalah
+
+
+def render_sidebar(
+    stasiun: list[sqlite3.Row],
+    area_cnt: dict[str, int],
+    pt_cnt: dict[str, int],
+    pt_masalah: dict[str, int],
+    total_masalah: int,
+    area: str = "",
+    pt: str = "",
+    hanya_masalah: bool = False,
+    is_dashboard: bool = True,
+) -> str:
+    total = len(stasiun)
+    area_list = _daftar_area(stasiun)
+    pt_list = sorted(pt_cnt)
+
+    aktif_semua = is_dashboard and not hanya_masalah and not area and not pt
+    aktif_masalah = is_dashboard and hanya_masalah
+    cls_semua = " is-active" if aktif_semua else ""
+    aria_semua = ' aria-current="page"' if aktif_semua else ""
+    cls_masalah = " is-active" if aktif_masalah else ""
+    aria_masalah = ' aria-current="page"' if aktif_masalah else ""
+    badge_masalah_cls = " is-danger" if total_masalah > 0 else ""
+
+    xlsx_href = "/unduh/matriks.xlsx" + qs(
+        area=area, pt=pt, masalah="1" if hanya_masalah else ""
+    )
+
+    area_links = []
+    for a_name in area_list:
+        aktif_a = is_dashboard and area == a_name and not pt
+        cls_a = " is-active" if aktif_a else ""
+        aria_a = ' aria-current="page"' if aktif_a else ""
+        cnt_a = area_cnt.get(a_name, 0)
+        area_links.append(
+            f'<a class="nav-link{cls_a}" href="/{qs(area=a_name)}"'
+            f'{" data-nav-area=\"" + esc(a_name) + "\"" if is_dashboard else ""}'
+            f"{aria_a}>"
+            f'<span class="nav-ico">{IKON_AREA}</span>'
+            f'<span class="nav-label">{esc(a_name)}</span>'
+            f'<span class="nav-badge">{cnt_a}</span>'
+            "</a>"
+        )
+
+    pt_links = []
+    for pt_name in pt_list:
+        aktif_p = is_dashboard and pt == pt_name
+        cls_p = " is-active" if aktif_p else ""
+        aria_p = ' aria-current="page"' if aktif_p else ""
+        kena = pt_masalah.get(pt_name, 0)
+        tot_p = pt_cnt.get(pt_name, 0)
+        badge_cls = " is-danger" if kena > 0 else ""
+        badge_txt = f"{kena}!" if kena > 0 else str(tot_p)
+        badge_title = (
+            f"{kena} dari {tot_p} alat perlu dicek"
+            if kena > 0
+            else f"{tot_p} alat normal"
+        )
+        dot_cls = "dot-danger" if kena > 0 else "dot-ok"
+        pt_links.append(
+            f'<a class="nav-link{cls_p}" href="/{qs(area=area, pt=pt_name)}"'
+            f'{" data-nav-pt=\"" + esc(pt_name) + "\"" if is_dashboard else ""}'
+            f"{aria_p}>"
+            f'<span class="nav-ico"><i class="dot {dot_cls}" aria-hidden="true"></i></span>'
+            f'<span class="nav-label">{esc(pt_name)}</span>'
+            f'<span class="nav-badge{badge_cls}" title="{esc(badge_title)}">{esc(badge_txt)}</span>'
+            "</a>"
+        )
+
+    wa_item = (
+        f'<button type="button" class="nav-link" id="nav-open-wa">'
+        f'<span class="nav-ico">{IKON_WA}</span>'
+        '<span class="nav-label">Pesan WhatsApp</span>'
+        "</button>"
+        if is_dashboard
+        else (
+            f'<a class="nav-link" href="/#seksi-perlu-dicek">'
+            f'<span class="nav-ico">{IKON_WA}</span>'
+            '<span class="nav-label">Pesan WhatsApp</span>'
+            "</a>"
+        )
+    )
+
+    grup_pt = (
+        '<div class="nav-group">'
+        '<div class="nav-group-label">Perusahaan (PT)</div>'
+        + "".join(pt_links)
+        + "</div>"
+        if pt_links
+        else ""
+    )
+
+    return (
+        '<aside class="sidebar" id="sidebar" aria-label="Navigasi utama">'
+        '<a class="sidebar-brand" href="/">'
+        f'<span class="brand-mark">{IKON_BRAND}</span>'
+        '<span class="brand-text"><b>Arsip TMAT</b><small>Pemantauan gambut</small></span>'
+        "</a>"
+        '<nav class="sidebar-nav" aria-label="Menu dasbor">'
+        '<div class="nav-group">'
+        '<div class="nav-group-label">Menu</div>'
+        f'<a class="nav-link{cls_semua}" href="/"'
+        f'{" data-nav-filter=\"semua\"" if is_dashboard else ""}{aria_semua}>'
+        f'<span class="nav-ico">{IKON_RINGKASAN}</span>'
+        '<span class="nav-label">Ringkasan</span>'
+        f'<span class="nav-badge" data-nav-badge="semua">{total}</span>'
+        "</a>"
+        f'<a class="nav-link{cls_masalah}" href="/?masalah=1#seksi-perlu-dicek"'
+        f'{" data-nav-filter=\"masalah\"" if is_dashboard else ""}{aria_masalah}>'
+        f'<span class="nav-ico">{IKON_PERINGATAN}</span>'
+        '<span class="nav-label">Perlu dicek</span>'
+        f'<span class="nav-badge{badge_masalah_cls}" data-nav-badge="masalah">{total_masalah}</span>'
+        "</a>"
+        f'<a class="nav-link" href="/#seksi-matriks"'
+        f'{" data-nav-filter=\"matriks\"" if is_dashboard else ""}>'
+        f'<span class="nav-ico">{IKON_MATRIKS}</span>'
+        '<span class="nav-label">Matriks 24 jam</span>'
+        "</a>"
+        "</div>"
+        '<div class="nav-group">'
+        '<div class="nav-group-label">Area</div>'
+        + "".join(area_links)
+        + "</div>"
+        + grup_pt
+        + '<div class="nav-group">'
+        '<div class="nav-group-label">Alat bantu</div>'
+        + wa_item
+        + f'<a class="nav-link" id="nav-xlsx" href="{xlsx_href}">'
+        f'<span class="nav-ico">{IKON_UNDUH}</span>'
+        '<span class="nav-label">Unduh Excel</span>'
+        "</a>"
+        "</div>"
+        "</nav>"
+        '<div class="sidebar-foot">'
+        '<span class="nav-label">Sumber: datalab.netra360.id</span>'
+        "</div>"
+        "</aside>"
+        '<div class="backdrop" id="sidebar-backdrop"></div>'
+    )
+
+
+def render_topbar(
+    judul: str,
+    induk: tuple[str, str] | None = None,
+    show_sync: bool = False,
+) -> str:
+    jejak = (
+        f'<a href="{induk[1]}">{esc(induk[0])}</a><span class="sep" aria-hidden="true">/</span>'
+        if induk
+        else ""
+    )
+    sync_html = (
+        '<span class="sync-pill" id="status-sync-label" role="status" aria-live="polite">Data siap</span>'
+        '<label class="autorefresh-toggle" title="Perbarui otomatis setiap 5 menit">'
+        '<input type="checkbox" id="toggle-autorefresh"><span>Auto 5 mnt</span></label>'
+        f'<button type="button" class="btn btn-icon" id="btn-refresh" '
+        f'aria-label="Muat ulang data" title="Muat ulang data">{IKON_MUAT_ULANG}</button>'
+        if show_sync
+        else ""
+    )
+    return (
+        '<header class="topbar"><div class="topbar-inner">'
+        f'<button type="button" class="btn btn-icon" id="btn-sidebar-toggle" '
+        f'aria-expanded="true" aria-label="Ciutkan navigasi" title="Ciutkan navigasi">{IKON_SIDEBAR}</button>'
+        f'<div class="crumb">{jejak}<span>{esc(judul)}</span></div>'
+        f'<button type="button" class="cmd-trigger" id="btn-cmd-open" '
+        f'aria-label="Cari alat atau perintah">{IKON_CARI}'
+        '<span>Cari alat atau perintah...</span><kbd>Ctrl K</kbd></button>'
+        '<div class="topbar-actions">'
+        f"{sync_html}"
+        f'<button type="button" class="btn btn-icon" id="btn-theme-toggle" '
+        f'aria-pressed="false" aria-label="Ganti ke mode gelap" title="Ganti ke mode gelap">{IKON_BULAN}</button>'
+        "</div>"
+        "</div></header>"
+    )
+
+
+def render_cmd_overlay() -> str:
+    return (
+        '<div class="cmd-overlay" id="cmd-overlay" hidden>'
+        '<div class="cmd-dialog" id="cmd-dialog" role="dialog" aria-modal="true" '
+        'aria-label="Palet perintah">'
+        '<div class="cmd-input-wrap">'
+        f"{IKON_CARI}"
+        '<input type="text" id="cmd-input" placeholder="Cari nama alat, PT, area, atau perintah..." '
+        'autocomplete="off" spellcheck="false" aria-label="Cari perintah">'
+        f'<button type="button" class="btn btn-icon btn-sm" id="cmd-close" aria-label="Tutup">{IKON_TUTUP}</button>'
+        "</div>"
+        '<div class="cmd-list" id="cmd-results" role="listbox" aria-label="Hasil pencarian"></div>'
+        "</div></div>"
+    )
+
+
+def render_dashboard_overlays() -> str:
+    return (
+        '<div class="drawer-overlay" id="drawer-overlay" hidden>'
+        '<aside class="drawer" id="station-drawer" role="dialog" aria-modal="true" '
+        'aria-labelledby="drawer-title" tabindex="-1">'
+        '<div class="drawer-head">'
+        '<div><h2 id="drawer-title">Detail alat</h2>'
+        '<p class="card-sub" id="drawer-sub"></p></div>'
+        f'<button type="button" class="btn btn-icon btn-sm" id="drawer-close" aria-label="Tutup panel">{IKON_TUTUP}</button>'
+        "</div>"
+        '<div class="drawer-body" id="drawer-body"></div>'
+        '<div class="drawer-foot">'
+        '<a class="btn btn-primary" id="drawer-detail-link" href="/">Buka halaman lengkap</a>'
+        f'<a class="btn" id="drawer-netra-link" href="#" target="_blank" rel="noopener noreferrer" hidden>'
+        f"Netra360 {IKON_LUAR}</a>"
+        "</div>"
+        "</aside></div>"
+        '<div class="modal-overlay" id="wa-modal-overlay" hidden>'
+        '<div class="modal" id="wa-modal" role="dialog" aria-modal="true" '
+        'aria-labelledby="wa-modal-title" tabindex="-1">'
+        '<div class="modal-head">'
+        '<div><h2 id="wa-modal-title">Pesan WhatsApp</h2>'
+        '<p class="card-sub">Hanya memuat gangguan pengiriman dan baterai lemah. '
+        "Baterai waspada dan sinyal lemah tetap di dasbor.</p></div>"
+        f'<button type="button" class="btn btn-icon btn-sm" id="wa-modal-close" aria-label="Tutup">{IKON_TUTUP}</button>'
+        "</div>"
+        '<div class="modal-body">'
+        '<div class="wa-controls">'
+        '<div class="wa-tabs" id="wa-kat-tabs" role="tablist" aria-label="Kategori laporan WhatsApp">'
+        '<button type="button" role="tab" aria-selected="true" class="is-active" data-wa-kat="semua">Gabungan</button>'
+        '<button type="button" role="tab" aria-selected="false" data-wa-kat="tidak-upload">Tidak upload</button>'
+        '<button type="button" role="tab" aria-selected="false" data-wa-kat="baterai">Baterai lemah</button>'
+        "</div>"
+        '<select class="select" id="wa-pt-select" aria-label="Pilih PT untuk pesan WhatsApp">'
+        '<option value="">Semua PT</option></select>'
+        "</div>"
+        '<textarea class="wa-preview" id="wa-preview" readonly '
+        'aria-label="Pratinjau pesan WhatsApp"></textarea>'
+        '<p class="catatan" id="wa-copy-status" role="status" aria-live="polite"></p>'
+        "</div>"
+        '<div class="modal-foot">'
+        f'<button type="button" class="btn btn-primary" id="wa-copy-btn">{IKON_SALIN} Salin teks WhatsApp</button>'
+        "</div>"
+        "</div></div>"
+        '<div class="matriks-tip" id="matriks-tip" role="tooltip" hidden></div>'
+    )
+
+
+def render(
+    judul: str,
+    isi: str,
+    topbar_html: str,
+    sidebar_html: str = "",
+    overlays_html: str = "",
+    scripts_html: str = "",
+) -> str:
+    css_href = asset_url("app.css")
+    return (
+        f'<!doctype html><html lang="id"><head><meta charset="utf-8">'
+        f'<meta name="viewport" content="width=device-width,initial-scale=1">'
+        f'<link rel="icon" type="image/svg+xml" href="{FAVICON_DATA}">'
+        f"<title>{esc(judul)}</title>"
+        f"{ANTI_FOUC_HEAD}"
+        f'<link rel="stylesheet" href="{css_href}">'
+        f"</head><body>{ANTI_FOUC_BODY}"
+        f'<div class="app-shell">{sidebar_html}'
+        f'<div class="app-main">{topbar_html}'
+        f'<main class="content-wrap">{isi}</main>'
+        f"</div></div>"
+        f"{overlays_html}{scripts_html}</body></html>"
+    )
 
 
 def pita_24_jam(
@@ -817,12 +896,13 @@ def pita_24_jam(
     jam: list[str],
     nilai: dict[tuple[str, str], float | None],
     hujan_mm: float,
+    aturan: AturanAmbang | None = None,
 ) -> str:
     """Pita 24 ruas warna zona untuk layar HP agar tren 24 jam tetap terbaca."""
     hitung = {"kering": 0, "ideal": 0, "dangkal": 0, "kosong": 0}
     ruas: list[str] = []
     for h in jam:
-        z = zona(nilai.get((imei, h)))
+        z = zona(nilai.get((imei, h)), aturan)
         hitung[z] += 1
         ruas.append(f'<span class="{z}"></span>')
     bagian = [
@@ -839,20 +919,42 @@ def pita_24_jam(
     )
 
 
+def _stacked_bar_html(segments: list[tuple[str, int, str]], total: int) -> str:
+    if total <= 0:
+        return '<span class="sb-seg sb-muted" style="width:100%" title="Belum ada alat"></span>'
+    out: list[str] = []
+    for label, count, cls in segments:
+        if count <= 0:
+            continue
+        pct = (count / total) * 100.0
+        pct_label = f"{round(pct)}%"
+        teks = pct_label if pct >= 12 else ""
+        out.append(
+            f'<span class="sb-seg {cls}" style="width:{pct:.2f}%" '
+            f'title="{esc(f"{label}: {count} alat ({pct_label})")}">{teks}</span>'
+        )
+    return "".join(out)
+
+
 def blok_perlu_dicek(
-    daftar: list[dict], total: int, area: str, pt: str, sekarang: datetime
+    daftar: list[dict[str, Any]],
+    total: int,
+    area: str,
+    pt: str,
+    sekarang: datetime,
+    aturan: AturanAmbang | None = None,
 ) -> tuple[str, str]:
     if not daftar:
         return (
             f'<p class="aman-bar"><i class="dot dot-ok" aria-hidden="true"></i>'
-            f"Semua {total} alat aktif, baterai dan sinyal normal.</p>",
+            f"Semua {total} alat aktif dan baterai normal.</p>",
             "",
         )
-    baris = []
+    baris: list[str] = []
     for d in daftar:
         s = d["s"]
         kritis = any(kelas == "s-tidak" for _, kelas, _, _, _ in d["masalah"])
-        titik = "dot-red" if kritis else "dot-amber"
+        titik = "dot-danger" if kritis else "dot-warn"
         lencana = "".join(
             f'<span class="tag {kelas}">{esc(teks)}</span>'
             for teks, kelas, _, _, _ in d["masalah"]
@@ -866,8 +968,9 @@ def blok_perlu_dicek(
         )
         if sejak and sejak != waktu:
             ket += f" · sejak <time>{esc(sejak)}</time>"
+        z = zona(s["nilai_terakhir"], aturan)
         tmat_ket = (
-            f'TMAT <span class="angka">{num(s["nilai_terakhir"])} cm</span> ({NAMA_ZONA[zona(s["nilai_terakhir"])]})'
+            f'TMAT <span class="angka">{num(s["nilai_terakhir"])} cm</span> ({NAMA_ZONA[z]})'
             if s["nilai_terakhir"] is not None
             else "TMAT kosong"
         )
@@ -875,17 +978,21 @@ def blok_perlu_dicek(
             x for x in (s["pt"], s["region"], (s["uplink_mode"] or "").upper()) if x
         )
         tautan_netra = f"{NETRA_SINGLE}{s['imei']}"
+        detail_href = f"/stasiun/{esc(s['imei'])}{qs(area=area, pt=pt)}"
         baris.append(
-            f'<li><div class="isu-utama"><div class="isu-baris1">'
-            f'<a class="isu-nama" href="/stasiun/{esc(s["imei"])}'
-            f'{qs(area=area, pt=pt) if (area or pt) else ""}">'
-            f'<i class="dot {titik}" aria-hidden="true"></i>{esc(s["name"])}</a>'
+            f'<li class="isu-item">'
+            f'<div class="isu-main"><div class="isu-top">'
+            f'<button type="button" class="isu-nama" data-open-drawer="{esc(s["imei"])}">'
+            f'<i class="dot {titik}" aria-hidden="true"></i>{esc(s["name"])}</button>'
             f"{lencana}</div>"
-            f'<p class="isu-ket">{esc(lokasi)} · {tmat_ket} · {ket}</p></div>'
-            f'<a class="isu-link" href="{esc(tautan_netra)}" target="_blank" '
-            f'rel="noopener noreferrer">Netra360 {IKON_LUAR}</a></li>'
+            f'<p class="isu-meta">{esc(lokasi)} · {tmat_ket} · {ket}</p></div>'
+            f'<div class="isu-actions">'
+            f'<a class="btn btn-sm btn-ghost" href="{detail_href}">Detail</a>'
+            f'<a class="btn btn-sm btn-ghost" href="{esc(tautan_netra)}" '
+            f'target="_blank" rel="noopener noreferrer">Netra360 {IKON_LUAR}</a>'
+            f"</div></li>"
         )
-    teks = teks_whatsapp(daftar, total, area, pt, sekarang)
+    teks = teks_whatsapp(daftar, total, area, pt, sekarang, "semua", aturan)
     return f'<ul class="isu-list">{"".join(baris)}</ul>', teks
 
 
@@ -895,9 +1002,12 @@ def halaman_matriks(
     pt: str,
     hanya_masalah: bool,
     sekarang: datetime | None = None,
+    aturan: AturanAmbang | None = None,
 ) -> tuple[str, str, str]:
     sekarang = sekarang or datetime.now(timezone.utc)
-    jam = jam_terakhir(conn)
+    a = aturan if aturan is not None else muat_aturan()
+    payload = build_matriks_payload(conn, sekarang, a)
+    jam = payload["jam"]
     stasiun = muat_stasiun(conn)
     if not jam or not stasiun:
         return (
@@ -907,13 +1017,15 @@ def halaman_matriks(
             "Arsip TMAT per jam",
         )
 
-    semua_pt = sorted({s["pt"] for s in stasiun if s["pt"]})
+    area_list: list[str] = payload["area_list"]
+    semua_pt: list[str] = payload["pt_list"]
     lingkup = [
         s
         for s in stasiun
         if (not area or s["region"] == area) and (not pt or s["pt"] == pt)
     ]
-    masalah_map = {s["imei"]: masalah_alat(conn, s, sekarang) for s in lingkup}
+    masalah_map = {s["imei"]: masalah_alat(conn, s, sekarang, a) for s in lingkup}
+    perhatian_map = {s["imei"]: indikator_perhatian(conn, s, a) for s in lingkup}
     daftar_perlu = [
         {"s": s, "masalah": masalah_map[s["imei"]]}
         for s in lingkup
@@ -932,65 +1044,231 @@ def halaman_matriks(
             hujan_24[r["imei"]] = hujan_24.get(r["imei"], 0.0) + float(r["rain_mm"])
 
     total = len(lingkup)
+    c_aktif = 0
+    c_lambat = 0
+    c_tidak = 0
+    c_kosong_data = 0
+    c_bat_lemah = 0
+    c_ideal = 0
+    c_kering = 0
+    c_dangkal = 0
+    c_zona_kosong = 0
+    c_hujan = 0
+    uplink_set: set[str] = set()
+
+    for s in stasiun:
+        if s["uplink_mode"]:
+            uplink_set.add(str(s["uplink_mode"]).upper())
+
+    for s in lingkup:
+        st_lbl = status_pengiriman(s["terakhir"], sekarang, a)[0]
+        if st_lbl == "Aktif":
+            c_aktif += 1
+        elif st_lbl == "Terlambat":
+            c_lambat += 1
+        elif st_lbl == "Tidak kirim":
+            c_tidak += 1
+        else:
+            c_kosong_data += 1
+        if status_baterai(s["batt_soc"], a)[1] == "s-tidak":
+            c_bat_lemah += 1
+        z = zona(s["nilai_terakhir"], a)
+        if z == "ideal":
+            c_ideal += 1
+        elif z == "kering":
+            c_kering += 1
+        elif z == "dangkal":
+            c_dangkal += 1
+        else:
+            c_zona_kosong += 1
+        if hujan_24.get(s["imei"], 0.0) > 0:
+            c_hujan += 1
+
     jumlah_masalah = len(daftar_perlu)
-    jumlah_aktif = sum(
-        1 for s in lingkup if status_pengiriman(s["terakhir"], sekarang)[2] == "s-aktif"
-    )
-    jumlah_kering = sum(1 for s in lingkup if zona(s["nilai_terakhir"]) == "kering")
-    jumlah_hujan = sum(1 for s in lingkup if hujan_24.get(s["imei"], 0.0) > 0)
 
-    tautan_toggle_masalah = "/" + qs(
-        area=area, pt=pt, masalah="" if hanya_masalah else "1"
-    )
-    tautan_xlsx = f'/unduh/matriks.xlsx{qs(area=area, pt=pt, masalah="1" if hanya_masalah else "")}'
-    dot_masalah = "dot-red" if jumlah_masalah > 0 else "dot-ok"
-    kelas_masalah = " is-kritis" if jumlah_masalah > 0 else ""
-    kelas_kering = " is-kering" if jumlah_kering > 0 else ""
-    kelas_hujan = " is-hujan" if jumlah_hujan > 0 else ""
+    def _pct(n: int) -> str:
+        return f"{round((n / total) * 100)}%" if total > 0 else "0%"
 
-    status_strip = (
-        '<div class="status-strip" aria-label="Ringkasan kondisi alat">'
-        '<div class="stat-group">'
-        f'<a class="stat-item{kelas_masalah}" href="{tautan_toggle_masalah}">'
-        f'<i class="dot {dot_masalah}" aria-hidden="true"></i><b>{jumlah_masalah}</b> perlu dicek</a>'
-        '<span class="stat-item">'
-        f'<i class="dot dot-ok" aria-hidden="true"></i><b>{jumlah_aktif}/{total}</b> aktif</span>'
-        f'<span class="stat-item{kelas_kering}">'
-        f'<i class="dot dot-dry" aria-hidden="true"></i><b>{jumlah_kering}</b> zona kering</span>'
-        f'<span class="stat-item{kelas_hujan}">'
-        f'<i class="dot dot-wet" aria-hidden="true"></i><b>{jumlah_hujan}</b> hujan 24 jam</span>'
-        "</div>"
-        f'<a class="btn btn-kecil" href="{tautan_xlsx}">{IKON_UNDUH} Unduh Excel</a>'
-        "</div>"
+    bar_status_html = _stacked_bar_html(
+        [
+            ("Aktif", c_aktif, "sb-ok"),
+            ("Terlambat", c_lambat, "sb-warn"),
+            ("Tidak kirim", c_tidak, "sb-danger"),
+            ("Tidak ada data", c_kosong_data, "sb-muted"),
+        ],
+        total,
     )
+    bar_zona_html = _stacked_bar_html(
+        [
+            ("Ideal", c_ideal, "sb-ideal"),
+            ("Kering", c_kering, "sb-dry"),
+            ("Sangat dangkal", c_dangkal, "sb-wet"),
+            ("Tanpa angka", c_zona_kosong, "sb-muted"),
+        ],
+        total,
+    )
+
+    tautan_xlsx = "/unduh/matriks.xlsx" + qs(
+        area=area, pt=pt, masalah="1" if hanya_masalah else ""
+    )
+    latest_label = label_lengkap(jam[-1])
+    area_text = "Kalimantan Barat dan Riau"
+
+    page_head = (
+        '<section class="page-head">'
+        '<div class="page-head-main">'
+        '<div class="page-title-row">'
+        "<h1>Arsip TMAT per jam</h1>"
+        '<span class="live-badge"><i class="dot dot-ok" aria-hidden="true"></i>Data terbaru</span>'
+        "</div>"
+        f'<p class="page-subtitle"><span class="angka">{len(tampil)} alat</span> · '
+        f'<span class="angka">{esc(latest_label)}</span> · {area_text}</p>'
+        "</div>"
+        '<div class="page-head-actions">'
+        f'<button type="button" class="btn btn-primary" id="btn-buka-wa">{IKON_WA} Pesan WhatsApp</button>'
+        f'<a class="btn" id="btn-unduh-xlsx" href="{tautan_xlsx}">{IKON_UNDUH} Unduh Excel</a>'
+        "</div>"
+        "</section>"
+    )
+
+    bat_lemah_batas = num(a.baterai_lemah_maks, 0)
+    kering_batas = num(a.tmat_kering_batas, 0)
+    dangkal_batas = num(a.tmat_dangkal_batas, 0)
+
+    overview_grid = (
+        '<section class="overview-grid" aria-label="Ringkasan kondisi alat">'
+        '<article class="card" id="card-status-alat">'
+        '<div class="card-head">'
+        '<div><h2 class="card-title">Status pengiriman</h2>'
+        '<p class="card-sub">Klik baris untuk menyaring matriks.</p></div>'
+        '<div class="card-kpi">'
+        f'<span class="kpi-num" id="metric-aktif-ratio">{c_aktif}/{total}</span>'
+        '<span class="kpi-sub">alat aktif</span>'
+        "</div></div>"
+        f'<div class="stacked-bar" id="bar-status-alat" role="img" '
+        f'aria-label="Sebaran status pengiriman alat">{bar_status_html}</div>'
+        '<div class="dist-rows">'
+        '<button type="button" class="dist-row" data-quick-status="Aktif" aria-pressed="false">'
+        '<i class="dot dot-ok" aria-hidden="true"></i>'
+        '<span class="dist-label">Aktif</span>'
+        f'<span class="dist-val">{c_aktif}</span><span class="dist-pct">{_pct(c_aktif)}</span></button>'
+        '<button type="button" class="dist-row" data-quick-status="Terlambat" aria-pressed="false">'
+        '<i class="dot dot-warn" aria-hidden="true"></i>'
+        '<span class="dist-label">Terlambat</span>'
+        f'<span class="dist-val">{c_lambat}</span><span class="dist-pct">{_pct(c_lambat)}</span></button>'
+        '<button type="button" class="dist-row" data-quick-status="Tidak kirim" aria-pressed="false">'
+        '<i class="dot dot-danger" aria-hidden="true"></i>'
+        '<span class="dist-label">Tidak kirim</span>'
+        f'<span class="dist-val">{c_tidak}</span><span class="dist-pct">{_pct(c_tidak)}</span></button>'
+        '<button type="button" class="dist-row" data-quick-status="Tidak ada data" aria-pressed="false">'
+        '<i class="dot" style="background:var(--border-strong)" aria-hidden="true"></i>'
+        '<span class="dist-label">Tidak ada data</span>'
+        f'<span class="dist-val">{c_kosong_data}</span><span class="dist-pct">{_pct(c_kosong_data)}</span></button>'
+        f'<button type="button" class="dist-row{" is-active" if hanya_masalah else ""}" '
+        f'data-quick-masalah="1" aria-pressed="{"true" if hanya_masalah else "false"}">'
+        '<i class="dot dot-danger" aria-hidden="true"></i>'
+        '<span class="dist-label">Perlu dicek (kirim &amp; baterai lemah)</span>'
+        f'<span class="dist-val" id="metric-perlu-dicek">{jumlah_masalah}</span>'
+        f'<span class="dist-pct">{_pct(jumlah_masalah)}</span></button>'
+        '<button type="button" class="dist-row" data-quick-baterai="1" aria-pressed="false">'
+        '<i class="dot dot-warn" aria-hidden="true"></i>'
+        f'<span class="dist-label">Baterai lemah (&le; {bat_lemah_batas}%)</span>'
+        f'<span class="dist-val" id="metric-baterai-lemah">{c_bat_lemah}</span>'
+        f'<span class="dist-pct">{_pct(c_bat_lemah)}</span></button>'
+        "</div></article>"
+        '<article class="card" id="card-kondisi-gambut">'
+        '<div class="card-head">'
+        '<div><h2 class="card-title">Kondisi gambut (KPN)</h2>'
+        '<p class="card-sub">Berdasarkan pembacaan TMAT terakhir.</p></div>'
+        '<div class="card-kpi">'
+        f'<span class="kpi-num" id="metric-hujan">{c_hujan}</span>'
+        '<span class="kpi-sub">alat hujan 24 jam</span>'
+        "</div></div>"
+        f'<div class="stacked-bar" id="bar-zona-kpn" role="img" '
+        f'aria-label="Sebaran zona kedalaman TMAT">{bar_zona_html}</div>'
+        '<div class="dist-rows">'
+        '<button type="button" class="dist-row" data-quick-zona="ideal" aria-pressed="false">'
+        '<i class="sw sw-ideal" aria-hidden="true"></i>'
+        f'<span class="dist-label">Ideal ({kering_batas} sampai {dangkal_batas} cm)</span>'
+        f'<span class="dist-val">{c_ideal}</span><span class="dist-pct">{_pct(c_ideal)}</span></button>'
+        '<button type="button" class="dist-row" data-quick-zona="kering" aria-pressed="false">'
+        '<i class="sw sw-dry" aria-hidden="true"></i>'
+        f'<span class="dist-label">Zona kering (&lt; {kering_batas} cm)</span>'
+        f'<span class="dist-val">{c_kering}</span><span class="dist-pct">{_pct(c_kering)}</span></button>'
+        '<button type="button" class="dist-row" data-quick-zona="dangkal" aria-pressed="false">'
+        '<i class="sw sw-wet" aria-hidden="true"></i>'
+        f'<span class="dist-label">Sangat dangkal (&gt; {dangkal_batas} cm)</span>'
+        f'<span class="dist-val">{c_dangkal}</span><span class="dist-pct">{_pct(c_dangkal)}</span></button>'
+        '<button type="button" class="dist-row" data-quick-zona="kosong" aria-pressed="false">'
+        '<i class="dot" style="background:var(--border-strong)" aria-hidden="true"></i>'
+        '<span class="dist-label">Tanpa angka</span>'
+        f'<span class="dist-val">{c_zona_kosong}</span><span class="dist-pct">{_pct(c_zona_kosong)}</span></button>'
+        "</div>"
+        "</article></section>"
+    )
+
+    blok, _teks_wa = blok_perlu_dicek(daftar_perlu, total, area, pt, sekarang, a)
+    cnt_kelas = " is-kritis" if jumlah_masalah > 0 else ""
 
     chip_area = "".join(
         f'<a href="/{qs(area=k, pt=pt, masalah="1" if hanya_masalah else "")}"'
+        f' data-area="{esc(k)}"'
+        f' class="{"is-active" if k == area else ""}"'
         f'{" aria-current=page" if k == area else ""}>{esc(k or "Semua area")}</a>'
-        for k in [""] + AREA
+        for k in [""] + area_list
     )
-    pilihan = "".join(
-        f'<option value="/{qs(area=area, pt=k, masalah="1" if hanya_masalah else "")}"'
-        f'{" selected" if k == pt else ""}>'
+    opt_pt = "".join(
+        f'<option value="{esc(k)}"{" selected" if k == pt else ""}>'
         f"{esc(k) if k else 'Semua PT'}</option>"
         for k in [""] + semua_pt
     )
-    filter_bar = (
-        '<nav class="toolbar" aria-label="Saring data">'
-        f'<span class="seg" role="group" aria-label="Area">{chip_area}</span>'
-        f'<span class="grup-chip"><span class="label">PT</span>'
-        f'<select aria-label="Pilih PT" onchange="location.href=this.value">{pilihan}</select></span>'
-        f'<a class="btn" href="{tautan_toggle_masalah}"'
-        f'{" aria-current=page" if hanya_masalah else ""}>Hanya perlu dicek</a>'
-        + (
-            '<a class="btn btn-ghost" href="/">Hapus filter</a>'
-            if (area or pt or hanya_masalah)
-            else ""
-        )
-        + "</nav>"
+    opt_uplink = "".join(
+        f'<option value="{esc(u)}">{esc(u)}</option>' for u in sorted(uplink_set)
     )
-
-    blok, teks_wa = blok_perlu_dicek(daftar_perlu, total, area, pt, sekarang)
+    filter_bar = (
+        '<div class="filter-bar" role="search" aria-label="Saring matriks">'
+        f'<div class="search-box">{IKON_CARI}'
+        '<input type="search" id="filter-search" placeholder="Cari alat, PT, estate, IMEI..." '
+        'autocomplete="off" aria-label="Cari alat"></div>'
+        f'<span class="seg" id="filter-area" role="group" aria-label="Area">{chip_area}</span>'
+        f'<select class="select" id="filter-pt" aria-label="Pilih PT">{opt_pt}</select>'
+        '<select class="select" id="filter-status" aria-label="Pilih status pengiriman">'
+        '<option value="">Semua status</option>'
+        '<option value="Aktif">Aktif</option>'
+        '<option value="Terlambat">Terlambat</option>'
+        '<option value="Tidak kirim">Tidak kirim</option>'
+        '<option value="Tidak ada data">Tidak ada data</option>'
+        "</select>"
+        '<select class="select" id="filter-zona" aria-label="Pilih zona TMAT">'
+        '<option value="">Semua zona</option>'
+        '<option value="kering">Kering</option>'
+        '<option value="ideal">Ideal</option>'
+        '<option value="dangkal">Sangat dangkal</option>'
+        '<option value="kosong">Tanpa angka</option>'
+        "</select>"
+        '<select class="select" id="filter-uplink" aria-label="Pilih sambungan">'
+        f'<option value="">Semua sambungan</option>{opt_uplink}</select>'
+        '<select class="select" id="filter-sort" aria-label="Urutkan alat">'
+        '<option value="default">Urut per PT</option>'
+        '<option value="nama">Nama A sampai Z</option>'
+        '<option value="status">Status pengiriman</option>'
+        '<option value="tmat-asc">TMAT terkering dulu</option>'
+        '<option value="tmat-desc">TMAT tertinggi dulu</option>'
+        '<option value="baterai-asc">Baterai terendah dulu</option>'
+        '<option value="rtt-desc">Jaringan terlambat dulu</option>'
+        "</select>"
+        f'<button type="button" class="chip-btn{" is-active" if hanya_masalah else ""}" '
+        f'id="btn-hanya-masalah" aria-pressed="{"true" if hanya_masalah else "false"}">'
+        f"{IKON_FILTER} Hanya perlu dicek</button>"
+        '<button type="button" class="chip-btn" data-filter-perhatian="baterai-waspada" '
+        'aria-pressed="false">Baterai waspada</button>'
+        '<button type="button" class="chip-btn" data-filter-perhatian="sinyal-lemah" '
+        'aria-pressed="false">Sinyal lemah</button>'
+        f'<button type="button" class="btn btn-ghost btn-sm" id="btn-reset-filter" '
+        f'{"disabled aria-disabled=\"true\"" if not (area or pt or hanya_masalah) else ""}>'
+        f"{IKON_RESET} Hapus filter</button>"
+        "</div>"
+    )
 
     kepala_band = "".join(
         f'<th class="jam" colspan="{n}">{esc(t)}</th>' for t, n in label_band(jam)
@@ -1014,10 +1292,10 @@ def halaman_matriks(
                 f'<tr class="grup"><th colspan="{len(jam) + 5}" scope="rowgroup">'
                 f"PT {esc(grup_sekarang or 'Tanpa PT')}</th></tr>"
             )
-        status, lama, kelas = status_pengiriman(s["terakhir"], sekarang)
-        label_b, kelas_b = status_baterai(s["batt_soc"])
-        label_s, kelas_s = status_sinyal(s["rtt_ms"])
-        z = zona(s["nilai_terakhir"])
+        status, lama, kelas = status_pengiriman(s["terakhir"], sekarang, a)
+        label_b, kelas_b = status_baterai(s["batt_soc"], a)
+        label_s, kelas_s = status_sinyal(s["rtt_ms"], a)
+        z = zona(s["nilai_terakhir"], a)
         up = (s["uplink_mode"] or "").upper() or "Sambungan tidak tercatat"
         if s["terakhir"] and s["nilai_terakhir"] is not None:
             ket = f"<b>{esc(up)}</b> · {NAMA_ZONA[z]} · {label_jam(s['terakhir'])}&nbsp;WIB"
@@ -1025,35 +1303,50 @@ def halaman_matriks(
             ket = f"<b>{esc(up)}</b> · angka kosong · {label_jam(s['terakhir'])}&nbsp;WIB"
         else:
             ket = f"<b>{esc(up)}</b> · belum pernah kirim"
+
+        perhatian_list = perhatian_map[s["imei"]]
+        perhatian_html = (
+            '<span class="perhatian-row">'
+            + "".join(
+                f'<span class="tag tag-info" title="{esc("Sejak " + p_sejak if p_sejak else p_teks)}">{esc(p_teks)}</span>'
+                for p_teks, _p_kelas, _p_waktu, p_sejak, _p_iso in perhatian_list
+            )
+            + "</span>"
+            if perhatian_list
+            else ""
+        )
+
         sel = "".join(
-            f'<td class="jam v {zona(nilai.get((s["imei"], h)))}{" hari-baru" if i in batas_hari else ""}">'
+            f'<td class="jam v {zona(nilai.get((s["imei"], h)), a)}'
+            f'{" hari-baru" if i in batas_hari else ""}" '
+            f'tabindex="0" data-imei="{esc(s["imei"])}" data-h="{esc(h)}">'
             f"{num(nilai.get((s['imei'], h)))}</td>"
             for i, h in enumerate(jam)
         )
-        pita = pita_24_jam(s["imei"], jam, nilai, hujan_24.get(s["imei"], 0.0))
+        pita = pita_24_jam(s["imei"], jam, nilai, hujan_24.get(s["imei"], 0.0), a)
 
-        # status sehat tampil tenang tanpa kotak pil agar gangguan langsung menonjol
         sel_status = (
             f'<span class="st-tenang"><i class="dot dot-ok" aria-hidden="true"></i>{esc(status)}</span>'
             if kelas == "s-aktif"
             else f'<span class="tag {kelas}">{esc(status)}</span>'
         )
         sel_baterai = (
-            f'<span class="val-tenang">{num(s["batt_soc"], 0)}%</span><span class="d">{esc(label_b)}</span>'
+            f'<span class="val-tenang">{num(s["batt_soc"], 0)}%</span><span class="sub-val">{esc(label_b)}</span>'
             if kelas_b in ("s-aktif", "")
-            else f'<span class="tag {kelas_b}">{num(s["batt_soc"], 0)}%</span><span class="d">{esc(label_b)}</span>'
+            else f'<span class="tag {kelas_b}">{num(s["batt_soc"], 0)}%</span><span class="sub-val">{esc(label_b)}</span>'
         )
         sel_jaringan = (
-            f'<span class="val-tenang">{num(s["rtt_ms"], 0)} ms</span><span class="d">{esc(label_s)}</span>'
+            f'<span class="val-tenang">{num(s["rtt_ms"], 0)} ms</span><span class="sub-val">{esc(label_s)}</span>'
             if kelas_s in ("s-aktif", "")
-            else f'<span class="tag {kelas_s}">{num(s["rtt_ms"], 0)} ms</span><span class="d">{esc(label_s)}</span>'
+            else f'<span class="tag {kelas_s}">{num(s["rtt_ms"], 0)} ms</span><span class="sub-val">{esc(label_s)}</span>'
         )
         baris.append(
-            f'<tr class="baris-alat"><th class="alat" scope="row">'
-            f'<a class="nama" href="/stasiun/{esc(s["imei"])}{qs(area=area, pt=pt)}">'
-            f'{esc(s["name"])}</a>'
-            f'<span class="lokasi">{ket}</span></th>'
-            f'<td class="status">{sel_status}<span class="d">{esc(lama)}</span></td>'
+            f'<tr class="baris-alat">'
+            f'<th class="alat" scope="row">'
+            f'<a class="nama" href="/stasiun/{esc(s["imei"])}{qs(area=area, pt=pt)}" '
+            f'data-open-drawer="{esc(s["imei"])}">{esc(s["name"])}</a>'
+            f'<span class="lokasi">{ket}</span>{perhatian_html}</th>'
+            f'<td class="status">{sel_status}<span class="sub-val">{esc(lama)}</span></td>'
             f'<td class="akhir v {z}" data-label="TMAT terakhir">{num(s["nilai_terakhir"])}</td>'
             f'<td class="baterai" data-label="Baterai">{sel_baterai}</td>'
             f'<td class="jaringan" data-label="Jaringan">{sel_jaringan}</td>'
@@ -1061,60 +1354,53 @@ def halaman_matriks(
             f"{sel}</tr>"
         )
 
-    if teks_wa:
-        tombol_wa = (
-            f'<button class="btn btn-dark" type="button" id="tombol-wa">'
-            f"{IKON_SALIN} Salin teks WhatsApp</button>"
-        )
-        panel_wa = (
-            '<p class="catatan" id="status-wa" role="status" aria-live="polite"></p>'
-            f'<textarea class="salin-teks" id="teks-wa" readonly tabindex="-1" '
-            f'aria-hidden="true">{esc(teks_wa)}</textarea>'
-            '<details id="cadangan-wa" hidden><summary>Lihat teks yang disalin</summary>'
-            f'<pre class="teks-wa">{esc(teks_wa)}</pre>'
-            '<button class="btn" type="button" id="salin-ulang">Salin lagi</button>'
-            "</details>" + SCRIPT_WA
-        )
-    else:
-        tombol_wa = ""
-        panel_wa = ""
-
-    cnt_kelas = " is-kritis" if jumlah_masalah > 0 else ""
-    isi = f"""{status_strip}{filter_bar}
-<section class="seksi"><div class="kepala-bagian">
-<div class="seksi-judul"><h2>Perlu dicek</h2><span class="cnt{cnt_kelas}">{jumlah_masalah}</span></div>
-{tombol_wa}</div>
-<p class="note">Alat yang berhenti mengirim, baterainya lemah atau waspada, atau sambungannya lambat.
-Waktu yang ditampilkan adalah jam data terakhir yang masuk.</p>
-{blok}{panel_wa}</section>
-<section class="seksi"><div class="kepala-bagian">
-<div class="seksi-judul"><h2>Semua alat dalam 24 jam terakhir</h2><span class="cnt">{len(tampil)}</span></div>
+    isi = f"""{page_head}
+{overview_grid}
+<section class="seksi" id="seksi-perlu-dicek">
+<div class="kepala-bagian">
+<div class="seksi-judul"><h2>Perlu dicek</h2><span class="cnt{cnt_kelas}" id="cnt-perlu-dicek">{jumlah_masalah}</span></div>
+<div class="page-head-actions">
+<button class="btn btn-sm btn-primary" type="button" id="btn-salin-wa-cepat">{IKON_SALIN} Salin teks WhatsApp</button>
+<button class="btn btn-sm" type="button" id="btn-buka-wa-section">{IKON_WA} Pratinjau WhatsApp</button>
+</div>
+</div>
+<p class="note">Alat yang terlambat atau berhenti mengirim, atau baterainya lemah (&le; {bat_lemah_batas}%).
+Baterai waspada dan sinyal lemah tampil sebagai informasi pada tabel di bawah.</p>
+<div id="list-perlu-dicek">{blok}</div>
+</section>
+<section class="seksi" id="seksi-matriks">
+<div class="kepala-bagian">
+<div class="seksi-judul"><h2>Semua alat dalam 24 jam terakhir</h2><span class="cnt" id="cnt-matriks">{len(tampil)}</span></div>
 <div class="leg-kpn" aria-label="Keterangan zona kedalaman KPN">
-<span class="leg-item"><i class="sw sw-dry" aria-hidden="true"></i>Kering &lt; -40 cm</span>
-<span class="leg-item"><i class="sw sw-ideal" aria-hidden="true"></i>Ideal -40 sampai -10 cm</span>
-<span class="leg-item"><i class="sw sw-wet" aria-hidden="true"></i>Sangat dangkal &gt; -10 cm</span>
-</div></div>
+<span class="leg-item"><i class="sw sw-dry" aria-hidden="true"></i>Kering &lt; {kering_batas} cm</span>
+<span class="leg-item"><i class="sw sw-ideal" aria-hidden="true"></i>Ideal {kering_batas} sampai {dangkal_batas} cm</span>
+<span class="leg-item"><i class="sw sw-wet" aria-hidden="true"></i>Sangat dangkal &gt; {dangkal_batas} cm</span>
+</div>
+</div>
+{filter_bar}
 <p class="note">Angka adalah TMAT dalam cm, nilai terakhir pada jam itu. Angka negatif berarti
-muka air berada di bawah permukaan tanah.</p>
-<div class="scroll matriks-wrap"><table class="tabel-matriks">
-<caption>Arsip TMAT per jam, 24 jam sampai {esc(label_lengkap(jam[-1]))}. Angka dan warna zona selalu berpasangan.</caption>
+muka air berada di bawah permukaan tanah. Klik atau arahkan kursor ke sel jam untuk rincian.</p>
+<div class="scroll matriks-wrap"><table class="tabel-matriks" id="tabel-matriks">
+<caption>Arsip TMAT per jam, 24 jam sampai {esc(latest_label)}. Angka dan warna zona selalu berpasangan.</caption>
 <thead><tr><th class="alat" rowspan="2" scope="col">Alat</th>
 <th class="status" rowspan="2" scope="col">Status</th>
 <th class="akhir" rowspan="2" scope="col">Terakhir</th>
 <th class="baterai" rowspan="2" scope="col">Baterai</th>
 <th class="jaringan" rowspan="2" scope="col">Jaringan</th>{kepala_band}</tr>
 <tr>{kepala_jam}</tr></thead>
-<tbody>{''.join(baris) or f'<tr><td colspan="{len(jam) + 5}" class="kosong-panel">Tidak ada alat yang cocok dengan filter ini.</td></tr>'}</tbody>
+<tbody id="tbody-matriks">{''.join(baris) or f'<tr><td colspan="{len(jam) + 5}" class="kosong-panel">Tidak ada alat yang cocok dengan filter ini.</td></tr>'}</tbody>
 </table></div>
 <p class="catatan">Kolom atau ruas paling kanan adalah jam terakhir yang sudah lengkap.
-Pilih nama alat untuk membuka grafik, baterai, dan jaringan.</p></section>
+Pilih nama alat untuk membuka ringkasan cepat atau halaman detail.</p>
+</section>
 <footer class="kaki"><p>Sumber data dari datalab.netra360.id, diambil setiap jam pada menit ke-10.</p>
-<p>Zona mengikuti ambang KPN: Kering di bawah -40 cm, Ideal -40 sampai -10 cm, Sangat dangkal di atas -10 cm.</p></footer>"""
+<p>Zona mengikuti ambang KPN: Kering di bawah {kering_batas} cm, Ideal {kering_batas} sampai {dangkal_batas} cm, Sangat dangkal di atas {dangkal_batas} cm.</p></footer>
+<script id="data-matriks" type="application/json">{json_embed(payload)}</script>"""
 
     dateline = (
         f'<span class="angka">{len(tampil)} alat</span> · '
-        f'<span class="angka">{esc(label_lengkap(jam[-1]))}</span> · '
-        "Kalimantan Barat dan Riau"
+        f'<span class="angka">{esc(latest_label)}</span> · '
+        f"{area_text}"
     )
     return isi, dateline, "Arsip TMAT per jam"
 
@@ -1127,7 +1413,11 @@ def rentang_hari(dari: str, sampai: str, hari: int = 14) -> tuple[str, str, str,
     """Rentang tanggal WIB, bawaan 14 hari terakhir sampai hari ini."""
     hari_ini = datetime.now(WIB).date()
     try:
-        d = datetime.strptime(dari, "%Y-%m-%d").date() if dari else hari_ini - timedelta(days=hari - 1)
+        d = (
+            datetime.strptime(dari, "%Y-%m-%d").date()
+            if dari
+            else hari_ini - timedelta(days=hari - 1)
+        )
     except ValueError:
         d = hari_ini - timedelta(days=hari - 1)
     try:
@@ -1143,19 +1433,9 @@ def rentang_hari(dari: str, sampai: str, hari: int = 14) -> tuple[str, str, str,
     return iso_utc(mulai), iso_utc(akhir), d.isoformat(), s.isoformat()
 
 
-KOLOM_TABEL = [
-    ("waktu", "Waktu", "hour_iso"),
-    ("tmat", "TMAT cm", "tmat_cm"),
-    ("hujan", "Hujan mm", "rain_mm"),
-    ("tanah", "Tanah %", "soil_pct"),
-    ("baterai", "Baterai %", "batt_soc"),
-    ("jaringan", "Jaringan ms", "rtt_ms"),
-    ("satelit", "Satelit", "sat"),
-]
-URUT_KOLOM = {k: kol for k, _, kol in KOLOM_TABEL}
-
-
-def urutkan_baris(rows: list[sqlite3.Row], kunci: str, arah: str) -> list[sqlite3.Row]:
+def urutkan_baris(
+    rows: list[sqlite3.Row], kunci: str, arah: str
+) -> list[sqlite3.Row]:
     kolom = URUT_KOLOM.get(kunci, "hour_iso")
     turun = arah == "desc"
     isi = [r for r in rows if r[kolom] is not None]
@@ -1176,17 +1456,27 @@ def halaman_stasiun(
     arah: str = "desc",
     hal: int = 1,
     per: int = 50,
+    aturan: AturanAmbang | None = None,
 ) -> tuple[str, str, str] | None:
-    s = conn.execute("SELECT * FROM station WHERE imei = ?", (imei,)).fetchone()
+    sekarang = sekarang or datetime.now(timezone.utc)
+    a = aturan if aturan is not None else muat_aturan()
+    s = conn.execute(
+        """SELECT s.imei, s.name, s.region, s.pt, s.estate, s.block,
+                  r.hour_iso AS terakhir, r.tmat_cm AS nilai_terakhir,
+                  r.rain_mm, r.soil_pct, r.batt_soc, r.batt_v,
+                  r.batt_cur, r.batt_temp, r.rtt_ms, r.uplink_mode, r.sat
+           FROM station s
+           LEFT JOIN reading r ON r.imei = s.imei
+             AND r.hour_iso = (SELECT MAX(hour_iso) FROM reading WHERE imei = s.imei)
+           WHERE s.imei = ?""",
+        (imei,),
+    ).fetchone()
     if s is None:
         return None
 
-    terakhir = conn.execute(
-        "SELECT MAX(hour_iso) AS h FROM reading WHERE imei = ?", (imei,)
-    ).fetchone()["h"]
-    status, lama, kelas = status_pengiriman(
-        terakhir, sekarang or datetime.now(timezone.utc)
-    )
+    status, lama, kelas = status_pengiriman(s["terakhir"], sekarang, a)
+    masalah_list = masalah_alat(conn, s, sekarang, a)
+    perhatian_list = indikator_perhatian(conn, s, a)
 
     dari_iso, sampai_iso, dari_s, sampai_s = rentang_hari(dari, sampai)
     rentang_eyd = f"{label_tanggal_iso(dari_s)} sampai {label_tanggal_iso(sampai_s)}"
@@ -1206,11 +1496,7 @@ def halaman_stasiun(
             bagian.append(x)
     lokasi = " · ".join(bagian)
     tautan = f"{NETRA_SINGLE}{imei}"
-    mode_row = conn.execute(
-        "SELECT uplink_mode FROM reading WHERE imei = ? ORDER BY hour_iso DESC LIMIT 1",
-        (imei,),
-    ).fetchone()
-    up = ((mode_row["uplink_mode"] if mode_row else "") or "").upper()
+    up = (s["uplink_mode"] or "").upper()
     dateline_alat = (
         f"{esc(lokasi)} · {esc(s['region'] or '-')} · "
         f'<span class="angka">{esc(s["imei"])}</span>'
@@ -1222,21 +1508,24 @@ def halaman_stasiun(
     for n in (3, 7, 14, 30):
         p_dari = (hari_ini - timedelta(days=n - 1)).isoformat()
         p_sampai = hari_ini.isoformat()
-        aktif = ' aria-current="page"' if (dari_s == p_dari and sampai_s == p_sampai) else ""
+        aktif = (
+            ' aria-current="page"'
+            if (dari_s == p_dari and sampai_s == p_sampai)
+            else ""
+        )
         preset_items.append(
             f'<a href="/stasiun/{esc(imei)}'
             f'{qs(area=area, pt=pt, dari=p_dari, sampai=p_sampai)}"{aktif}>'
             f"{n} hari</a>"
         )
-    preset = "".join(preset_items)
     form_rentang = (
-        f'<form class="toolbar" method="get" action="/stasiun/{esc(imei)}">'
+        f'<form class="filter-bar" method="get" action="/stasiun/{esc(imei)}">'
         f'<input type="hidden" name="pt" value="{esc(pt)}">'
         f'<input type="hidden" name="area" value="{esc(area)}">'
-        f'<span class="seg" role="group" aria-label="Preset rentang">{preset}</span>'
+        f'<span class="seg" role="group" aria-label="Preset rentang">{"".join(preset_items)}</span>'
         f'<input class="tanggal" type="date" name="dari" value="{dari_s}" aria-label="Dari tanggal">'
         f'<input class="tanggal" type="date" name="sampai" value="{sampai_s}" aria-label="Sampai tanggal">'
-        '<button class="btn btn-dark" type="submit">Terapkan</button>'
+        '<button class="btn btn-primary" type="submit">Terapkan</button>'
         "</form>"
     )
 
@@ -1245,22 +1534,42 @@ def halaman_stasiun(
         if kelas == "s-aktif"
         else f'<span class="tag {kelas}">{esc(status)}</span>'
     )
+    badge_extra = "".join(
+        f'<span class="tag {k}">{esc(t)}</span>' for t, k, _, _, _ in masalah_list
+    ) + "".join(
+        f'<span class="tag tag-info">{esc(t)}</span>' for t, _, _, _, _ in perhatian_list
+    )
+
+    head_stasiun = (
+        '<section class="page-head">'
+        '<div class="page-head-main">'
+        '<div class="page-title-row">'
+        f"<h1>{esc(s['name'])}</h1>"
+        f"{status_chip}{badge_extra}"
+        "</div>"
+        f'<p class="page-subtitle">{dateline_alat}</p>'
+        "</div>"
+        '<div class="page-head-actions">'
+        f'<a class="btn" href="{kembali}">{IKON_KEMBALI} Semua alat</a>'
+        f'<a class="btn" href="{esc(tautan)}" rel="noopener noreferrer" target="_blank">Buka Netra360 {IKON_LUAR}</a>'
+        "</div></section>"
+    )
 
     if not rows:
         awal = conn.execute("SELECT MIN(hour_iso) AS h FROM reading").fetchone()["h"]
-        isi = f"""<div class="status-strip">
-<div class="stat-group"><a class="btn btn-kecil" href="{kembali}">{IKON_KEMBALI} Semua alat</a>{status_chip}</div>
-<a class="btn btn-kecil" href="{esc(tautan)}" rel="noopener noreferrer" target="_blank">Buka Netra360 {IKON_LUAR}</a></div>
+        isi = f"""{head_stasiun}
 {form_rentang}
-<section class="seksi"><h2>Ringkasan perangkat</h2>
+<section class="card seksi">
+<h2>Ringkasan perangkat</h2>
 <p class="note">Belum ada data pada rentang {esc(rentang_eyd)}.
-Arsip menyimpan data mulai {label_lengkap(awal) if awal else '-'}.</p></section>
+Arsip menyimpan data mulai {label_lengkap(awal) if awal else '-'}.</p>
+</section>
 <footer class="kaki"><p>Sumber data dari datalab.netra360.id.</p></footer>"""
         return isi, dateline_alat, f"{s['name']} · Arsip TMAT"
 
     akhir = rows[-1]
-    label_b, kelas_b = status_baterai(akhir["batt_soc"])
-    label_s, kelas_s = status_sinyal(akhir["rtt_ms"])
+    label_b, _kelas_b = status_baterai(akhir["batt_soc"], a)
+    label_s, _kelas_s = status_sinyal(akhir["rtt_ms"], a)
     mode = (akhir["uplink_mode"] or "tidak tercatat").upper()
 
     data_grafik = [
@@ -1269,10 +1578,36 @@ Arsip menyimpan data mulai {label_lengkap(awal) if awal else '-'}.</p></section>
             r["tmat_cm"],
             r["rain_mm"],
             r["soil_pct"],
+            r["batt_soc"],
+            r["batt_v"],
+            r["batt_temp"],
+            r["rtt_ms"],
+            r["uplink_mode"],
+            r["sat"],
         ]
         for r in rows
     ]
+    meta_grafik = {
+        "aturan": a.ke_dict(),
+        "station": {
+            "imei": s["imei"],
+            "name": s["name"],
+            "region": s["region"] or "",
+            "pt": s["pt"] or "",
+            "estate": s["estate"] or "",
+            "block": s["block"] or "",
+            "uplink": akhir["uplink_mode"] or "",
+            "netra_url": tautan,
+        },
+        "rentang": {
+            "dari": dari_s,
+            "sampai": sampai_s,
+            "label": rentang_eyd,
+        },
+    }
+
     grafik = (
+        '<div class="grafik-wrap">'
         '<figure class="grafik">'
         f'<div class="grafik-identitas"><b id="grafik-nama">{esc(s["name"])}</b>'
         f'<span id="grafik-rentang">{esc(rentang_eyd)}</span></div>'
@@ -1283,8 +1618,8 @@ Arsip menyimpan data mulai {label_lengkap(awal) if awal else '-'}.</p></section>
         '<label class="leg-hujan"><input type="checkbox" data-serie="rain" checked> Curah hujan (mm)</label>'
         "</span>"
         '<span class="grafik-tombol">'
-        f'<button class="btn btn-dark btn-kecil" type="button" id="grafik-salin">{IKON_SALIN} Salin gambar</button>'
-        '<button class="btn btn-kecil" type="button" id="grafik-reset">Kembalikan tampilan</button>'
+        f'<button class="btn btn-primary btn-sm" type="button" id="grafik-salin">{IKON_SALIN} Salin gambar</button>'
+        '<button class="btn btn-sm" type="button" id="grafik-reset">Kembalikan tampilan</button>'
         "</span>"
         "</figcaption>"
         '<svg id="grafik-tmat" class="plot" role="img" '
@@ -1292,8 +1627,9 @@ Arsip menyimpan data mulai {label_lengkap(awal) if awal else '-'}.</p></section>
         '<div id="grafik-tip" class="grafik-tip" hidden></div>'
         '<p class="catatan" id="grafik-info"></p>'
         '<p class="catatan" id="grafik-status" role="status" aria-live="polite"></p>'
-        "</figure>"
-        f'<script id="data-grafik" type="application/json">{json.dumps(data_grafik, separators=(",", ":"))}</script>'
+        "</figure></div>"
+        f'<script id="data-grafik" type="application/json">{json_embed(data_grafik)}</script>'
+        f'<script id="meta-grafik" type="application/json">{json_embed(meta_grafik)}</script>'
     )
 
     urut = urut if urut in URUT_KOLOM else "waktu"
@@ -1305,9 +1641,15 @@ Arsip menyimpan data mulai {label_lengkap(awal) if awal else '-'}.</p></section>
     potong = terurut[(halaman - 1) * per : halaman * per]
 
     def tautan_tabel(**ubah: object) -> str:
-        dasar = {
-            "area": area, "pt": pt, "dari": dari_s, "sampai": sampai_s,
-            "urut": urut, "arah": arah, "hal": halaman, "per": per,
+        dasar: dict[str, object] = {
+            "area": area,
+            "pt": pt,
+            "dari": dari_s,
+            "sampai": sampai_s,
+            "urut": urut,
+            "arah": arah,
+            "hal": halaman,
+            "per": per,
         }
         dasar.update(ubah)
         return "/stasiun/" + esc(imei) + qs(**{k: str(v) for k, v in dasar.items()})
@@ -1323,7 +1665,7 @@ Arsip menyimpan data mulai {label_lengkap(awal) if awal else '-'}.</p></section>
 
     baris = "".join(
         f"<tr><th scope='row'>{label_lengkap(r['hour_iso'])}</th>"
-        f"<td class='v {zona(r['tmat_cm'])}'>{num(r['tmat_cm'])}</td>"
+        f"<td class='v {zona(r['tmat_cm'], a)}'>{num(r['tmat_cm'])}</td>"
         f"<td class='v'>{num(r['rain_mm'])}</td>"
         f"<td class='v'>{num(r['soil_pct'])}</td>"
         f"<td class='v'>{num(r['batt_soc'], 0)}</td>"
@@ -1334,56 +1676,73 @@ Arsip menyimpan data mulai {label_lengkap(awal) if awal else '-'}.</p></section>
 
     halaman_tautan = []
     if halaman > 1:
-        halaman_tautan.append(f'<a class="btn btn-kecil" href="{tautan_tabel(hal=halaman - 1)}">Sebelumnya</a>')
-    halaman_tautan.append(f'<span class="label">Halaman {halaman} dari {max(1, (jumlah + per - 1) // per)} · {jumlah} baris</span>')
+        halaman_tautan.append(
+            f'<a class="btn btn-sm btn-kecil" href="{tautan_tabel(hal=halaman - 1)}">Sebelumnya</a>'
+        )
+    halaman_tautan.append(
+        f'<span class="label">Halaman {halaman} dari {max(1, (jumlah + per - 1) // per)} · {jumlah} baris</span>'
+    )
     if halaman * per < jumlah:
-        halaman_tautan.append(f'<a class="btn btn-kecil" href="{tautan_tabel(hal=halaman + 1)}">Berikutnya</a>')
+        halaman_tautan.append(
+            f'<a class="btn btn-sm btn-kecil" href="{tautan_tabel(hal=halaman + 1)}">Berikutnya</a>'
+        )
     per_tautan = "".join(
-        f'<a class="btn btn-kecil" href="{tautan_tabel(per=n, hal=1)}"'
+        f'<a class="btn btn-sm btn-kecil" href="{tautan_tabel(per=n, hal=1)}"'
         f'{" aria-current=page" if per == n else ""}>{n}</a>'
         for n in (25, 50, 100)
     )
     pager = (
-        '<div class="pager">' + "".join(halaman_tautan)
-        + '<span class="label">Baris per halaman</span>' + per_tautan + "</div>"
+        '<div class="pager">'
+        + "".join(halaman_tautan)
+        + '<span class="label">Baris per halaman</span>'
+        + per_tautan
+        + "</div>"
     )
 
-    isi = f"""<div class="status-strip">
-<div class="stat-group"><a class="btn btn-kecil" href="{kembali}">{IKON_KEMBALI} Semua alat</a>
-{status_chip}
-<span class="stat-item">Data terakhir {esc(label_lengkap(akhir['hour_iso']))}</span></div>
-<a class="btn btn-kecil" href="{esc(tautan)}" rel="noopener noreferrer" target="_blank">Buka Netra360 {IKON_LUAR}</a>
-</div>
-<dl class="sorot">
-<div><dt>TMAT terakhir</dt><dd>{num(akhir['tmat_cm'])} cm<small>{NAMA_ZONA[zona(akhir['tmat_cm'])]} · {num(akhir['rain_mm'])} mm hujan</small></dd></div>
+    isi = f"""{head_stasiun}
+<dl class="sorot-grid">
+<div><dt>TMAT terakhir</dt><dd>{num(akhir['tmat_cm'])} cm<small>{NAMA_ZONA[zona(akhir['tmat_cm'], a)]} · {num(akhir['rain_mm'])} mm hujan</small></dd></div>
 <div><dt>Terakhir kirim</dt><dd>{esc(lama)}<small>{esc(label_lengkap(akhir['hour_iso']))}</small></dd></div>
-<div><dt>Baterai</dt><dd>{num(akhir['batt_soc'], 0)}%<small>{label_b} · {num(akhir['batt_v'], 2)} V · {num(akhir['batt_temp'], 1)} °C</small></dd></div>
-<div><dt>Jaringan</dt><dd>{num(akhir['rtt_ms'], 0)} ms<small>{label_s} · sambungan {mode}</small></dd></div>
+<div><dt>Baterai</dt><dd>{num(akhir['batt_soc'], 0)}%<small>{esc(label_b)} · {num(akhir['batt_v'], 2)} V · {num(akhir['batt_temp'], 1)} °C</small></dd></div>
+<div><dt>Jaringan</dt><dd>{num(akhir['rtt_ms'], 0)} ms<small>{esc(label_s)} · sambungan {esc(mode)}</small></dd></div>
 </dl>
 {form_rentang}
-<section class="seksi"><h2>Grafik per jam</h2>
+<section class="card seksi">
+<div class="kepala-bagian">
+<h2>Grafik per jam</h2>
+<div class="chart-tabs" id="grafik-tabs" role="tablist" aria-label="Pilih jenis grafik">
+<button type="button" role="tab" aria-selected="true" class="is-active" data-grafik-tab="tmat">TMAT &amp; hujan</button>
+<button type="button" role="tab" aria-selected="false" data-grafik-tab="baterai">Baterai</button>
+<button type="button" role="tab" aria-selected="false" data-grafik-tab="jaringan">Jaringan</button>
+</div>
+</div>
 <p class="note" id="grafik-catatan">TMAT dan kelembapan tanah memakai panel atas, sedangkan curah hujan memakai
 pita bawah dengan skala sendiri di sisi kanan luar. Seret atau gulir grafik untuk memperbesar, lalu klik dua kali untuk kembali.
 Arahkan kursor atau ketuk grafik untuk melihat angka per jam. Garis putus menandakan data kosong.</p>
-{grafik}</section>
-<section class="seksi"><div class="kepala-bagian"><h2>Angka per jam</h2>
-<a class="btn btn-kecil" href="/unduh/stasiun/{esc(imei)}.xlsx{qs(dari=dari_s, sampai=sampai_s)}">{IKON_UNDUH} Unduh Excel</a></div>
+{grafik}
+</section>
+<section class="card seksi">
+<div class="kepala-bagian">
+<h2>Angka per jam</h2>
+<a class="btn btn-sm" href="/unduh/stasiun/{esc(imei)}.xlsx{qs(dari=dari_s, sampai=sampai_s)}">{IKON_UNDUH} Unduh Excel</a>
+</div>
 {pager}
 <p class="tabel-sub">{jumlah} baris dari {esc(rentang_eyd)}, waktu WIB.</p>
-<div class="scroll"><table class="tabel-jam">
+<div class="tabel-jam-wrap"><table class="tabel-jam" id="tabel-jam">
 <caption class="sr-only">{jumlah} baris dari {esc(rentang_eyd)}, waktu WIB.</caption>
 <thead><tr>{kepala}</tr></thead>
-<tbody>{baris or '<tr><td colspan="7" class="kosong-panel">Tidak ada baris.</td></tr>'}</tbody></table></div>
+<tbody>{baris or '<tr><td colspan="7" class="kosong-panel">Tidak ada baris.</td></tr>'}</tbody>
+</table></div>
 <p class="catatan">Buka <a href="{esc(tautan)}" rel="noopener noreferrer"
-target="_blank">tampilan baterai dan sinyal di Netra360</a> untuk data perangkat lengkap.</p></section>
-<footer class="kaki"><p>Sumber data dari datalab.netra360.id.</p></footer>
-<script src="/assets/grafik.js?v={int((ASET / 'grafik.js').stat().st_mtime)}"></script>"""
+target="_blank">tampilan baterai dan sinyal di Netra360</a> untuk data perangkat lengkap.</p>
+</section>
+<footer class="kaki"><p>Sumber data dari datalab.netra360.id.</p></footer>"""
     return isi, dateline_alat, f"{s['name']} · Arsip TMAT"
 
 
 class Handler(BaseHTTPRequestHandler):
     db_path: Path = DEFAULT_DB
-    server_version = "arsip-tmat/1.2"
+    server_version = "arsip-tmat/2.0"
     protocol_version = "HTTP/1.1"
 
     def do_GET(self) -> None:  # noqa: N802
@@ -1405,30 +1764,74 @@ class Handler(BaseHTTPRequestHandler):
             per = int(q.get("per", ["50"])[0])
         except ValueError:
             per = 50
+        try:
+            hari = max(1, min(60, int(q.get("hari", ["14"])[0])))
+        except ValueError:
+            hari = 14
 
         if url.path.startswith("/assets/"):
-            self.kirim_aset(url.path[len("/assets/"):])
+            self.kirim_aset(url.path[len("/assets/") :])
             return
+
+        aturan = muat_aturan()
+        sekarang = datetime.now(timezone.utc)
 
         try:
             conn = open_db(self.db_path)
         except sqlite3.Error:
+            if url.path.startswith("/api/"):
+                self.kirim_json(503, {"error": "Arsip sedang tidak bisa dibuka."})
+                return
             self.kirim(
                 503,
                 render(
                     "Arsip TMAT per jam",
-                    '<section class="seksi"><p class="kosong-panel">Arsip sedang tidak bisa dibuka. '
+                    '<section class="card seksi"><p class="kosong-panel">Arsip sedang tidak bisa dibuka. '
                     "Coba muat ulang beberapa menit lagi.</p></section>",
-                    masthead("Arsip TMAT per jam", "Arsip sedang tidak bisa dibuka"),
+                    render_topbar("Arsip TMAT per jam", None, False),
+                    render_sidebar([], {}, {}, {}, 0, "", "", False, False),
+                    render_cmd_overlay(),
+                    f'<script src="{asset_url("dashboard.js")}"></script>',
                 ),
             )
             return
+
         try:
-            if url.path == "/":
-                isi, dateline, judul = halaman_matriks(conn, area, pt, masalah)
-                self.kirim(200, render(judul, isi, masthead(judul, dateline)))
+            if url.path == "/api/matriks.json":
+                self.kirim_json(200, build_matriks_payload(conn, sekarang, aturan))
+            elif url.path.startswith("/api/stasiun/") and url.path.endswith(".json"):
+                imei = url.path[len("/api/stasiun/") : -len(".json")].strip("/")
+                payload = build_stasiun_payload(
+                    conn, imei, dari=dari, sampai=sampai, hari=hari,
+                    sekarang=sekarang, aturan=aturan,
+                )
+                if payload is None:
+                    self.kirim_json(404, {"error": "Alat tidak ditemukan", "imei": imei})
+                else:
+                    self.kirim_json(200, payload)
+            elif url.path == "/":
+                stasiun, area_cnt, pt_cnt, pt_masalah, total_masalah = _sidebar_counts(
+                    conn, sekarang, aturan
+                )
+                isi, _dateline, judul = halaman_matriks(
+                    conn, area, pt, masalah, sekarang, aturan
+                )
+                self.kirim(
+                    200,
+                    render(
+                        judul,
+                        isi,
+                        render_topbar("Ringkasan", None, show_sync=True),
+                        render_sidebar(
+                            stasiun, area_cnt, pt_cnt, pt_masalah, total_masalah,
+                            area, pt, masalah, is_dashboard=True,
+                        ),
+                        render_dashboard_overlays() + render_cmd_overlay(),
+                        f'<script src="{asset_url("dashboard.js")}"></script>',
+                    ),
+                )
             elif url.path.startswith("/unduh/stasiun/") and url.path.endswith(".xlsx"):
-                imei = url.path[len("/unduh/stasiun/"):-len(".xlsx")]
+                imei = url.path[len("/unduh/stasiun/") : -len(".xlsx")]
                 s = conn.execute(
                     "SELECT name FROM station WHERE imei = ?", (imei,)
                 ).fetchone()
@@ -1443,12 +1846,15 @@ class Handler(BaseHTTPRequestHandler):
                     f"tmat-{s['name'].replace(' ', '-')}-{dari_s}-{sampai_s}.xlsx",
                 )
             elif url.path == "/unduh/matriks.xlsx":
-                self.kirim_matriks_xlsx(conn, area, pt, masalah)
+                self.kirim_matriks_xlsx(conn, area, pt, masalah, sekarang, aturan)
             elif url.path.startswith("/stasiun/"):
                 imei = url.path.rsplit("/", 1)[-1]
+                stasiun, area_cnt, pt_cnt, pt_masalah, total_masalah = _sidebar_counts(
+                    conn, sekarang, aturan
+                )
                 hasil = halaman_stasiun(
-                    conn, imei, area, pt, dari=dari, sampai=sampai,
-                    urut=urut, arah=arah, hal=hal, per=per,
+                    conn, imei, area, pt, sekarang=sekarang, dari=dari, sampai=sampai,
+                    urut=urut, arah=arah, hal=hal, per=per, aturan=aturan,
                 )
                 if hasil is None:
                     self.kirim(
@@ -1456,21 +1862,53 @@ class Handler(BaseHTTPRequestHandler):
                         render(
                             "Alat tidak ditemukan",
                             self._404(),
-                            masthead("Alat tidak ditemukan", "Alamat ini tidak ditemukan", ("Arsip TMAT", "/")),
+                            render_topbar("Alat tidak ditemukan", ("Arsip TMAT", "/")),
+                            render_sidebar(
+                                stasiun, area_cnt, pt_cnt, pt_masalah, total_masalah,
+                                area, pt, False, is_dashboard=False,
+                            ),
+                            render_cmd_overlay(),
+                            f'<script src="{asset_url("dashboard.js")}"></script>',
                         ),
                     )
                 else:
-                    isi, dateline, judul = hasil
+                    isi, _dateline, judul = hasil
                     nama_alat = judul.split(" · ")[0]
                     induk = ("Arsip TMAT", "/" + qs(area=area, pt=pt))
-                    self.kirim(200, render(judul, isi, masthead(nama_alat, dateline, induk)))
+                    scripts = (
+                        f'<script src="{asset_url("grafik.js")}"></script>'
+                        f'<script src="{asset_url("dashboard.js")}"></script>'
+                    )
+                    self.kirim(
+                        200,
+                        render(
+                            judul,
+                            isi,
+                            render_topbar(nama_alat, induk, show_sync=False),
+                            render_sidebar(
+                                stasiun, area_cnt, pt_cnt, pt_masalah, total_masalah,
+                                area, pt, False, is_dashboard=False,
+                            ),
+                            render_cmd_overlay(),
+                            scripts,
+                        ),
+                    )
             else:
+                stasiun, area_cnt, pt_cnt, pt_masalah, total_masalah = _sidebar_counts(
+                    conn, sekarang, aturan
+                )
                 self.kirim(
                     404,
                     render(
                         "Halaman tidak ditemukan",
                         self._404(),
-                        masthead("Halaman tidak ditemukan", "Alamat ini tidak ditemukan", ("Arsip TMAT", "/")),
+                        render_topbar("Halaman tidak ditemukan", ("Arsip TMAT", "/")),
+                        render_sidebar(
+                            stasiun, area_cnt, pt_cnt, pt_masalah, total_masalah,
+                            "", "", False, is_dashboard=False,
+                        ),
+                        render_cmd_overlay(),
+                        f'<script src="{asset_url("dashboard.js")}"></script>',
                     ),
                 )
         finally:
@@ -1479,8 +1917,8 @@ class Handler(BaseHTTPRequestHandler):
     @staticmethod
     def _404() -> str:
         return (
-            '<section class="seksi"><p class="kosong-panel">Alamat yang Anda buka tidak ditemukan.</p>'
-            '<p><a class="btn btn-dark" href="/">Buka daftar semua alat</a></p></section>'
+            '<section class="card seksi"><p class="kosong-panel">Alamat yang Anda buka tidak ditemukan.</p>'
+            '<p><a class="btn btn-primary" href="/">Buka daftar semua alat</a></p></section>'
         )
 
     def kirim_aset(self, jalur: str) -> None:
@@ -1493,7 +1931,9 @@ class Handler(BaseHTTPRequestHandler):
             ".woff2": "font/woff2",
             ".js": "application/javascript; charset=utf-8",
             ".css": "text/css; charset=utf-8",
-        }.get(berkas.suffix, "application/octet-stream")
+            ".svg": "image/svg+xml; charset=utf-8",
+            ".json": "application/json; charset=utf-8",
+        }.get(berkas.suffix.lower(), "application/octet-stream")
         data = berkas.read_bytes()
         self.send_response(200)
         self.send_header("Content-Type", tipe)
@@ -1510,34 +1950,68 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
-    def kirim_matriks_xlsx(self, conn, area: str, pt: str, masalah: bool) -> None:
+    def kirim_json(self, kode: int, obj: object) -> None:
+        data = json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        self.send_response(kode)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        if "gzip" in (self.headers.get("Accept-Encoding") or ""):
+            data = gzip.compress(data, 6)
+            self.send_header("Content-Encoding", "gzip")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def kirim_matriks_xlsx(
+        self,
+        conn: sqlite3.Connection,
+        area: str,
+        pt: str,
+        masalah: bool,
+        sekarang: datetime | None = None,
+        aturan: AturanAmbang | None = None,
+    ) -> None:
+        sekarang = sekarang or datetime.now(timezone.utc)
+        a = aturan if aturan is not None else muat_aturan()
         jam = jam_terakhir(conn)
         stasiun = muat_stasiun(conn)
-        sekarang = datetime.now(timezone.utc)
         if area:
             stasiun = [s for s in stasiun if s["region"] == area]
         if pt:
             stasiun = [s for s in stasiun if s["pt"] == pt]
         if masalah:
-            stasiun = [s for s in stasiun if masalah_alat(conn, s, sekarang)]
-        nilai = {
-            (r["imei"], r["hour_iso"]): r["tmat_cm"]
-            for r in conn.execute(
-                "SELECT imei, hour_iso, tmat_cm FROM reading WHERE hour_iso >= ?",
-                (jam[0],),
-            )
-        } if jam else {}
+            stasiun = [s for s in stasiun if masalah_alat(conn, s, sekarang, a)]
+        nilai = (
+            {
+                (r["imei"], r["hour_iso"]): r["tmat_cm"]
+                for r in conn.execute(
+                    "SELECT imei, hour_iso, tmat_cm FROM reading WHERE hour_iso >= ?",
+                    (jam[0],),
+                )
+            }
+            if jam
+            else {}
+        )
         baris = []
         for s in stasiun:
-            status, lama, _ = status_pengiriman(s["terakhir"], sekarang)
-            baris.append((
-                s["name"], s["imei"], s["pt"], s["region"],
-                (s["uplink_mode"] or "").upper() or None,
-                f"{status} {lama}".strip() if s["nilai_terakhir"] is not None else "Tidak ada data",
-                label_lengkap(s["terakhir"]) if s["terakhir"] else None,
-                s["nilai_terakhir"], s["batt_soc"], s["rtt_ms"],
-                *[nilai.get((s["imei"], h)) for h in jam],
-            ))
+            status, lama, _ = status_pengiriman(s["terakhir"], sekarang, a)
+            baris.append(
+                (
+                    s["name"],
+                    s["imei"],
+                    s["pt"],
+                    s["region"],
+                    (s["uplink_mode"] or "").upper() or None,
+                    f"{status} {lama}".strip()
+                    if s["nilai_terakhir"] is not None
+                    else "Tidak ada data",
+                    label_lengkap(s["terakhir"]) if s["terakhir"] else None,
+                    s["nilai_terakhir"],
+                    s["batt_soc"],
+                    s["rtt_ms"],
+                    *[nilai.get((s["imei"], h)) for h in jam],
+                )
+            )
         data = xlsx_matriks(jam, baris)
         self.kirim_berkas(
             data,
@@ -1557,11 +2031,12 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
-    def log_message(self, fmt: str, *args) -> None:
+    def log_message(self, fmt: str, *args: object) -> None:
         print(f"{self.address_string()} {fmt % args}", flush=True)
 
 
 def main() -> None:
+    muat_env()
     p = argparse.ArgumentParser(description="Halaman arsip TMAT per jam")
     p.add_argument("--port", type=int, default=3002)
     p.add_argument("--host", default="0.0.0.0")
@@ -1570,7 +2045,10 @@ def main() -> None:
 
     Handler.db_path = args.db
     server = ThreadingHTTPServer((args.host, args.port), Handler)
-    print(f"Arsip TMAT jalan di http://{args.host}:{args.port} (db: {args.db})", flush=True)
+    print(
+        f"Arsip TMAT jalan di http://{args.host}:{args.port} (db: {args.db})",
+        flush=True,
+    )
     server.serve_forever()
 
 

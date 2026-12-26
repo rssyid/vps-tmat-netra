@@ -1,16 +1,22 @@
 from __future__ import annotations
 
+import gzip
+import json
+import re
 import sqlite3
 import sys
+import threading
 import unittest
 from datetime import datetime, timedelta, timezone
+from http.server import ThreadingHTTPServer
+from io import BytesIO
 from pathlib import Path
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
-
-from io import BytesIO
 
 from openpyxl import load_workbook
 
@@ -18,16 +24,25 @@ from archive_hourly import SCHEMA
 from ekspor import xlsx_matriks, xlsx_stasiun
 from serve import (
     WIB,
+    Handler,
+    build_matriks_payload,
+    build_stasiun_payload,
+    daftar_perlu_dicek,
     halaman_matriks,
     halaman_stasiun,
+    indikator_perhatian,
     label_jam,
+    masalah_alat,
+    muat_aturan,
     muat_stasiun,
+    open_db,
     rentang_hari,
     status_baterai,
     status_pengiriman,
     status_sinyal,
     teks_info,
     teks_ringkasan,
+    teks_whatsapp,
 )
 
 SEKARANG = datetime(2026, 12, 23, 16, 10, tzinfo=timezone.utc)
@@ -36,6 +51,15 @@ AWAL_JAM = "2026-12-23T15:00:00Z"
 
 def jam_mundur(jam: int) -> str:
     return (SEKARANG - timedelta(hours=jam)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def strip_json_scripts(markup: str) -> str:
+    return re.sub(
+        r'<script[^>]*type="application/json"[^>]*>.*?</script>',
+        "",
+        markup,
+        flags=re.DOTALL,
+    )
 
 
 class StatusTest(unittest.TestCase):
@@ -77,17 +101,26 @@ class HalamanTest(unittest.TestCase):
                 "INSERT INTO station VALUES (?,?,?,?,?,?,?)",
                 (imei, nama, region, pt, pt, "A07", AWAL_JAM),
             )
-        baris = [("111", AWAL_JAM, -36.6, 0.0, 20.0, None, None, 9, AWAL_JAM, 68.0, 12.98, -0.2, 27.1, 44.0, "gsm")]
+        baris = [
+            ("111", AWAL_JAM, -36.6, 0.0, 20.0, None, None, 9, AWAL_JAM, 68.0, 12.98, -0.2, 27.1, 44.0, "gsm")
+        ]
         for i in range(1, 24):
             jam = (SEKARANG - timedelta(hours=i + 1)).strftime("%Y-%m-%dT%H:%M:%SZ")
-            baris.append(("111", jam, -30.0 - i, 0.0, 20.0, None, None, 9, AWAL_JAM, 68.0, 12.98, -0.2, 27.1, 44.0, "gsm"))
-        baris.append(("222", "2026-12-18T03:00:00Z", -44.9, 0.0, 20.0, None, None, 0, AWAL_JAM, 12.0, 11.9, -0.4, 31.0, 900.0, "starlink"))
+            baris.append(
+                ("111", jam, -30.0 - i, 0.0, 20.0, None, None, 9, AWAL_JAM, 68.0, 12.98, -0.2, 27.1, 44.0, "gsm")
+            )
+        baris.append(
+            ("222", "2026-12-18T03:00:00Z", -44.9, 0.0, 20.0, None, None, 0, AWAL_JAM, 12.0, 11.9, -0.4, 31.0, 900.0, "starlink")
+        )
         self.conn.executemany(
             """INSERT INTO reading (imei, hour_iso, tmat_cm, rain_mm, soil_pct, lat, lon,
                sat, collected_at, batt_soc, batt_v, batt_cur, batt_temp, rtt_ms, uplink_mode)
                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             baris,
         )
+
+    def tearDown(self):
+        self.conn.close()
 
     def test_matriks_punya_status_dan_caption(self):
         isi, sub, judul = halaman_matriks(self.conn, "", "", False, SEKARANG)
@@ -97,6 +130,7 @@ class HalamanTest(unittest.TestCase):
         self.assertIn("Perlu dicek", isi)
         self.assertIn("cm, nilai terakhir", isi)
         self.assertEqual(judul, "Arsip TMAT per jam")
+        self.assertNotIn("—", strip_json_scripts(isi))
 
     def test_matriks_punya_kolom_baterai_dan_jaringan(self):
         isi, sub, _ = halaman_matriks(self.conn, "", "", False, SEKARANG)
@@ -108,17 +142,31 @@ class HalamanTest(unittest.TestCase):
 
     def test_perlu_dicek_memuat_baterai_lemah(self):
         isi, _, _ = halaman_matriks(self.conn, "", "", False, SEKARANG)
-        self.assertIn("Baterai lemah 12%", isi)
+        # Baterai lemah masuk Perlu dicek, sedangkan Sinyal lemah hanya di indikator perhatian tabel
+        perlu_start = isi.index('id="list-perlu-dicek"')
+        perlu_end = isi.index("</section>", perlu_start)
+        blok_perlu = isi[perlu_start:perlu_end]
+        self.assertIn("Baterai lemah 12%", blok_perlu)
+        self.assertNotIn("Sinyal lemah", blok_perlu)
+        # Tetap terlihat di tabel dasbor sebagai lencana perhatian
         self.assertIn("Sinyal lemah 900 ms", isi)
+        st222 = [s for s in muat_stasiun(self.conn) if s["imei"] == "222"][0]
+        masalah_teks = [m[0] for m in masalah_alat(self.conn, st222, SEKARANG)]
+        perhatian_teks = [p[0] for p in indikator_perhatian(self.conn, st222)]
+        self.assertTrue(any("Baterai lemah 12%" in t for t in masalah_teks))
+        self.assertFalse(any("Sinyal lemah" in t for t in masalah_teks))
+        self.assertEqual(perhatian_teks, ["Sinyal lemah 900 ms"])
 
     def test_filter_area(self):
         isi, sub, _ = halaman_matriks(self.conn, "Riau", "", False, SEKARANG)
-        self.assertIn("THIP - BEL-49", isi)
-        self.assertNotIn("BAS - A07", isi)
+        isi_ui = strip_json_scripts(isi)
+        self.assertIn("THIP - BEL-49", isi_ui)
+        self.assertNotIn("BAS - A07", isi_ui)
         self.assertIn("1 alat", sub)
         isi, _, _ = halaman_matriks(self.conn, "Kalbar", "", False, SEKARANG)
-        self.assertIn("BAS - A07", isi)
-        self.assertNotIn("THIP - BEL-49", isi)
+        isi_ui = strip_json_scripts(isi)
+        self.assertIn("BAS - A07", isi_ui)
+        self.assertNotIn("THIP - BEL-49", isi_ui)
 
     def test_waktu_muncul_di_perlu_dicek(self):
         isi, _, _ = halaman_matriks(self.conn, "", "", False, SEKARANG)
@@ -127,13 +175,15 @@ class HalamanTest(unittest.TestCase):
 
     def test_filter_masalah_dan_hitungan(self):
         isi, sub, _ = halaman_matriks(self.conn, "", "", True, SEKARANG)
-        self.assertIn("THIP - BEL-49", isi)
-        self.assertNotIn("BAS - A07", isi)
+        isi_ui = strip_json_scripts(isi)
+        self.assertIn("THIP - BEL-49", isi_ui)
+        self.assertNotIn("BAS - A07", isi_ui)
         self.assertIn("1 alat", sub)
 
     def test_urut_dan_halaman(self):
-        isi, _, _ = halaman_stasiun(self.conn, "111", "", "", SEKARANG,
-                                    urut="tmat", arah="asc", hal=1, per=25)
+        isi, _, _ = halaman_stasiun(
+            self.conn, "111", "", "", SEKARANG, urut="tmat", arah="asc", hal=1, per=25
+        )
         self.assertIn("urut=tmat&amp;arah=asc", isi)
         self.assertIn("Halaman 1 dari 1", isi)
 
@@ -149,7 +199,10 @@ class HalamanTest(unittest.TestCase):
         ws = wb.active
         self.assertEqual(ws["A1"].value, "Waktu (WIB)")
         self.assertGreater(ws.max_row, 2)
-        data = xlsx_matriks([AWAL_JAM], [("A", "111", "BAS", "Kalbar", "GSM", "Aktif", "-", -30.0, 68.0, 44.0, -30.0)])
+        data = xlsx_matriks(
+            [AWAL_JAM],
+            [("A", "111", "BAS", "Kalbar", "GSM", "Aktif", "-", -30.0, 68.0, 44.0, -30.0)],
+        )
         self.assertTrue(data.startswith(b"PK"))
 
     def test_detail_alat_mati_menyebut_sejak_kapan(self):
@@ -158,6 +211,7 @@ class HalamanTest(unittest.TestCase):
         self.assertIn("5 hari", isi)
         self.assertIn("Netra360", isi)
         self.assertIn("THIP", judul)
+        self.assertNotIn("—", strip_json_scripts(isi))
 
     def test_teks_ringkasan_menu(self):
         teks = teks_ringkasan(self.conn, muat_stasiun(self.conn), SEKARANG)
@@ -183,6 +237,8 @@ class HalamanTest(unittest.TestCase):
         isi, sub, _ = halaman_stasiun(self.conn, "111", "", "", SEKARANG)
         self.assertIn('id="grafik-tmat"', isi)
         self.assertIn('id="data-grafik"', isi)
+        self.assertIn('id="meta-grafik"', isi)
+        self.assertIn('id="grafik-tabs"', isi)
         self.assertIn("Terakhir kirim", isi)
         self.assertIn("Aktif", isi)
         self.assertIn("Kelembapan tanah (%)", isi)
@@ -196,12 +252,13 @@ class HalamanTest(unittest.TestCase):
         self.assertIn('data-label="Jaringan"', isi)
         self.assertIn("Salin teks WhatsApp", isi)
         self.assertNotIn("Copy untuk WhatsApp", isi)
-        self.assertIn("hujan 24 jam", isi)
-        self.assertIn("zona kering", isi)
+        self.assertIn("hujan 24 jam", isi.lower())
+        self.assertIn("zona kering", isi.lower())
+        self.assertIn("overview-grid", isi)
+        self.assertIn("stacked-bar", isi)
+        self.assertIn('id="data-matriks"', isi)
 
     def test_teks_wa_pisah_kategori_dan_pt(self):
-        from serve import daftar_perlu_dicek, teks_whatsapp
-
         stasiun = muat_stasiun(self.conn)
         daftar = daftar_perlu_dicek(self.conn, stasiun, SEKARANG, "", "")
         upload = teks_whatsapp(daftar, 1, "", "THIP", SEKARANG, "tidak-upload")
@@ -223,8 +280,6 @@ class HalamanTest(unittest.TestCase):
         self.assertEqual(teks_whatsapp([], 1, "", "BAS", SEKARANG, "tidak-upload"), "")
 
     def test_baterai_waspada_catat_sejak_turun_ke_50(self):
-        from serve import masalah_alat
-
         self.conn.execute(
             "INSERT INTO station VALUES (?,?,?,?,?,?,?)",
             ("333", "GAN - B01", "Kalbar", "GAN", "GAN", "B01", AWAL_JAM),
@@ -243,10 +298,186 @@ class HalamanTest(unittest.TestCase):
             ],
         )
         st = [s for s in muat_stasiun(self.conn) if s["imei"] == "333"][0]
-        hasil = masalah_alat(self.conn, st, SEKARANG)
-        self.assertEqual(len(hasil), 1)
-        self.assertEqual(hasil[0][0], "Baterai waspada 42%")
-        self.assertEqual(hasil[0][4], t_mulai)
+        # Baterai waspada bukan bagian dari masalah_alat / Perlu dicek / WA
+        self.assertEqual(masalah_alat(self.conn, st, SEKARANG), [])
+        # Tetap dicatat sejak turun ke <= 50% di indikator_perhatian
+        perhatian = indikator_perhatian(self.conn, st)
+        self.assertEqual(len(perhatian), 1)
+        self.assertEqual(perhatian[0][0], "Baterai waspada 42%")
+        self.assertEqual(perhatian[0][4], t_mulai)
+        # Muncul di payload JSON sebagai perhatian, bukan perlu_dicek
+        payload = build_matriks_payload(self.conn, SEKARANG)
+        s333 = next(x for x in payload["stations"] if x["imei"] == "333")
+        self.assertFalse(s333["perlu_dicek"])
+        self.assertEqual(s333["perhatian"][0]["teks"], "Baterai waspada 42%")
+        self.assertEqual(s333["perhatian"][0]["jenis"], "baterai-waspada")
+        self.assertNotIn("GAN - B01", payload["paket_wa"]["semua"])
+
+    def test_script_embed_escapes_closing_tag(self):
+        self.conn.execute(
+            "INSERT INTO station VALUES (?,?,?,?,?,?,?)",
+            ("999", "PT </script> Uji", "Kalbar", "UJI", "UJI", "X1", AWAL_JAM),
+        )
+        isi, _, _ = halaman_matriks(self.conn, "", "", False, SEKARANG)
+        m = re.search(
+            r'<script id="data-matriks" type="application/json">(.*?)</script>',
+            isi,
+            flags=re.DOTALL,
+        )
+        self.assertIsNotNone(m)
+        self.assertNotIn("</script>", m.group(1))
+        parsed = json.loads(m.group(1))
+        self.assertTrue(any(s["name"] == "PT </script> Uji" for s in parsed["stations"]))
+
+
+class ServerHttpTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.db_path = PROJECT_ROOT / "contoh" / "tmat.db"
+        cls.prev_db = Handler.db_path
+        Handler.db_path = cls.db_path
+        cls.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        cls.port = cls.server.server_address[1]
+        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
+        cls.thread.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+        Handler.db_path = cls.prev_db
+
+    def _get(self, path: str, headers: dict[str, str] | None = None):
+        req = Request(f"http://127.0.0.1:{self.port}{path}", headers=headers or {})
+        with urlopen(req, timeout=10) as resp:
+            raw = resp.read()
+            if resp.headers.get("Content-Encoding") == "gzip":
+                raw = gzip.decompress(raw)
+            return resp.status, resp.headers, raw.decode("utf-8")
+
+    def test_dashboard_ssr_markers_and_no_em_dash(self):
+        status, headers, body = self._get("/")
+        self.assertEqual(status, 200)
+        self.assertIn("text/html", headers.get("Content-Type", ""))
+        for marker in (
+            'class="sidebar"',
+            'class="overview-grid"',
+            'class="stacked-bar"',
+            'id="data-matriks"',
+            'id="station-drawer"',
+            'id="wa-modal"',
+            'id="cmd-dialog"',
+            'id="matriks-tip"',
+            'rel="icon" type="image/svg+xml" href="data:image/svg+xml,',
+            "/assets/app.css?v=",
+            "/assets/dashboard.js?v=",
+        ):
+            self.assertIn(marker, body)
+        self.assertNotIn("—", strip_json_scripts(body))
+
+    def test_api_matriks_json_and_gzip(self):
+        status, headers, body = self._get(
+            "/api/matriks.json", headers={"Accept-Encoding": "gzip"}
+        )
+        self.assertEqual(status, 200)
+        self.assertIn("application/json", headers.get("Content-Type", ""))
+        self.assertEqual(headers.get("Cache-Control"), "no-store")
+        self.assertEqual(headers.get("Content-Encoding"), "gzip")
+        data = json.loads(body)
+        for key in (
+            "generated_at",
+            "generated_label",
+            "latest_hour",
+            "latest_label",
+            "aturan",
+            "jam",
+            "jam_labels",
+            "area_list",
+            "pt_list",
+            "stations",
+            "paket_wa",
+        ):
+            self.assertIn(key, data)
+        self.assertEqual(len(data["stations"]), 57)
+
+    def test_api_stasiun_json_and_404(self):
+        _, _, body = self._get("/api/matriks.json")
+        imei = json.loads(body)["stations"][0]["imei"]
+        status, headers, sbody = self._get(f"/api/stasiun/{imei}.json?hari=3")
+        self.assertEqual(status, 200)
+        self.assertEqual(headers.get("Cache-Control"), "no-store")
+        sdata = json.loads(sbody)
+        for key in ("station", "status", "aturan", "rentang", "terakhir", "masalah", "perhatian", "rows"):
+            self.assertIn(key, sdata)
+        self.assertEqual(sdata["station"]["imei"], imei)
+        if sdata["rows"]:
+            self.assertEqual(len(sdata["rows"][0]), 10)
+
+        with self.assertRaises(HTTPError) as ctx:
+            self._get("/api/stasiun/TIDAK-ADA-999.json")
+        self.assertEqual(ctx.exception.code, 404)
+        err_body = json.loads(ctx.exception.read().decode("utf-8"))
+        self.assertIn("error", err_body)
+
+    def test_halaman_stasiun_ssr_markers_and_assets(self):
+        _, _, body = self._get("/api/matriks.json")
+        imei = json.loads(body)["stations"][0]["imei"]
+        status, _, page = self._get(f"/stasiun/{imei}")
+        self.assertEqual(status, 200)
+        for marker in (
+            'class="sidebar"',
+            'class="sorot-grid"',
+            'id="grafik-tabs"',
+            'id="data-grafik"',
+            'id="meta-grafik"',
+            'id="tabel-jam"',
+            "/assets/app.css?v=",
+            "/assets/grafik.js?v=",
+            "/assets/dashboard.js?v=",
+        ):
+            self.assertIn(marker, page)
+        self.assertNotIn("—", strip_json_scripts(page))
+
+        for path, mime in (
+            ("/assets/app.css", "text/css"),
+            ("/assets/dashboard.js", "application/javascript"),
+            ("/assets/grafik.js", "application/javascript"),
+        ):
+            st, hdrs, _ = self._get(path)
+            self.assertEqual(st, 200)
+            self.assertIn(mime, hdrs.get("Content-Type", ""))
+            self.assertEqual(hdrs.get("Cache-Control"), "public, max-age=86400")
+
+    def test_parity_contoh_db_web_ringkasan_wa(self):
+        conn = open_db(self.db_path)
+        try:
+            aturan = muat_aturan()
+            stasiun = muat_stasiun(conn)
+            latest = conn.execute("SELECT MAX(hour_iso) AS h FROM reading").fetchone()["h"]
+            ref_time = datetime.strptime(latest, "%Y-%m-%dT%H:%M:%SZ").replace(
+                tzinfo=timezone.utc
+            ) + timedelta(minutes=10)
+            payload = build_matriks_payload(conn, ref_time, aturan)
+            perlu_web = {s["name"] for s in payload["stations"] if s["perlu_dicek"]}
+            perlu_aturan = {
+                d["s"]["name"]
+                for d in daftar_perlu_dicek(conn, stasiun, ref_time, "", "", aturan)
+            }
+            ringkasan = teks_ringkasan(conn, stasiun, ref_time, aturan)
+            wa_semua = payload["paket_wa"]["semua"]
+
+            self.assertEqual(perlu_web, perlu_aturan)
+            self.assertIn(f"Perlu dicek: {len(perlu_web)} alat.", ringkasan)
+            if perlu_web:
+                self.assertIn(f"{len(perlu_web)} perlu dicek.", wa_semua)
+                for nama in perlu_web:
+                    self.assertIn(nama, wa_semua)
+            else:
+                self.assertEqual(wa_semua, "")
+            self.assertNotIn("Baterai waspada", wa_semua)
+            self.assertNotIn("Sinyal lemah", wa_semua)
+        finally:
+            conn.close()
 
 
 if __name__ == "__main__":

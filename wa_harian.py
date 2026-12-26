@@ -20,17 +20,22 @@ ROOT = Path(__file__).resolve().parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from serve import (  # noqa: E402
+from aturan import (  # noqa: E402
+    KATEGORI_WA,
     daftar_perlu_dicek,
+    muat_aturan,
+    muat_env,
     muat_stasiun,
     open_db,
     teks_whatsapp,
 )
 
-KATEGORI = ("tidak-upload", "baterai")
+KATEGORI = KATEGORI_WA
 
 
 def main() -> int:
+    muat_env()
+    aturan = muat_aturan()
     db = Path(os.getenv("TMAT_DB", ROOT / "data" / "tmat.db"))
     if not db.exists():
         print("Arsip belum ada di " + str(db), file=sys.stderr)
@@ -39,7 +44,7 @@ def main() -> int:
     try:
         stasiun = muat_stasiun(conn)
         sekarang = datetime.now(timezone.utc)
-        daftar = daftar_perlu_dicek(conn, stasiun, sekarang, "", "")
+        daftar = daftar_perlu_dicek(conn, stasiun, sekarang, "", "", aturan)
         per_pt: dict[str, list[dict]] = {}
         for d in daftar:
             per_pt.setdefault(d["s"]["pt"], []).append(d)
@@ -47,12 +52,20 @@ def main() -> int:
 
         def teks(pt: str, kategori: str) -> str:
             return teks_whatsapp(
-                per_pt.get(pt, []), total_pt.get(pt, 0), "", pt, sekarang, kategori
+                per_pt.get(pt, []),
+                total_pt.get(pt, 0),
+                "",
+                pt,
+                sekarang,
+                kategori,
+                aturan,
             )
 
         arg = sys.argv[1:]
         if not arg:
-            gabungan = teks_whatsapp(daftar, len(stasiun), "", "", sekarang)
+            gabungan = teks_whatsapp(
+                daftar, len(stasiun), "", "", sekarang, "semua", aturan
+            )
             if not gabungan:
                 return 1
             print(gabungan)

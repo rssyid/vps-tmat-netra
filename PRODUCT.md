@@ -8,45 +8,49 @@ web
 
 ## Users
 
-Dua kelompok pengguna utama di perkebunan KPN Plantations (Kalimantan Barat dan Riau) yang sama pentingnya:
+Dua kelompok pengguna utama di perkebunan KPN Plantations (Kalimantan Barat dan Riau):
 
-1. Operator dan tim teknis kantor di desktop yang memantau matriks TMAT 24 jam per PT, membaca grafik multi-hari (TMAT, kelembapan tanah, curah hujan), dan mengunduh data Excel.
-2. Teknisi lapangan di ponsel (sering di bawah cahaya terang dengan sinyal GSM atau Starlink terbatas) yang membuka halaman untuk langsung mengecek alat bermasalah, melihat status jaringan serta tren 24 jam, membuka Netra360, dan menyalin laporan ke WhatsApp.
+1. Operator dan tim teknis kantor di desktop yang memantau matriks TMAT 24 jam per PT, membaca grafik multi-hari 3 tab (`TMAT & hujan`, `Baterai`, `Jaringan`), menyaring alat secara instan, dan mengunduh Excel.
+2. Teknisi lapangan di ponsel (sering di bawah cahaya terang maupun kondisi gelap dengan sinyal GSM atau Starlink terbatas) yang memeriksa alat bermasalah, membuka laci ringkas 3 hari, membuka Netra360, dan menyalin laporan WhatsApp.
 
 ## Product Purpose
 
-Menyediakan halaman arsip TMAT per jam berbasis SQLite yang ringan, cepat muat, dan tanpa proses build di VPS ([serve.py](file:///home/antigravity/rssyid/server-tmat-netra/serve.py) dan [grafik.js](file:///home/antigravity/rssyid/server-tmat-netra/assets/grafik.js)), berdampingan dengan pengambil data per jam ([archive_hourly.py](file:///home/antigravity/rssyid/server-tmat-netra/archive_hourly.py)), ekspor Excel ([ekspor.py](file:///home/antigravity/rssyid/server-tmat-netra/ekspor.py)), serta skrip laporan WhatsApp ([wa_harian.py](file:///home/antigravity/rssyid/server-tmat-netra/wa_harian.py) dan [wa_menu.py](file:///home/antigravity/rssyid/server-tmat-netra/wa_menu.py)).
+Menyediakan halaman arsip TMAT per jam berbasis SQLite yang ringan, cepat muat, dan tanpa proses build di VPS ([serve.py](file:///home/antigravity/rssyid/vps-tmat-netra/serve.py), [assets/app.css](file:///home/antigravity/rssyid/vps-tmat-netra/assets/app.css), [assets/dashboard.js](file:///home/antigravity/rssyid/vps-tmat-netra/assets/dashboard.js), [assets/grafik.js](file:///home/antigravity/rssyid/vps-tmat-netra/assets/grafik.js)), dengan satu sumber aturan ambang batas bersama di [aturan.py](file:///home/antigravity/rssyid/vps-tmat-netra/aturan.py) yang juga dipakai oleh [wa_harian.py](file:///home/antigravity/rssyid/vps-tmat-netra/wa_harian.py) dan [wa_menu.py](file:///home/antigravity/rssyid/vps-tmat-netra/wa_menu.py), berdampingan dengan [archive_hourly.py](file:///home/antigravity/rssyid/vps-tmat-netra/archive_hourly.py) dan [ekspor.py](file:///home/antigravity/rssyid/vps-tmat-netra/ekspor.py).
 
 ## Positioning
 
-Berbeda dari dasbor Grafana yang berat di sinyal lapangan atau tampilan berita yang menyembunyikan data di layar kecil, halaman ini menempatkan ringkasan kondisi dan daftar `Perlu dicek` di bagian paling atas, menyediakan tombol satu ketuk `Salin teks WhatsApp` dan tautan langsung ke Netra360, menampilkan matriks 24 jam penuh di desktop, serta mengubah matriks menjadi baris ringkas berisi TMAT, baterai, jaringan, dan pita 24 jam di layar HP.
+Dasbor operasional terstruktur bergaya CargoRix (mode terang default + mode gelap lengkap) yang langsung menonjolkan kesehatan armada, distribusi zona gambut KPN, daftar `Perlu dicek`, modal pratinjau WhatsApp terkelompok, dan tautan Netra360 tanpa ketergantungan framework berat atau CDN eksternal.
 
 ## Operating Context
 
-- Berjalan di VPS memakai Python standar (`ThreadingHTTPServer`) membaca SQLite mode baca-saja (`data/tmat.db`) yang diisi tiap jam pada menit ke-10 oleh `archive_hourly.py`.
-- Tanpa build step dan tanpa CDN eksternal; memakai font lokal `Mona Sans` dan `JetBrains Mono` di `assets/fonts/` dengan cache panjang agar tetap ringan pada sambungan GSM/Starlink.
-- Skrip WhatsApp harian (`wa_harian.py`) dan menu bot (`wa_menu.py`) mengimpor langsung fungsi data dan format teks dari `serve.py`.
+- Berjalan di VPS memakai Python standar (`ThreadingHTTPServer`) membaca SQLite mode baca-saja (`data/tmat.db`) yang diisi tiap jam oleh `archive_hourly.py`.
+- Tanpa build step dan tanpa CDN eksternal; memakai font lokal `Mona Sans` dan `JetBrains Mono` di `assets/fonts/` dengan cache panjang serta respons JSON gzip opsional (`/api/matriks.json`, `/api/stasiun/<imei>.json`).
+- Web (`serve.py`), laporan WhatsApp harian (`wa_harian.py`), dan menu bot (`wa_menu.py`) berbagi logika dan ambang batas dari `aturan.py`, sehingga hitungan `Perlu dicek` serta teks WhatsApp selalu identik.
 
 ## Capabilities and Constraints
 
 - Sumber data: Grafana `TMAT Multi View` (`datalab.netra360.id`, `orgId=19`), memantau stasiun di wilayah `Kalbar` dan `Riau`.
-- Ambang status pengiriman: `Aktif` (`<= 3 jam`), `Terlambat` (`> 3` sampai `24 jam`), `Tidak kirim` (`> 24 jam`), `Tidak ada data` (belum ada di arsip).
-- Ambang baterai (SOC): `Lemah` (`<= 30%`), `Waspada` (`31` sampai `50%`), `Normal` (`> 50%`).
-- Ambang jaringan (RTT): `Baik` (`< 150 ms`), `Waspada` (`150` sampai `500 ms`), `Lemah` (`> 500 ms`).
-- Ambang zona TMAT KPN: `Kering` (`< -40 cm`), `Ideal` (`-40` sampai `-10 cm`), `Sangat dangkal` (`> -10 cm`).
-- Tautan detail perangkat eksternal: `https://datalab.netra360.id/d/tmat-kpn-single/tmat-single-view?orgId=19&var-station=<IMEI>`.
-- Aturan bahasa: Bahasa Indonesia polos EYD (`bahasa-indonesia-plain`, sentence case, tanpa tanda pisah em dash, tanggal penuh `24 Desember 2026`, jam bertitik `16.00 WIB`, desimal koma `-36,6 cm`, ejaan baku `kelembapan`).
-
-## Product Principles
-
-1. Alat yang perlu dicek selalu tampil di layar pertama, lengkap dengan nilai TMAT terakhir, penyebab gangguan, tombol `Salin teks WhatsApp`, dan tautan `Buka Netra360`.
-2. Informasi jaringan dan tren 24 jam tidak boleh hilang pada layar HP (`<= 900px`).
-3. Bahasa Indonesia polos, aktif, dan bebas campuran istilah Inggris yang tidak perlu.
-4. Siap dibaca di bawah cahaya terang lapangan: kontras WCAG AA/AAA, status selalu menggabungkan warna dan label teks eksplisit, serta target sentuh minimal `44px`.
-5. Arsitektur ringkas: jaga kontrak `archive_hourly.py`, `wa_harian.py`, `wa_menu.py`, dan `ekspor.py` tetap stabil.
+- Ambang batas terpusat di `aturan.py` (dapat diubah lewat `.env`):
+  - Pengiriman: `Aktif` (`<= ACTIVE_MAX_HOURS`, default `3 jam`), `Terlambat` (`> 3` sampai `<= LATE_MAX_HOURS`, default `24 jam`), `Tidak kirim` (`> 24 jam`), `Tidak ada data`.
+  - Baterai (SOC): `Lemah` (`<= BATTERY_LOW_MAX`, default `30%`), `Waspada` (`> 30%` sampai `<= BATTERY_WARN_MAX`, default `50%`), `Normal` (`> 50%`).
+  - Jaringan (RTT): `Baik` (`< RTT_GOOD_MAX`, default `150 ms`), `Waspada` (`>= 150` sampai `<= RTT_WARN_MAX`, default `500 ms`), `Lemah` (`> 500 ms`).
+  - Zona TMAT KPN: `Kering` (`< TMAT_DRY_MAX`, default `-40 cm`), `Ideal` (`-40` sampai `-10 cm`), `Sangat dangkal` (`> TMAT_SHALLOW_MIN`, default `-10 cm`).
+- Pemisahan aturan `Perlu dicek`:
+  - **`Perlu dicek` (`masalah_alat`)**: hanya gangguan pengiriman (`Terlambat`, `Tidak kirim`, `Tidak ada data`) dan `Baterai lemah`. Daftar ini masuk ke seksi `Perlu dicek`, ringkasan bot, dan seluruh laporan WhatsApp.
+  - **Indikator perhatian (`indikator_perhatian`)**: `Baterai waspada` dan `Sinyal lemah`. Hanya tampil sebagai informasi dan chip filter di web, tidak masuk `Perlu dicek` maupun pesan WhatsApp.
+- Fitur interaktif:
+  - 2 kartu ringkasan distribusi bertumpuk yang dapat diklik sebagai filter cepat.
+  - Pencarian, filter, dan pengurutan instan di sisi klien tersinkron ke URL dan tautan Excel.
+  - Tooltip adaptif pada setiap sel matriks 24 jam.
+  - Laci ringkas cepat (`#station-drawer`) memuat data 3 hari dan grafik mini SVG.
+  - Modal pratinjau dan salin WhatsApp (`#wa-modal`) dengan tab kategori dan pemilih PT.
+  - Penyegaran JSON langsung dan sakelar muat ulang otomatis 5 menit (mati secara default).
+  - Command Palette global (`Ctrl+K` / `Cmd+K` / `/`).
+  - 3 tab grafik di halaman detail stasiun (`TMAT & hujan`, `Baterai`, `Jaringan`) dengan ekspor PNG 2x sesuai tema, serta sort dan paginasi tabel jam.
+- Bahasa Indonesia polos EYD: sentence case, tanpa tanda pisah em dash pada HTML, tanggal penuh, jam bertitik WIB, desimal koma, dan ejaan baku `kelembapan`.
 
 ## Accessibility & Inclusion
 
-- Kontras teks minimum WCAG AA (`>= 4,5:1` teks normal, `>= 3:1` teks besar dan batas kontrol).
-- Status pengiriman, baterai, jaringan, dan zona TMAT selalu membawa label teks eksplisit selain warna.
-- Seluruh tombol, filter chip, select, dan input tanggal memiliki tinggi sentuh minimum `44px`, fokus keyboard jelas, dan menghormati `prefers-reduced-motion: reduce`.
+- Mode terang default untuk cahaya lapangan dan mode gelap penuh untuk ruangan redup dengan kontras teks terbaca (WCAG AA).
+- Status pengiriman, baterai, jaringan, dan zona TMAT selalu disertai label teks eksplisit selain warna.
+- Seluruh kontrol interaktif di layar HP (`<= 900px`) memiliki target sentuh minimum `44px`, navigasi keyboard jelas, dan menghormati `prefers-reduced-motion: reduce`.
