@@ -23,6 +23,7 @@ from openpyxl import load_workbook
 from archive_hourly import SCHEMA
 from ekspor import xlsx_matriks, xlsx_stasiun
 from serve import (
+    PEMISAH_WA,
     WIB,
     Handler,
     build_matriks_payload,
@@ -36,6 +37,7 @@ from serve import (
     muat_aturan,
     muat_stasiun,
     open_db,
+    render_dashboard_overlays,
     rentang_hari,
     status_baterai,
     status_pengiriman,
@@ -262,22 +264,49 @@ class HalamanTest(unittest.TestCase):
         stasiun = muat_stasiun(self.conn)
         daftar = daftar_perlu_dicek(self.conn, stasiun, SEKARANG, "", "")
         upload = teks_whatsapp(daftar, 1, "", "THIP", SEKARANG, "tidak-upload")
-        self.assertIn("📵 *TMAT tidak upload — THIP*", upload)
-        self.assertIn("1 alat di THIP, 1 tidak mengirim.", upload)
+        self.assertIn("📵 *TMAT tidak kirim data — PT THIP*", upload)
+        self.assertIn("Dari 1 alat di PT THIP, 1 alat tidak kirim data.", upload)
+        self.assertIn(PEMISAH_WA, upload)
+        self.assertIn("Tidak kirim data (1 alat)", upload)
         self.assertIn("Tidak kirim", upload)
         self.assertNotIn("Baterai", upload)
         self.assertNotIn("Sinyal", upload)
         baterai = teks_whatsapp(daftar, 1, "", "THIP", SEKARANG, "baterai")
-        self.assertIn("🔋 *TMAT baterai lemah — THIP*", baterai)
-        self.assertIn("Baterai lemah 12%", baterai)
+        self.assertIn("🔋 *TMAT baterai lemah — PT THIP*", baterai)
+        self.assertIn("Dari 1 alat di PT THIP, 1 alat baterai lemah (30% ke bawah).", baterai)
+        self.assertIn(PEMISAH_WA, baterai)
+        self.assertIn("Baterai lemah (1 alat)", baterai)
+        self.assertIn("Baterai 12%, lemah sejak", baterai)
         self.assertNotIn("Tidak kirim", baterai)
         gabungan = teks_whatsapp(daftar, 2, "", "", SEKARANG)
-        self.assertIn("⚠️ *TMAT perlu dicek*", gabungan)
+        self.assertIn("⚠️ *Laporan TMAT — semua PT*", gabungan)
+        self.assertIn("Dari 2 alat, 1 alat perlu dicek:", gabungan)
+        self.assertIn(PEMISAH_WA, gabungan)
+        self.assertIn("Tidak kirim data (1 alat)", gabungan)
+        self.assertIn("Baterai lemah (1 alat)", gabungan)
         self.assertNotIn("Sinyal", gabungan)
         self.assertNotIn("Baterai waspada", gabungan)
         lain = [d for d in daftar if d["s"]["pt"] == "BAS"]
         self.assertEqual(teks_whatsapp(lain, 1, "", "BAS", SEKARANG, "baterai"), "")
         self.assertEqual(teks_whatsapp([], 1, "", "BAS", SEKARANG, "tidak-upload"), "")
+
+    def test_regresi_tab_wa_in_memory(self):
+        overlays = render_dashboard_overlays()
+        tab_keys = re.findall(r'data-wa-kat="([^"]+)"', overlays)
+        self.assertEqual(tab_keys, ["semua", "tidak_upload", "baterai"])
+        self.assertIn("Tidak kirim data", overlays)
+        self.assertNotIn("—", overlays)
+        payload = build_matriks_payload(self.conn, SEKARANG)
+        paket = payload["paket_wa"]
+        for key in tab_keys:
+            self.assertIn(key, paket)
+            for item in paket["per_pt"]:
+                self.assertIn(key, item)
+        self.assertTrue(paket["tidak_upload"])
+        self.assertIn("THIP - BEL-49", paket["tidak_upload"])
+        self.assertEqual(len(paket["per_pt"]), 1)
+        self.assertEqual(paket["per_pt"][0]["pt"], "THIP")
+        self.assertEqual(paket["per_pt"][0]["jumlah_perlu"], 1)
 
     def test_baterai_waspada_catat_sejak_turun_ke_50(self):
         self.conn.execute(
@@ -464,18 +493,85 @@ class ServerHttpTest(unittest.TestCase):
                 for d in daftar_perlu_dicek(conn, stasiun, ref_time, "", "", aturan)
             }
             ringkasan = teks_ringkasan(conn, stasiun, ref_time, aturan)
-            wa_semua = payload["paket_wa"]["semua"]
+            paket = payload["paket_wa"]
+            wa_semua = paket["semua"]
 
             self.assertEqual(perlu_web, perlu_aturan)
             self.assertIn(f"Perlu dicek: {len(perlu_web)} alat.", ringkasan)
             if perlu_web:
-                self.assertIn(f"{len(perlu_web)} perlu dicek.", wa_semua)
+                self.assertIn("Laporan TMAT", wa_semua)
+                self.assertIn(PEMISAH_WA, wa_semua)
+                if paket["tidak_upload"] and paket["baterai"]:
+                    self.assertIn(f"{len(perlu_web)} alat perlu dicek:", wa_semua)
+                    self.assertIn("Tidak kirim data", wa_semua)
+                    self.assertIn("Baterai lemah", wa_semua)
+                elif paket["tidak_upload"]:
+                    self.assertIn("Tidak kirim data", wa_semua)
+                else:
+                    self.assertIn("Baterai lemah", wa_semua)
                 for nama in perlu_web:
                     self.assertIn(nama, wa_semua)
+                for item in paket["per_pt"]:
+                    expected_pt = sum(
+                        1
+                        for s in payload["stations"]
+                        if s["pt"] == item["pt"] and s["perlu_dicek"]
+                    )
+                    self.assertEqual(item["jumlah_perlu"], expected_pt)
             else:
                 self.assertEqual(wa_semua, "")
             self.assertNotIn("Baterai waspada", wa_semua)
             self.assertNotIn("Sinyal lemah", wa_semua)
+        finally:
+            conn.close()
+
+    def test_regresi_tab_tidak_upload_html_dan_api(self):
+        status, _, body = self._get("/")
+        self.assertEqual(status, 200)
+        tab_keys = re.findall(r'data-wa-kat="([^"]+)"', body)
+        self.assertGreaterEqual(len(tab_keys), 3)
+        self.assertIn("tidak_upload", tab_keys)
+        self.assertNotIn("tidak-upload", tab_keys)
+        self.assertIn("Tidak kirim data", body)
+        self.assertNotIn("—", strip_json_scripts(body))
+
+        api_status, _, api_body = self._get("/api/matriks.json")
+        self.assertEqual(api_status, 200)
+        api_payload = json.loads(api_body)
+        api_paket = api_payload["paket_wa"]
+        for key in tab_keys:
+            self.assertIn(key, api_paket)
+            for item in api_paket["per_pt"]:
+                self.assertIn(key, item)
+
+        # Pastikan pada contoh/tmat.db pada waktu referensi data, tab tidak_upload tidak kosong
+        # dan memuat alat yang benar-benar tidak kirim / terlambat / tanpa data.
+        conn = open_db(self.db_path)
+        try:
+            aturan = muat_aturan()
+            stasiun = muat_stasiun(conn)
+            latest = conn.execute("SELECT MAX(hour_iso) AS h FROM reading").fetchone()["h"]
+            ref_time = datetime.strptime(latest, "%Y-%m-%dT%H:%M:%SZ").replace(
+                tzinfo=timezone.utc
+            ) + timedelta(minutes=10)
+            payload = build_matriks_payload(conn, ref_time, aturan)
+            paket = payload["paket_wa"]
+            for key in tab_keys:
+                self.assertIn(key, paket)
+                for item in paket["per_pt"]:
+                    self.assertIn(key, item)
+            tidak_kirim_nama = [
+                d["s"]["name"]
+                for d in daftar_perlu_dicek(conn, stasiun, ref_time, "", "", aturan)
+                if any(
+                    m[0].startswith(("Tidak kirim", "Terlambat", "Tidak ada data"))
+                    for m in d["masalah"]
+                )
+            ]
+            self.assertTrue(tidak_kirim_nama)
+            self.assertTrue(paket["tidak_upload"])
+            for nama in tidak_kirim_nama:
+                self.assertIn(nama, paket["tidak_upload"])
         finally:
             conn.close()
 

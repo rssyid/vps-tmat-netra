@@ -56,6 +56,7 @@ NAMA_ZONA = {
 }
 KATEGORI_WA = ("tidak-upload", "baterai")
 KATEGORI_TIDAK_UPLOAD = ("Tidak kirim", "Terlambat", "Tidak ada data")
+PEMISAH_WA = "──────────────────────"
 
 
 @dataclass(frozen=True)
@@ -441,6 +442,15 @@ def _masuk_kategori(teks: str, kategori: str) -> bool:
     return teks.startswith(KATEGORI_TIDAK_UPLOAD) or teks.startswith("Baterai lemah")
 
 
+def _nama_pt(pt: str) -> str:
+    bersih = (pt or "").strip()
+    if not bersih:
+        return ""
+    if bersih.upper().startswith("PT "):
+        return bersih
+    return f"PT {bersih}"
+
+
 def teks_whatsapp(
     daftar: list[dict[str, Any]],
     total: int,
@@ -450,7 +460,7 @@ def teks_whatsapp(
     kategori: str = "semua",
     aturan: AturanAmbang | None = None,
 ) -> str:
-    """Teks WhatsApp. kategori: semua (gabungan), tidak-upload, atau baterai.
+    """Teks WhatsApp 1 bubble per PT. kategori: semua, tidak-upload, atau baterai.
 
     Sinyal lemah dan baterai waspada tidak pernah masuk pesan; keduanya hanya di dashboard.
     """
@@ -462,68 +472,140 @@ def teks_whatsapp(
             saring.append({"s": d["s"], "masalah": masalah})
     if not saring:
         return ""
-    semua = [m for d in saring for m in d["masalah"]]
-    tidak = sum(1 for m in semua if m[0].startswith(KATEGORI_TIDAK_UPLOAD))
-    baterai = len(semua) - tidak
-    judul_pt = f" — {pt}" if pt else ""
+
+    kelompok_tidak_kirim: list[dict[str, Any]] = []
+    kelompok_baterai: list[dict[str, Any]] = []
+    for d in saring:
+        m_tidak = [m for m in d["masalah"] if m[0].startswith(KATEGORI_TIDAK_UPLOAD)]
+        m_bat = [m for m in d["masalah"] if m[0].startswith("Baterai lemah")]
+        if m_tidak:
+            kelompok_tidak_kirim.append({"s": d["s"], "masalah": m_tidak})
+        if m_bat:
+            kelompok_baterai.append({"s": d["s"], "masalah": m_bat})
+
+    nama_pt = _nama_pt(pt)
+    tempat = f" di {nama_pt}" if nama_pt else ""
+    batas_bat = num(a.baterai_lemah_maks, 0)
+
     if kategori == "semua":
-        judul = "⚠️ *TMAT perlu dicek*"
-    elif kategori == "tidak-upload":
-        judul = f"📵 *TMAT tidak upload{judul_pt}*"
-    else:
-        judul = f"🔋 *TMAT baterai lemah{judul_pt}*"
-    baris = [judul, waktu_ringkas(sekarang)]
-    if kategori == "semua":
-        saringan = ", ".join(
-            x for x in (f"Area {area}" if area else "", f"PT {pt}" if pt else "") if x
+        judul = (
+            f"⚠️ *Laporan TMAT — {nama_pt}*"
+            if nama_pt
+            else "⚠️ *Laporan TMAT — semua PT*"
         )
-        if saringan:
-            baris += [f"Filter: {saringan}", ""]
-    di_pt = f" di {pt}" if pt else ""
-    if kategori == "tidak-upload":
-        baris.append(f"{total} alat{di_pt}, {len(saring)} tidak mengirim.")
-    elif kategori == "baterai":
-        baris.append(
-            f"{total} alat{di_pt}, {len(saring)} baterai di bawah "
-            f"{num(a.baterai_lemah_maks, 0)}%."
-        )
-    else:
-        baris.append(f"{total} alat{di_pt}, {len(saring)} perlu dicek.")
-        rincian = ", ".join(
-            x
-            for x in (
-                f"tidak upload {tidak}" if tidak else "",
-                f"baterai {baterai}" if baterai else "",
-            )
-            if x
-        )
-        baris.append(f"Rincian: {rincian}.")
-    baris += ["", "*Detail*"]
-    for i, d in enumerate(saring, 1):
-        s = d["s"]
-        lokasi = " · ".join(
-            x
-            for x in (
-                "" if pt else s["pt"],
-                s["region"],
-                (s["uplink_mode"] or "").upper(),
-            )
-            if x
-        )
-        baris.append(f"{i}. *{s['name']}*")
-        baris.append(f"Lokasi: {lokasi}")
-        for teks, _kelas, _waktu, sejak, sejak_iso in d["masalah"]:
-            if not sejak:
-                baris.append(f"- {teks}")
-                continue
-            kapan = waktu_ringkas(sejak_iso) if sejak_iso else sejak
-            lama = ""
-            if sejak_iso and not teks.startswith(("Tidak kirim", "Terlambat", "Tidak ada")):
-                jam = (sekarang - parse_hour(sejak_iso)).total_seconds() / 3600
-                if jam >= 1:
-                    lama = f" ({durasi(jam)})"
-            baris.append(f"- {teks}, sejak {kapan}{lama}")
+        baris = [judul, label_waktu(sekarang)]
+        if area:
+            saringan = f"Area {area}, {nama_pt}" if nama_pt else f"Area {area}"
+            baris.append(f"Filter: {saringan}")
         baris.append("")
+        if kelompok_tidak_kirim and kelompok_baterai:
+            baris += [
+                f"Dari {total} alat{tempat}, {len(saring)} alat perlu dicek:",
+                f"• Tidak kirim data: {len(kelompok_tidak_kirim)} alat",
+                f"• Baterai lemah ({batas_bat}% ke bawah): {len(kelompok_baterai)} alat",
+            ]
+        elif kelompok_tidak_kirim:
+            baris.append(
+                f"Dari {total} alat{tempat}, {len(kelompok_tidak_kirim)} alat tidak kirim data."
+            )
+        else:
+            baris.append(
+                f"Dari {total} alat{tempat}, {len(kelompok_baterai)} alat baterai lemah ({batas_bat}% ke bawah)."
+            )
+    elif kategori == "tidak-upload":
+        judul = (
+            f"📵 *TMAT tidak kirim data — {nama_pt}*"
+            if nama_pt
+            else "📵 *TMAT tidak kirim data*"
+        )
+        baris = [
+            judul,
+            label_waktu(sekarang),
+            "",
+            f"Dari {total} alat{tempat}, {len(kelompok_tidak_kirim)} alat tidak kirim data.",
+        ]
+    else:
+        judul = (
+            f"🔋 *TMAT baterai lemah — {nama_pt}*"
+            if nama_pt
+            else "🔋 *TMAT baterai lemah*"
+        )
+        baris = [
+            judul,
+            label_waktu(sekarang),
+            "",
+            f"Dari {total} alat{tempat}, {len(kelompok_baterai)} alat baterai lemah ({batas_bat}% ke bawah).",
+        ]
+
+    if kelompok_tidak_kirim:
+        baris += [
+            "",
+            PEMISAH_WA,
+            f"📵 *Tidak kirim data ({len(kelompok_tidak_kirim)} alat)*",
+            "",
+        ]
+        for i, d in enumerate(kelompok_tidak_kirim, 1):
+            s = d["s"]
+            lokasi = " · ".join(
+                x
+                for x in (
+                    "" if pt else s["pt"],
+                    s["region"],
+                    (s["uplink_mode"] or "").upper(),
+                )
+                if x
+            )
+            baris.append(f"{i}. *{s['name']}*")
+            if lokasi:
+                baris.append(f"   {lokasi}")
+            for teks, _kelas, _waktu, sejak, sejak_iso in d["masalah"]:
+                if not sejak or teks == "Tidak ada data":
+                    baris.append("   Belum ada data di arsip")
+                else:
+                    kapan = label_lengkap(sejak_iso) if sejak_iso else sejak
+                    baris.append(f"   {teks} (terakhir {kapan})")
+            if i < len(kelompok_tidak_kirim):
+                baris.append("")
+
+    if kelompok_baterai:
+        baris += [
+            "",
+            PEMISAH_WA,
+            f"🔋 *Baterai lemah ({len(kelompok_baterai)} alat)*",
+            "",
+        ]
+        for i, d in enumerate(kelompok_baterai, 1):
+            s = d["s"]
+            lokasi = " · ".join(
+                x
+                for x in (
+                    "" if pt else s["pt"],
+                    s["region"],
+                    (s["uplink_mode"] or "").upper(),
+                )
+                if x
+            )
+            baris.append(f"{i}. *{s['name']}*")
+            if lokasi:
+                baris.append(f"   {lokasi}")
+            for teks, _kelas, _waktu, sejak, sejak_iso in d["masalah"]:
+                if sejak_iso:
+                    jam = (sekarang - parse_hour(sejak_iso)).total_seconds() / 3600
+                    lama = f" ({durasi(jam)})" if jam >= 1 else ""
+                    kapan = label_lengkap(sejak_iso)
+                    if s["batt_soc"] is None:
+                        baris.append(f"   {teks}, sejak {kapan}{lama}")
+                    else:
+                        baris.append(
+                            f"   Baterai {num(s['batt_soc'], 0)}%, lemah sejak {kapan}{lama}"
+                        )
+                elif sejak:
+                    baris.append(f"   {teks}, sejak {sejak}")
+                else:
+                    baris.append(f"   {teks}")
+            if i < len(kelompok_baterai):
+                baris.append("")
+
     return "\n".join(baris).rstrip()
 
 
@@ -568,6 +650,7 @@ def daftar_paket_wa(
             {
                 "pt": nama_pt,
                 "total": total_pt,
+                "jumlah_perlu": len(item_pt),
                 "semua": semua_pt,
                 "tidak_upload": tidak_upload_pt,
                 "baterai": baterai_pt,

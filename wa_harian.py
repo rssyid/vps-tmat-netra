@@ -2,8 +2,9 @@
 """Cetak teks WhatsApp TMAT ke stdout. Dipakai cron dan plugin iot-netra.
 
 Tanpa argumen: satu pesan gabungan semua PT (untuk menu).
-"daftar": satu baris per pesan, format "<kategori> <PT>".
-"<kategori> <PT>": teks pesan kategori itu untuk PT tersebut.
+"daftar": satu baris per PT yang perlu dicek, satu bubble per PT.
+"<PT>": satu pesan gabungan (1 bubble) untuk PT tersebut.
+"<kategori> <PT>": teks pesan kategori itu untuk PT tersebut (kompatibel mundur).
 
 Keluar dengan kode 1 kalau tidak ada yang perlu dicek, supaya cron tidak mengirim
 pesan kosong.
@@ -71,17 +72,24 @@ def main() -> int:
             print(gabungan)
             return 0
         if arg == ["daftar"]:
-            baris = [
-                f"{kategori} {pt}"
-                for pt in sorted(per_pt)
-                for kategori in KATEGORI
-                if teks(pt, kategori)
-            ]
+            baris = [pt for pt in sorted(per_pt) if teks(pt, "semua")]
             if not baris:
                 return 1
             print("\n".join(baris))
             return 0
-        if len(arg) == 2 and arg[0] in KATEGORI:
+        if len(arg) == 1:
+            if arg[0] in ("semua", *KATEGORI):
+                print(
+                    f"Kategori '{arg[0]}' harus disertai nama PT.",
+                    file=sys.stderr,
+                )
+                return 2
+            isi = teks(arg[0], "semua")
+            if not isi:
+                return 1
+            print(isi)
+            return 0
+        if len(arg) == 2 and arg[0] in ("semua", *KATEGORI):
             isi = teks(arg[1], arg[0])
             if not isi:
                 return 1

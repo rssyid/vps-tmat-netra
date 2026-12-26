@@ -6,12 +6,12 @@ Dashboard arsip tinggi muka air tanah (TMAT) per jam untuk 57 alat di perkebunan
 
 - `aturan.py` - satu sumber kebenaran ambang batas (`.env`), helper waktu WIB, pemisahan `masalah_alat` vs `indikator_perhatian`, pembuka SQLite baca-saja, dan pembentuk teks WhatsApp serta ringkasan menu.
 - `serve.py` - dashboard web bergaya CargoRix (Python standar, `ThreadingHTTPServer`, mode terang dan gelap) serta API JSON (`/api/matriks.json`, `/api/stasiun/<imei>.json`).
-- `archive_hourly.py` - ambil data per jam dari Grafana, simpan ke `data/tmat.db`.
+- `archive_hourly.py` - ambil data per jam dari Grafana, simpan ke `data/tmat.db`, termasuk backfill otomatis saat alat kembali mengirim.
 - `ekspor.py` - unduh data Excel dari dashboard.
-- `wa_harian.py` - cetak teks WhatsApp (gabungan, `daftar`, atau per kategori dan PT) memakai `aturan.py`.
+- `wa_harian.py` - cetak teks WhatsApp 1 pesan (bubble) per PT (`daftar`, `<PT>`, atau `<kategori> <PT>` untuk kompatibilitas mundur) memakai `aturan.py`.
 - `wa_menu.py` - teks menu WhatsApp (`ringkasan`, `info`) memakai `aturan.py`.
-- `kirim_wa.sh` - kirim pesan WhatsApp lewat Hermes, dipanggil cron 07.15 dan 16.15 WIB.
-- `src/netra_client.py`, `src/parser.py` - klien Grafana dan parser data.
+- `kirim_wa.sh` - kirim 1 pesan WhatsApp per PT lewat Hermes, dipanggil cron 07.15 dan 16.15 WIB.
+- `src/netra_client.py`, `src/parser.py` - klien Grafana (termasuk reuse sesi untuk backfill) dan parser data.
 - `assets/app.css` - sistem desain CargoRix (mode terang default dan mode gelap `[data-theme="dark"]`).
 - `assets/dashboard.js` - sidebar, ganti tema, Command Palette (`Ctrl+K`), filter/urut instan, tooltip matriks, laci detail cepat 3 hari, modal pratinjau WhatsApp, dan muat ulang JSON.
 - `assets/grafik.js` - grafik SVG 3 tab (`TMAT & hujan`, `Baterai`, `Jaringan`), ekspor PNG 2x sesuai tema, serta pengurutan dan paginasi tabel jam.
@@ -39,8 +39,12 @@ Teks WhatsApp dan ringkasan dari database contoh:
 ```bash
 TMAT_DB=contoh/tmat.db .venv/bin/python wa_harian.py
 TMAT_DB=contoh/tmat.db .venv/bin/python wa_harian.py daftar
+TMAT_DB=contoh/tmat.db .venv/bin/python wa_harian.py THIP
+TMAT_DB=contoh/tmat.db .venv/bin/python wa_harian.py tidak-upload THIP
 TMAT_DB=contoh/tmat.db .venv/bin/python wa_menu.py ringkasan
 ```
+
+Format pesan WhatsApp mengirim 1 bubble per PT. Di dalamnya, alat `Tidak kirim data` ditampilkan lebih dulu lalu `Baterai lemah`, dipisahkan garis solid (`──────────────────────`). Perintah `<kategori> <PT>` tetap dipertahankan untuk kompatibilitas mundur.
 
 ## Endpoint web dan JSON
 
@@ -61,6 +65,24 @@ Salin `.env.example` ke `.env`, isi kredensial Grafana (`NETRA_*`), lalu:
 
 Data tersimpan di `data/tmat.db` (tidak ikut ke git).
 
+### Backfill otomatis
+
+Setelah pengambilan data reguler disimpan, `archive_hourly.py` otomatis mencari celah data untuk alat yang sedang aktif mengirim (misalnya alat yang baru kembali kirim setelah sempat mati). Status pemeriksaan dicatat di tabel SQLite `backfill_state` agar lubang data lama tidak dicek berulang kali tanpa batas (jeda ulang 3 jam, berhenti setelah 3 kali kosong berturut-turut).
+
+Alat yang masih tidak aktif dilewati tanpa query tambahan agar tetap ringan.
+
+| Opsi CLI / Env | Default | Arti |
+| --- | --- | --- |
+| `--backfill-days` / `ARCHIVE_BACKFILL_MAX_DAYS` | `14` | Batas mundur backfill otomatis dalam hari (`0` untuk menonaktifkan) |
+| `--backfill-force` | mati | Paksa backfill termasuk alat tidak aktif dan abaikan jeda ulang |
+| `--backfill-chunk-stations` | `10` | Jumlah maksimal query backfill per batch |
+
+Contoh memaksa backfill 14 hari:
+
+```bash
+.venv/bin/python archive_hourly.py --hours 3 --backfill-days 14 --backfill-force
+```
+
 Contoh cron:
 
 ```
@@ -68,7 +90,7 @@ Contoh cron:
 15 7,16 * * * /path/ke/tmat-monitor/kirim_wa.sh >> logs/wa.log 2>&1
 ```
 
-`kirim_wa.sh` membaca daftar nomor dari `WHATSAPP_ALLOWED_USERS` di `~/.hermes/.env` dan memakai `hermes send`. Uji tanpa mengirim:
+`kirim_wa.sh` membaca daftar nomor dari `WHATSAPP_ALLOWED_USERS` di `~/.hermes/.env`, mengambil daftar PT lewat `wa_harian.py daftar`, lalu mengirim 1 pesan per PT memakai `hermes send`. Uji tanpa mengirim:
 
 ```bash
 WA_DRY=1 bash kirim_wa.sh
@@ -88,6 +110,7 @@ Seluruh ambang batas dikelola di `aturan.py` dan dapat disesuaikan lewat `.env`:
 | `RTT_WARN_MAX` | `500` | `Waspada` sampai `<=` nilai ini; `Sinyal lemah` di atasnya (informasi di web saja) |
 | `TMAT_DRY_MAX` | `-40` | Zona `Kering` jika TMAT `<` nilai ini (cm) |
 | `TMAT_SHALLOW_MIN` | `-10` | Zona `Sangat dangkal` jika TMAT `>` nilai ini (cm) |
+| `ARCHIVE_BACKFILL_MAX_DAYS` | `14` | Batas mundur backfill otomatis dalam hari (`0` untuk menonaktifkan) |
 
 Catatan: `Perlu dicek` di web, ringkasan bot, dan pesan WhatsApp hanya memuat gangguan pengiriman dan `Baterai lemah`. `Baterai waspada` serta `Sinyal lemah` tetap terlihat sebagai indikator perhatian dan filter di web.
 
@@ -99,7 +122,7 @@ Catatan: `Perlu dicek` di web, ringkasan bot, dan pesan WhatsApp hanya memuat ga
 - Pencarian, filter multi-kriteria, dan pengurutan instan tersinkron ke URL serta ekspor Excel.
 - Tooltip adaptif di setiap sel jam matriks 24 jam.
 - Laci detail cepat 3 hari dengan grafik mini SVG.
-- Modal pratinjau dan salin WhatsApp per kategori dan PT.
+- Modal pratinjau dan salin WhatsApp dengan tab `Gabungan`, `Tidak kirim data`, `Baterai lemah`, serta pilihan PT yang menampilkan jumlah alat perlu dicek.
 - Penyegaran JSON langsung dan sakelar muat ulang otomatis 5 menit (mati secara default).
 - Grafik stasiun 3 tab (`TMAT & hujan`, `Baterai`, `Jaringan`) dengan zoom dan ekspor PNG 2x sesuai tema.
 

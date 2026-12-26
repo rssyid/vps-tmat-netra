@@ -20,8 +20,10 @@ from aturan import (  # noqa: E402
     KATEGORI_TIDAK_UPLOAD,
     KATEGORI_WA,
     NAMA_ZONA,
+    PEMISAH_WA,
     WIB,
     AturanAmbang,
+    _nama_pt,
     daftar_paket_wa,
     daftar_perlu_dicek,
     durasi,
@@ -105,6 +107,13 @@ class AturanKonfigTest(unittest.TestCase):
         self.assertEqual(
             set(NAMA_ZONA.keys()), {"dangkal", "ideal", "kering", "kosong"}
         )
+        self.assertEqual(PEMISAH_WA, "──────────────────────")
+        self.assertEqual(len(PEMISAH_WA), 22)
+        self.assertTrue(all(ch == "\u2500" for ch in PEMISAH_WA))
+        self.assertEqual(_nama_pt(""), "")
+        self.assertEqual(_nama_pt("THIP"), "PT THIP")
+        self.assertEqual(_nama_pt("PT THIP"), "PT THIP")
+        self.assertEqual(_nama_pt("pt abc"), "pt abc")
 
     def test_default_dan_ke_dict(self):
         a = muat_aturan({})
@@ -315,17 +324,106 @@ class PemisahanPerluDicekTest(unittest.TestCase):
 
         # WA gabungan & per-PT
         paket = daftar_paket_wa(stasiun, perlu, self.sekarang)
-        self.assertIn("⚠️ *TMAT perlu dicek*", paket["semua"])
-        self.assertNotIn("INDIKATOR", paket["semua"])
-        self.assertNotIn("waspada", paket["semua"].lower())
-        self.assertNotIn("sinyal lemah", paket["semua"].lower())
+        semua_wa = paket["semua"]
+        self.assertIn("⚠️ *Laporan TMAT — semua PT*", semua_wa)
+        self.assertIn("26 Desember 2026 pukul 17.00 WIB", semua_wa)
+        self.assertIn("Dari 5 alat, 3 alat perlu dicek:", semua_wa)
+        self.assertIn("• Tidak kirim data: 2 alat", semua_wa)
+        self.assertIn("• Baterai lemah (30% ke bawah): 1 alat", semua_wa)
+        self.assertNotIn("di bawah 30%", semua_wa)
+        self.assertIn(PEMISAH_WA, semua_wa)
+        idx_tidak = semua_wa.index("📵 *Tidak kirim data (2 alat)*")
+        idx_bat = semua_wa.index("🔋 *Baterai lemah (1 alat)*")
+        self.assertLess(idx_tidak, idx_bat)
+        self.assertNotIn("INDIKATOR", semua_wa)
+        self.assertNotIn("waspada", semua_wa.lower())
+        self.assertNotIn("sinyal lemah", semua_wa.lower())
         self.assertEqual([p["pt"] for p in paket["per_pt"]], ["AAJ", "THIP"])
+        self.assertEqual(
+            {p["pt"]: p["jumlah_perlu"] for p in paket["per_pt"]},
+            {"AAJ": 1, "THIP": 2},
+        )
 
-        # Cek onset baterai di WA
-        self.assertIn("Baterai lemah 20%, sejak 26/12/2026 13:00 WIB (4 jam)", paket["baterai"])
-        self.assertIn("baterai di bawah 30%.", paket["baterai"])
+        # Cek onset baterai dan keterangan tidak kirim di WA
+        self.assertIn(
+            "Baterai 20%, lemah sejak 26 Desember 2026 pukul 13.00 WIB (4 jam)",
+            paket["baterai"],
+        )
+        self.assertIn("30% ke bawah", paket["baterai"])
+        self.assertNotIn("di bawah 30%", paket["baterai"])
         self.assertIn("MATI", paket["tidak_upload"])
+        self.assertIn(
+            "Tidak kirim 2 hari (terakhir 24 Desember 2026 pukul 15.00 WIB)",
+            paket["tidak_upload"],
+        )
         self.assertIn("KOSONG", paket["tidak_upload"])
+        self.assertIn("Belum ada data di arsip", paket["tidak_upload"])
+
+    def test_alat_dua_masalah_tampil_di_kedua_kelompok(self):
+        conn = _buat_db()
+        try:
+            _tambah_stasiun(conn, "10", "GANDA", "Riau", "THIP")
+            _tambah_bacaan(
+                conn,
+                "10",
+                "2026-12-24T08:00:00Z",
+                -25.0,
+                batt_soc=15.0,
+                rtt_ms=60.0,
+            )
+            stasiun = muat_stasiun(conn)
+            perlu = daftar_perlu_dicek(conn, stasiun, self.sekarang)
+            teks = teks_whatsapp(perlu, len(stasiun), "", "THIP", self.sekarang, "semua")
+            self.assertIn("⚠️ *Laporan TMAT — PT THIP*", teks)
+            self.assertIn("Dari 1 alat di PT THIP, 1 alat perlu dicek:", teks)
+            self.assertIn("• Tidak kirim data: 1 alat", teks)
+            self.assertIn("• Baterai lemah (30% ke bawah): 1 alat", teks)
+            self.assertEqual(teks.count(PEMISAH_WA), 2)
+            bagian_tidak, bagian_bat = teks.split("🔋 *Baterai lemah (1 alat)*")
+            self.assertIn("1. *GANDA*", bagian_tidak)
+            self.assertIn("1. *GANDA*", bagian_bat)
+            self.assertIn("Tidak kirim 2 hari", bagian_tidak)
+            self.assertIn("Baterai 15%, lemah sejak", bagian_bat)
+        finally:
+            conn.close()
+
+    def test_satu_pt_satu_kategori_hanya_satu_kelompok(self):
+        stasiun = muat_stasiun(self.conn)
+        perlu_aaj = daftar_perlu_dicek(self.conn, stasiun, self.sekarang, pt="AAJ")
+        teks_aaj = teks_whatsapp(perlu_aaj, 1, "", "AAJ", self.sekarang, "semua")
+        self.assertIn("⚠️ *Laporan TMAT — PT AAJ*", teks_aaj)
+        self.assertIn("Dari 1 alat di PT AAJ, 1 alat tidak kirim data.", teks_aaj)
+        self.assertIn("📵 *Tidak kirim data (1 alat)*", teks_aaj)
+        self.assertNotIn("Baterai lemah", teks_aaj)
+        self.assertEqual(teks_aaj.count(PEMISAH_WA), 1)
+
+        conn = _buat_db()
+        try:
+            _tambah_stasiun(conn, "20", "BAT_ONLY", "Riau", "PT CONTOH")
+            _tambah_bacaan(
+                conn,
+                "20",
+                "2026-12-26T09:00:00Z",
+                -25.0,
+                batt_soc=22.0,
+                rtt_ms=60.0,
+            )
+            stasiun_b = muat_stasiun(conn)
+            perlu_b = daftar_perlu_dicek(conn, stasiun_b, self.sekarang)
+            teks_b = teks_whatsapp(
+                perlu_b, 1, "", "PT CONTOH", self.sekarang, "semua"
+            )
+            self.assertIn("⚠️ *Laporan TMAT — PT CONTOH*", teks_b)
+            self.assertNotIn("PT PT CONTOH", teks_b)
+            self.assertIn(
+                "Dari 1 alat di PT CONTOH, 1 alat baterai lemah (30% ke bawah).",
+                teks_b,
+            )
+            self.assertIn("🔋 *Baterai lemah (1 alat)*", teks_b)
+            self.assertNotIn("Tidak kirim data", teks_b)
+            self.assertEqual(teks_b.count(PEMISAH_WA), 1)
+        finally:
+            conn.close()
 
     def test_ambang_baterai_kustom_di_wa(self):
         stasiun = muat_stasiun(self.conn)
@@ -333,7 +431,8 @@ class PemisahanPerluDicekTest(unittest.TestCase):
         perlu = daftar_perlu_dicek(self.conn, stasiun, self.sekarang, aturan=a)
         self.assertIn("2", {d["s"]["imei"] for d in perlu})
         teks = teks_whatsapp(perlu, len(stasiun), "", "", self.sekarang, "baterai", a)
-        self.assertIn("baterai di bawah 45%.", teks)
+        self.assertIn("45% ke bawah", teks)
+        self.assertNotIn("di bawah 45%", teks)
         self.assertIn("INDIKATOR", teks)
         self.assertIn("BAT_LEMAH", teks)
 
@@ -357,9 +456,11 @@ class PemisahanPerluDicekTest(unittest.TestCase):
         perlu = daftar_perlu_dicek(self.conn, stasiun, self.sekarang, area="Kalbar")
         teks = teks_whatsapp(perlu, 3, "Kalbar", "", self.sekarang, "semua")
         self.assertIn("Filter: Area Kalbar", teks)
-        self.assertIn("Rincian: tidak upload 1.", teks)
+        self.assertIn("Dari 3 alat, 1 alat tidak kirim data.", teks)
         self.assertNotIn("Location", teks)
-        self.assertIn("Lokasi:", teks)
+        self.assertNotIn("Lokasi:", teks)
+        teks_pt = teks_whatsapp(perlu, 1, "Kalbar", "AAJ", self.sekarang, "semua")
+        self.assertIn("Filter: Area Kalbar, PT AAJ", teks_pt)
 
     def test_teks_info(self):
         self.conn.execute(
@@ -476,7 +577,19 @@ class CliDanContohDbTest(unittest.TestCase):
                 text=True,
             )
             self.assertEqual(r_list_ok.returncode, 0)
-            self.assertEqual(r_list_ok.stdout.strip(), "baterai THIP")
+            self.assertEqual(r_list_ok.stdout.strip(), "THIP")
+
+            r_pt_ok = subprocess.run(
+                [sys.executable, "wa_harian.py", "THIP"],
+                cwd=PROJECT_ROOT,
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r_pt_ok.returncode, 0)
+            self.assertIn("⚠️ *Laporan TMAT — PT THIP*", r_pt_ok.stdout)
+            self.assertIn("LOWBAT", r_pt_ok.stdout)
+            self.assertNotIn("SINYAL", r_pt_ok.stdout)
 
             r_kat_ok = subprocess.run(
                 [sys.executable, "wa_harian.py", "baterai", "THIP"],
@@ -488,6 +601,16 @@ class CliDanContohDbTest(unittest.TestCase):
             self.assertEqual(r_kat_ok.returncode, 0)
             self.assertIn("LOWBAT", r_kat_ok.stdout)
             self.assertNotIn("SINYAL", r_kat_ok.stdout)
+
+            for kat_telanjang in ("semua", "baterai", "tidak-upload"):
+                r_telanjang = subprocess.run(
+                    [sys.executable, "wa_harian.py", kat_telanjang],
+                    cwd=PROJECT_ROOT,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(r_telanjang.returncode, 2)
 
     @unittest.skipUnless(CONTOH_DB.exists(), "contoh/tmat.db tidak ada")
     def test_paritas_contoh_db(self):
@@ -506,6 +629,8 @@ class CliDanContohDbTest(unittest.TestCase):
                 self.assertNotIn("Sinyal lemah", isi)
 
             for p in paket["per_pt"]:
+                self.assertIn("jumlah_perlu", p)
+                self.assertGreaterEqual(p["jumlah_perlu"], 1)
                 self.assertTrue(p["semua"] or p["tidak_upload"] or p["baterai"])
                 self.assertNotIn("Baterai waspada", p["semua"])
                 self.assertNotIn("Sinyal lemah", p["semua"])

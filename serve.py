@@ -22,6 +22,7 @@ from aturan import (
     BULAN_SINGKAT,
     KATEGORI_TIDAK_UPLOAD,
     NAMA_ZONA,
+    PEMISAH_WA,
     WIB,
     AturanAmbang,
     daftar_paket_wa,
@@ -64,6 +65,7 @@ __all__ = [
     "KATEGORI_TIDAK_UPLOAD",
     "NAMA_ZONA",
     "NETRA_SINGLE",
+    "PEMISAH_WA",
     "ROOT",
     "WIB",
     "AturanAmbang",
@@ -840,7 +842,8 @@ def render_dashboard_overlays() -> str:
         'aria-labelledby="wa-modal-title" tabindex="-1">'
         '<div class="modal-head">'
         '<div><h2 id="wa-modal-title">Pesan WhatsApp</h2>'
-        '<p class="card-sub">Hanya memuat gangguan pengiriman dan baterai lemah. '
+        '<p class="card-sub">Setiap PT dikirim dalam satu pesan yang mengelompokkan '
+        "alat tidak kirim data dan baterai lemah. "
         "Baterai waspada dan sinyal lemah tetap di dasbor.</p></div>"
         f'<button type="button" class="btn btn-icon btn-sm" id="wa-modal-close" aria-label="Tutup">{IKON_TUTUP}</button>'
         "</div>"
@@ -848,7 +851,7 @@ def render_dashboard_overlays() -> str:
         '<div class="wa-controls">'
         '<div class="wa-tabs" id="wa-kat-tabs" role="tablist" aria-label="Kategori laporan WhatsApp">'
         '<button type="button" role="tab" aria-selected="true" class="is-active" data-wa-kat="semua">Gabungan</button>'
-        '<button type="button" role="tab" aria-selected="false" data-wa-kat="tidak-upload">Tidak upload</button>'
+        '<button type="button" role="tab" aria-selected="false" data-wa-kat="tidak_upload">Tidak kirim data</button>'
         '<button type="button" role="tab" aria-selected="false" data-wa-kat="baterai">Baterai lemah</button>'
         "</div>"
         '<select class="select" id="wa-pt-select" aria-label="Pilih PT untuk pesan WhatsApp">'

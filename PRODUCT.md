@@ -38,12 +38,19 @@ Dasbor operasional terstruktur bergaya CargoRix (mode terang default + mode gela
 - Pemisahan aturan `Perlu dicek`:
   - **`Perlu dicek` (`masalah_alat`)**: hanya gangguan pengiriman (`Terlambat`, `Tidak kirim`, `Tidak ada data`) dan `Baterai lemah`. Daftar ini masuk ke seksi `Perlu dicek`, ringkasan bot, dan seluruh laporan WhatsApp.
   - **Indikator perhatian (`indikator_perhatian`)**: `Baterai waspada` dan `Sinyal lemah`. Hanya tampil sebagai informasi dan chip filter di web, tidak masuk `Perlu dicek` maupun pesan WhatsApp.
+- Pengarsipan dan backfill otomatis (`archive_hourly.py`):
+  - Setelah data reguler disimpan, sistem memeriksa celah data untuk alat yang sedang aktif mengirim (termasuk alat yang baru pulih), dengan batas mundur default `14` hari (`--backfill-days` / `ARCHIVE_BACKFILL_MAX_DAYS=14`).
+  - Status pemeriksaan dicatat di tabel SQLite `backfill_state` dengan jeda ulang 3 jam dan batas 3 kali kosong untuk lubang data internal.
+  - Opsi `--backfill-force` memaksa pemeriksaan termasuk alat tidak aktif dan mengabaikan jeda ulang; `--backfill-chunk-stations` mengatur jumlah query per batch.
+- Pengiriman WhatsApp 1 bubble per PT (`aturan.py`, `wa_harian.py`, `kirim_wa.sh`):
+  - Setiap PT dikirim dalam satu pesan yang mengelompokkan alat `Tidak kirim data` lalu `Baterai lemah`, dipisahkan garis pemisah solid (`──────────────────────`).
+  - CLI mendukung `wa_harian.py daftar`, `wa_harian.py <PT>`, dan tetap kompatibel mundur untuk `wa_harian.py <kategori> <PT>`.
 - Fitur interaktif:
   - 2 kartu ringkasan distribusi bertumpuk yang dapat diklik sebagai filter cepat.
   - Pencarian, filter, dan pengurutan instan di sisi klien tersinkron ke URL dan tautan Excel.
   - Tooltip adaptif pada setiap sel matriks 24 jam.
   - Laci ringkas cepat (`#station-drawer`) memuat data 3 hari dan grafik mini SVG.
-  - Modal pratinjau dan salin WhatsApp (`#wa-modal`) dengan tab kategori dan pemilih PT.
+  - Modal pratinjau dan salin WhatsApp (`#wa-modal`) dengan tab `Gabungan`, `Tidak kirim data`, dan `Baterai lemah`, serta pemilih PT yang menampilkan jumlah alat perlu dicek.
   - Penyegaran JSON langsung dan sakelar muat ulang otomatis 5 menit (mati secara default).
   - Command Palette global (`Ctrl+K` / `Cmd+K` / `/`).
   - 3 tab grafik di halaman detail stasiun (`TMAT & hujan`, `Baterai`, `Jaringan`) dengan ekspor PNG 2x sesuai tema, serta sort dan paginasi tabel jam.

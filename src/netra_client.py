@@ -109,6 +109,14 @@ class HourlyFetch:
     raw: dict[str, Any]
 
 
+@dataclass(frozen=True)
+class HourlyContext:
+    session: requests.Session
+    stations: list[StationMeta]
+    datasource: dict[str, str]
+    measurement: str
+
+
 def _split_grafana_custom_query(query: str) -> list[tuple[str, str]]:
     """Parse Grafana custom variable 'Label : Value, Label2 : Value2' respecting '\\,' escapes."""
     if not query:
@@ -572,11 +580,33 @@ class NetraClient:
 
         return self._run_with_retry("Ambil data Grafana Netra360", _execute, on_retry=on_retry)
 
+    def open_hourly_context(
+        self,
+        on_retry: Callable[[int, int, int], None] | None = None,
+    ) -> HourlyContext:
+        """Authenticate once and load dashboard metadata for reuse across hourly queries."""
+
+        def _execute() -> HourlyContext:
+            session = self._create_authenticated_session()
+            dashboard = self._load_dashboard(session)
+            stations, datasource, measurement, _ = self._parse_dashboard(dashboard)
+            return HourlyContext(
+                session=session,
+                stations=stations,
+                datasource=datasource,
+                measurement=measurement,
+            )
+
+        return self._run_with_retry(
+            "Buka konteks dashboard Grafana Netra360", _execute, on_retry=on_retry
+        )
+
     def fetch_hourly_series(
         self,
         hours: int = 3,
         now_wib: datetime | None = None,
         on_retry: Callable[[int, int, int], None] | None = None,
+        context: HourlyContext | None = None,
     ) -> HourlyFetch:
         """Fetch one row per station per hour for the last `hours` full hours.
 
@@ -589,34 +619,128 @@ class NetraClient:
         start_dt = end_dt - timedelta(hours=max(1, hours))
 
         def _execute() -> HourlyFetch:
-            session = self._create_authenticated_session()
-            dashboard = self._load_dashboard(session)
-            stations, datasource, measurement, _ = self._parse_dashboard(dashboard)
+            ctx = context
+            if ctx is None:
+                session = self._create_authenticated_session()
+                dashboard = self._load_dashboard(session)
+                stations, datasource, measurement, _ = self._parse_dashboard(dashboard)
+                ctx = HourlyContext(
+                    session=session,
+                    stations=stations,
+                    datasource=datasource,
+                    measurement=measurement,
+                )
 
             queries = [
                 {
                     "refId": st.imei,
                     "query": (
-                        f'SELECT {HOURLY_SELECT} FROM "{measurement}" '
+                        f'SELECT {HOURLY_SELECT} FROM "{ctx.measurement}" '
                         f'WHERE ("imei"::tag = \'{st.imei}\') AND $timeFilter '
                         f"GROUP BY time(1h) fill(none)"
                     ),
                 }
-                for st in stations
+                for st in ctx.stations
             ]
             results = self._query_batch(
-                session,
-                datasource,
+                ctx.session,
+                ctx.datasource,
                 int(start_dt.timestamp() * 1000),
                 int(end_dt.timestamp() * 1000),
                 queries,
             )
 
             points: list[HourlyPoint] = []
-            for st in stations:
+            for st in ctx.stations:
                 points.extend(_extract_hourly_points(results.get(st.imei, {}), st.imei))
-            return HourlyFetch(start_dt, end_dt, stations, points, results)
+            return HourlyFetch(start_dt, end_dt, ctx.stations, points, results)
 
         return self._run_with_retry(
             "Ambil deret per jam Grafana Netra360", _execute, on_retry=on_retry
         )
+
+    def fetch_hourly_ranges(
+        self,
+        context: HourlyContext,
+        ranges: list[tuple[str, datetime, datetime]],
+        chunk_size: int = 10,
+        max_span_days: int = 7,
+        on_retry: Callable[[int, int, int], None] | None = None,
+    ) -> tuple[list[HourlyPoint], list[str]]:
+        """Fetch hourly points for arbitrary (imei, start_dt, end_dt) ranges.
+
+        Each range is split into consecutive segments of at most `max_span_days`
+        days and executed in batches of at most `chunk_size` queries using
+        explicit InfluxQL time bounds. Failed batches are recorded in `errors`
+        without aborting the remaining batches.
+        """
+        chunk_size = max(1, chunk_size)
+        max_span_days = max(1, max_span_days)
+        span = timedelta(days=max_span_days)
+
+        segments: list[tuple[str, int, int, str]] = []
+        idx = 0
+        for imei, start_dt, end_dt in ranges:
+            start_utc = (
+                start_dt.replace(tzinfo=timezone.utc)
+                if start_dt.tzinfo is None
+                else start_dt.astimezone(timezone.utc)
+            )
+            end_utc = (
+                end_dt.replace(tzinfo=timezone.utc)
+                if end_dt.tzinfo is None
+                else end_dt.astimezone(timezone.utc)
+            )
+            if start_utc >= end_utc:
+                continue
+            cur = start_utc
+            while cur < end_utc:
+                nxt = min(cur + span, end_utc)
+                from_ms = int(cur.timestamp() * 1000)
+                to_ms = int(nxt.timestamp() * 1000)
+                if from_ms < to_ms:
+                    segments.append((imei, from_ms, to_ms, f"{imei}__{idx}"))
+                    idx += 1
+                cur = nxt
+
+        dedup: dict[tuple[str, int], HourlyPoint] = {}
+        errors: list[str] = []
+
+        for offset in range(0, len(segments), chunk_size):
+            batch = segments[offset : offset + chunk_size]
+            batch_from_ms = min(s[1] for s in batch)
+            batch_to_ms = max(s[2] for s in batch)
+            queries = [
+                {
+                    "refId": ref_id,
+                    "query": (
+                        f'SELECT {HOURLY_SELECT} FROM "{context.measurement}" '
+                        f'WHERE ("imei"::tag = \'{imei}\') '
+                        f"AND time >= {from_ms}ms AND time < {to_ms}ms "
+                        f"GROUP BY time(1h) fill(none)"
+                    ),
+                }
+                for imei, from_ms, to_ms, ref_id in batch
+            ]
+            batch_no = offset // chunk_size + 1
+            try:
+                results = self._run_with_retry(
+                    f"Backfill batch {batch_no} Grafana Netra360",
+                    lambda bf=batch_from_ms, bt=batch_to_ms, qs=queries: self._query_batch(
+                        context.session, context.datasource, bf, bt, qs
+                    ),
+                    on_retry=on_retry,
+                )
+            except Exception as exc:
+                msg = f"Backfill batch {batch_no} ({len(batch)} segmen) gagal: {exc}"
+                logger.warning(msg)
+                errors.append(msg)
+                continue
+
+            for imei, _from_ms, _to_ms, ref_id in batch:
+                for point in _extract_hourly_points(results.get(ref_id, {}), imei):
+                    dedup[(point.imei, point.ts_ms)] = point
+
+        points = sorted(dedup.values(), key=lambda p: (p.imei, p.ts_ms))
+        return points, errors
+

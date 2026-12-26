@@ -1835,7 +1835,12 @@
     var perPt = paket.per_pt || [];
     var html = ['<option value="">Semua PT</option>'];
     perPt.forEach(function (item) {
-      html.push('<option value="' + esc(item.pt) + '">' + esc(item.pt) + ' (' + item.total + ')</option>');
+      var nama = String(item.pt || '').trim();
+      var labelPt = /^PT\s+/i.test(nama) ? nama : 'PT ' + nama;
+      var label = typeof item.jumlah_perlu === 'number'
+        ? labelPt + ' (' + item.jumlah_perlu + ' perlu dicek dari ' + item.total + ' alat)'
+        : nama + ' (' + item.total + ')';
+      html.push('<option value="' + esc(item.pt) + '">' + esc(label) + '</option>');
     });
     waPtSelect.innerHTML = html.join('');
     var exists = perPt.some(function (item) { return item.pt === state.waPt; });
@@ -1845,7 +1850,7 @@
 
   function getWaText(kat, ptName) {
     var paket = (state.data && state.data.paket_wa) || {};
-    var key = kat || 'semua';
+    var key = String(kat || 'semua').replace(/-/g, '_');
     if (ptName) {
       var perPt = paket.per_pt || [];
       var found = perPt.find(function (item) { return item.pt === ptName; });
@@ -1866,7 +1871,7 @@
     }
     if (waPreview) {
       var isInput = waPreview.tagName === 'TEXTAREA' || waPreview.tagName === 'INPUT';
-      var shown = text || 'Tidak ada alat dalam kategori ini untuk pilihan saat ini.';
+      var shown = text || 'Semua alat pada pilihan ini dalam kondisi aman. Tidak ada pesan yang perlu dikirim.';
       if (isInput) waPreview.value = shown;
       else waPreview.textContent = shown;
     }
@@ -2010,6 +2015,10 @@
         rebuildPtOptions();
         renderThead();
         renderAll();
+        if (state.waOpen) {
+          rebuildWaPtOptions();
+          renderWaPreview();
+        }
         var stamp = fmtWibJam(Date.now());
         if (elSyncLabel) {
           elSyncLabel.textContent = 'Diperbarui ' + stamp;
