@@ -31,7 +31,7 @@ Berbeda dari dasbor Grafana yang berat di sinyal lapangan atau tampilan berita y
 
 - Sumber data: Grafana `TMAT Multi View` (`datalab.netra360.id`, `orgId=19`), memantau stasiun di wilayah `Kalbar` dan `Riau`.
 - Ambang status pengiriman: `Aktif` (`<= 3 jam`), `Terlambat` (`> 3` sampai `24 jam`), `Tidak kirim` (`> 24 jam`), `Tidak ada data` (belum ada di arsip).
-- Ambang baterai (SOC): `Lemah` (`< 30%`), `Waspada` (`30` sampai `50%`), `Normal` (`> 50%`).
+- Ambang baterai (SOC): `Lemah` (`<= 30%`), `Waspada` (`31` sampai `50%`), `Normal` (`> 50%`).
 - Ambang jaringan (RTT): `Baik` (`< 150 ms`), `Waspada` (`150` sampai `500 ms`), `Lemah` (`> 500 ms`).
 - Ambang zona TMAT KPN: `Kering` (`< -40 cm`), `Ideal` (`-40` sampai `-10 cm`), `Sangat dangkal` (`> -10 cm`).
 - Tautan detail perangkat eksternal: `https://datalab.netra360.id/d/tmat-kpn-single/tmat-single-view?orgId=19&var-station=<IMEI>`.

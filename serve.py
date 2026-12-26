@@ -477,10 +477,10 @@ def status_pengiriman(
 
 
 def status_baterai(soc: float | None) -> tuple[str, str]:
-    """Ambang SOC: di bawah 30 lemah, 30 sampai 50 waspada."""
+    """Ambang SOC: 30 ke bawah lemah, 31 sampai 50 waspada."""
     if soc is None:
         return "–", ""
-    if soc < 30:
+    if soc <= 30:
         return "Lemah", "s-tidak"
     if soc <= 50:
         return "Waspada", "s-lambat"
@@ -569,7 +569,7 @@ def masalah_alat(
     label_b, kelas_b = status_baterai(s["batt_soc"])
     if kelas_b in ("s-tidak", "s-lambat"):
         syarat_ok, syarat_masalah = (
-            ("batt_soc >= 30", "batt_soc < 30")
+            ("batt_soc > 30", "batt_soc <= 30")
             if kelas_b == "s-tidak"
             else ("batt_soc > 50", "batt_soc <= 50")
         )
@@ -666,45 +666,80 @@ def daftar_perlu_dicek(
     return hasil
 
 
+KATEGORI_TIDAK_UPLOAD = ("Tidak kirim", "Terlambat", "Tidak ada data")
+
+
+def _masuk_kategori(teks: str, kategori: str) -> bool:
+    if kategori == "tidak-upload":
+        return teks.startswith(KATEGORI_TIDAK_UPLOAD)
+    if kategori == "baterai":
+        return teks.startswith("Baterai lemah")
+    return teks.startswith(KATEGORI_TIDAK_UPLOAD) or teks.startswith("Baterai lemah")
+
+
 def teks_whatsapp(
-    daftar: list[dict], total: int, area: str, pt: str, sekarang: datetime
+    daftar: list[dict],
+    total: int,
+    area: str,
+    pt: str,
+    sekarang: datetime,
+    kategori: str = "semua",
 ) -> str:
-    if not daftar:
+    """Teks WhatsApp. kategori: semua (gabungan), tidak-upload, atau baterai.
+
+    Sinyal lemah dan baterai waspada tidak masuk pesan; keduanya hanya di dashboard.
+    """
+    saring = []
+    for d in daftar:
+        masalah = [m for m in d["masalah"] if _masuk_kategori(m[0], kategori)]
+        if masalah:
+            saring.append({"s": d["s"], "masalah": masalah})
+    if not saring:
         return ""
-    semua = [m for d in daftar for m in d["masalah"]]
-    tidak = sum(1 for m in semua if m[0].startswith(("Tidak kirim", "Tidak ada data")))
-    terlambat = sum(1 for m in semua if m[0].startswith("Terlambat"))
-    baterai = sum(1 for m in semua if m[0].startswith("Baterai"))
-    sinyal = sum(1 for m in semua if m[0].startswith("Sinyal"))
-    rincian = ", ".join(
-        x
-        for x in (
-            f"tidak kirim {tidak}" if tidak else "",
-            f"terlambat {terlambat}" if terlambat else "",
-            f"baterai {baterai}" if baterai else "",
-            f"sinyal {sinyal}" if sinyal else "",
+    semua = [m for d in saring for m in d["masalah"]]
+    tidak = sum(1 for m in semua if m[0].startswith(KATEGORI_TIDAK_UPLOAD))
+    baterai = len(semua) - tidak
+    judul_pt = f" — {pt}" if pt else ""
+    if kategori == "semua":
+        judul = "⚠️ *TMAT perlu dicek*"
+    elif kategori == "tidak-upload":
+        judul = f"📵 *TMAT tidak upload{judul_pt}*"
+    else:
+        judul = f"🔋 *TMAT baterai lemah{judul_pt}*"
+    baris = [judul, waktu_ringkas(sekarang)]
+    if kategori == "semua":
+        saringan = ", ".join(
+            x for x in (f"Area {area}" if area else "", f"PT {pt}" if pt else "") if x
         )
-        if x
-    )
-    saringan = (
-        ", ".join(x for x in (f"Area {area}" if area else "", f"PT {pt}" if pt else "") if x)
-        or "semua alat"
-    )
-    baris = [
-        "*TMAT perlu dicek*",
-        waktu_ringkas(sekarang),
-        f"Filter: {saringan}",
-        "",
-        "*Ringkasan*",
-        f"{total} alat di filter ini, {len(daftar)} perlu dicek.",
-        f"Rincian: {rincian}.",
-        "",
-        "*Detail*",
-    ]
-    for i, d in enumerate(daftar, 1):
+        if saringan:
+            baris += [f"Filter: {saringan}", ""]
+    di_pt = f" di {pt}" if pt else ""
+    if kategori == "tidak-upload":
+        baris.append(f"{total} alat{di_pt}, {len(saring)} tidak mengirim.")
+    elif kategori == "baterai":
+        baris.append(f"{total} alat{di_pt}, {len(saring)} baterai di bawah 30%.")
+    else:
+        baris.append(f"{total} alat{di_pt}, {len(saring)} perlu dicek.")
+        rincian = ", ".join(
+            x
+            for x in (
+                f"tidak upload {tidak}" if tidak else "",
+                f"baterai {baterai}" if baterai else "",
+            )
+            if x
+        )
+        baris.append(f"Rincian: {rincian}.")
+    baris += ["", "*Detail*"]
+    for i, d in enumerate(saring, 1):
         s = d["s"]
         lokasi = " · ".join(
-            x for x in (s["pt"], s["region"], (s["uplink_mode"] or "").upper()) if x
+            x
+            for x in (
+                "" if pt else s["pt"],
+                s["region"],
+                (s["uplink_mode"] or "").upper(),
+            )
+            if x
         )
         baris.append(f"{i}. *{s['name']}*")
         baris.append(f"Lokasi: {lokasi}")

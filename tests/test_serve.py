@@ -47,6 +47,8 @@ class StatusTest(unittest.TestCase):
 
     def test_ambang_baterai_dan_sinyal(self):
         self.assertEqual(status_baterai(20.0)[0], "Lemah")
+        self.assertEqual(status_baterai(30.0)[0], "Lemah")
+        self.assertEqual(status_baterai(31.0)[0], "Waspada")
         self.assertEqual(status_baterai(40.0)[0], "Waspada")
         self.assertEqual(status_baterai(80.0)[0], "Normal")
         self.assertEqual(status_baterai(None)[0], "–")
@@ -196,6 +198,29 @@ class HalamanTest(unittest.TestCase):
         self.assertNotIn("Copy untuk WhatsApp", isi)
         self.assertIn("hujan 24 jam", isi)
         self.assertIn("zona kering", isi)
+
+    def test_teks_wa_pisah_kategori_dan_pt(self):
+        from serve import daftar_perlu_dicek, teks_whatsapp
+
+        stasiun = muat_stasiun(self.conn)
+        daftar = daftar_perlu_dicek(self.conn, stasiun, SEKARANG, "", "")
+        upload = teks_whatsapp(daftar, 1, "", "THIP", SEKARANG, "tidak-upload")
+        self.assertIn("📵 *TMAT tidak upload — THIP*", upload)
+        self.assertIn("1 alat di THIP, 1 tidak mengirim.", upload)
+        self.assertIn("Tidak kirim", upload)
+        self.assertNotIn("Baterai", upload)
+        self.assertNotIn("Sinyal", upload)
+        baterai = teks_whatsapp(daftar, 1, "", "THIP", SEKARANG, "baterai")
+        self.assertIn("🔋 *TMAT baterai lemah — THIP*", baterai)
+        self.assertIn("Baterai lemah 12%", baterai)
+        self.assertNotIn("Tidak kirim", baterai)
+        gabungan = teks_whatsapp(daftar, 2, "", "", SEKARANG)
+        self.assertIn("⚠️ *TMAT perlu dicek*", gabungan)
+        self.assertNotIn("Sinyal", gabungan)
+        self.assertNotIn("Baterai waspada", gabungan)
+        lain = [d for d in daftar if d["s"]["pt"] == "BAS"]
+        self.assertEqual(teks_whatsapp(lain, 1, "", "BAS", SEKARANG, "baterai"), "")
+        self.assertEqual(teks_whatsapp([], 1, "", "BAS", SEKARANG, "tidak-upload"), "")
 
     def test_baterai_waspada_catat_sejak_turun_ke_50(self):
         from serve import masalah_alat

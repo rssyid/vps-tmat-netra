@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Cetak teks WhatsApp 'perlu dicek' ke stdout. Dipakai cron pukul 07.15 WIB.
+"""Cetak teks WhatsApp TMAT ke stdout. Dipakai cron dan plugin iot-netra.
+
+Tanpa argumen: satu pesan gabungan semua PT (untuk menu).
+"daftar": satu baris per pesan, format "<kategori> <PT>".
+"<kategori> <PT>": teks pesan kategori itu untuk PT tersebut.
 
 Keluar dengan kode 1 kalau tidak ada yang perlu dicek, supaya cron tidak mengirim
 pesan kosong.
@@ -16,7 +20,14 @@ ROOT = Path(__file__).resolve().parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from serve import daftar_perlu_dicek, muat_stasiun, open_db, teks_whatsapp  # noqa: E402
+from serve import (  # noqa: E402
+    daftar_perlu_dicek,
+    muat_stasiun,
+    open_db,
+    teks_whatsapp,
+)
+
+KATEGORI = ("tidak-upload", "baterai")
 
 
 def main() -> int:
@@ -29,12 +40,44 @@ def main() -> int:
         stasiun = muat_stasiun(conn)
         sekarang = datetime.now(timezone.utc)
         daftar = daftar_perlu_dicek(conn, stasiun, sekarang, "", "")
-        if not daftar:
-            return 1
-        print(teks_whatsapp(daftar, len(stasiun), "", "", sekarang))
+        per_pt: dict[str, list[dict]] = {}
+        for d in daftar:
+            per_pt.setdefault(d["s"]["pt"], []).append(d)
+        total_pt = {pt: sum(1 for s in stasiun if s["pt"] == pt) for pt in per_pt}
+
+        def teks(pt: str, kategori: str) -> str:
+            return teks_whatsapp(
+                per_pt.get(pt, []), total_pt.get(pt, 0), "", pt, sekarang, kategori
+            )
+
+        arg = sys.argv[1:]
+        if not arg:
+            gabungan = teks_whatsapp(daftar, len(stasiun), "", "", sekarang)
+            if not gabungan:
+                return 1
+            print(gabungan)
+            return 0
+        if arg == ["daftar"]:
+            baris = [
+                f"{kategori} {pt}"
+                for pt in sorted(per_pt)
+                for kategori in KATEGORI
+                if teks(pt, kategori)
+            ]
+            if not baris:
+                return 1
+            print("\n".join(baris))
+            return 0
+        if len(arg) == 2 and arg[0] in KATEGORI:
+            isi = teks(arg[1], arg[0])
+            if not isi:
+                return 1
+            print(isi)
+            return 0
+        print("Pilihan tidak dikenal: " + " ".join(arg), file=sys.stderr)
+        return 2
     finally:
         conn.close()
-    return 0
 
 
 if __name__ == "__main__":
