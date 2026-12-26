@@ -217,23 +217,29 @@ class HalamanTest(unittest.TestCase):
 
     def test_teks_ringkasan_menu(self):
         teks = teks_ringkasan(self.conn, muat_stasiun(self.conn), SEKARANG)
-        self.assertIn("2 alat terdaftar.", teks)
-        self.assertIn("Aktif: 1", teks)
-        self.assertIn("Tidak kirim: 1", teks)
-        self.assertIn("Perlu dicek: 1 alat.", teks)
-        self.assertIn("- Kalbar: 1 alat, 0 perlu dicek", teks)
-        self.assertIn("- Riau: 1 alat, 1 perlu dicek", teks)
+        self.assertIn("23 Desember 2026 pukul 23.10 WIB", teks)
+        self.assertIn("Dari 2 alat, 1 perlu dicek dan 1 aman:", teks)
+        self.assertIn("• Tidak kirim data: 1 alat", teks)
+        self.assertIn("• Baterai lemah (30% ke bawah): 1 alat", teks)
+        self.assertIn("• *Riau*: 1 alat, 1 perlu dicek", teks)
+        self.assertIn("  - PT THIP: 1 dari 1 alat", teks)
+        self.assertIn("• *Kalbar*: 1 alat, semua aman", teks)
 
     def test_teks_info_menu(self):
-        teks = teks_info(self.conn)
-        self.assertIn("Data terakhir: 23/12/2026 22:00 WIB", teks)
-        self.assertNotIn("Arsip terakhir", teks)
+        teks = teks_info(self.conn, SEKARANG)
+        self.assertIn("ℹ️ *Info data TMAT*", teks)
+        self.assertIn("23 Desember 2026 pukul 23.10 WIB", teks)
+        self.assertIn("• Data terbaru: 23/12/26 22.00 WIB", teks)
+        self.assertIn("• Jumlah alat terdaftar: 2 alat di 2 PT", teks)
+        self.assertNotIn("Pembaruan arsip terakhir", teks)
         self.conn.execute(
             "INSERT INTO run VALUES (?,?,?,?,?,?)",
             (AWAL_JAM, "2026-12-23T12:00:00Z", AWAL_JAM, "ok", 1, None),
         )
         teks = teks_info(self.conn)
-        self.assertIn("Arsip terakhir: 23/12/2026 22:00 WIB, ok, 1 baris", teks)
+        self.assertIn(
+            "• Pembaruan arsip terakhir: 23/12/26 22.00 WIB (berhasil, 1 catatan)", teks
+        )
 
     def test_detail_alat_hidup_punya_grafik_dan_metrik(self):
         isi, sub, _ = halaman_stasiun(self.conn, "111", "", "", SEKARANG)
@@ -497,8 +503,8 @@ class ServerHttpTest(unittest.TestCase):
             wa_semua = paket["semua"]
 
             self.assertEqual(perlu_web, perlu_aturan)
-            self.assertIn(f"Perlu dicek: {len(perlu_web)} alat.", ringkasan)
             if perlu_web:
+                self.assertIn(f"{len(perlu_web)} perlu dicek", ringkasan)
                 self.assertIn("Laporan TMAT", wa_semua)
                 self.assertIn(PEMISAH_WA, wa_semua)
                 if paket["tidak_upload"] and paket["baterai"]:
@@ -519,9 +525,116 @@ class ServerHttpTest(unittest.TestCase):
                     )
                     self.assertEqual(item["jumlah_perlu"], expected_pt)
             else:
+                self.assertIn("Tidak ada yang perlu dicek.", ringkasan)
                 self.assertEqual(wa_semua, "")
             self.assertNotIn("Baterai waspada", wa_semua)
             self.assertNotIn("Sinyal lemah", wa_semua)
+        finally:
+            conn.close()
+
+    def test_tally_kartu_ringkasan_selalu_100_persen(self):
+        _, _, body = self._get("/")
+        self.assertIn('data-dist-total="status"', body)
+        self.assertIn('data-dist-total="zona"', body)
+        self.assertIn('class="dist-extra"', body)
+        self.assertIn("Filter tambahan (di luar total di atas)", body)
+
+        def _extract_rows(card_id: str, attr: str):
+            m = re.search(rf'id="{card_id}".*?</article>', body, re.S)
+            self.assertIsNotNone(m)
+            block = m.group(0)
+            vals = [
+                int(x)
+                for x in re.findall(
+                    rf'{attr}="[^"]+".*?<span class="dist-val">(\d+)</span>',
+                    block,
+                    re.S,
+                )
+            ]
+            pcts = [
+                int(x)
+                for x in re.findall(
+                    rf'{attr}="[^"]+".*?<span class="dist-pct">(\d+)%</span>',
+                    block,
+                    re.S,
+                )
+            ]
+            tot_m = re.search(
+                r'data-dist-total="[^"]+">.*?<span class="dist-val">(\d+)</span>'
+                r'.*?<span class="dist-pct">(\d+)%</span>',
+                block,
+                re.S,
+            )
+            self.assertIsNotNone(tot_m)
+            return vals, pcts, int(tot_m.group(1)), int(tot_m.group(2))
+
+        s_vals, s_pcts, s_tot, s_tot_pct = _extract_rows(
+            "card-status-alat", "data-quick-status"
+        )
+        self.assertEqual(len(s_vals), 4)
+        self.assertEqual(sum(s_vals), s_tot)
+        self.assertEqual(s_tot, 57)
+        self.assertEqual(sum(s_pcts), 100)
+        self.assertEqual(s_tot_pct, 100)
+
+        z_vals, z_pcts, z_tot, z_tot_pct = _extract_rows(
+            "card-kondisi-gambut", "data-quick-zona"
+        )
+        self.assertEqual(len(z_vals), 4)
+        self.assertEqual(sum(z_vals), z_tot)
+        self.assertEqual(z_tot, 57)
+        self.assertEqual(sum(z_pcts), 100)
+        self.assertEqual(z_tot_pct, 100)
+
+        # Pastikan filter tambahan (Perlu dicek & Baterai lemah) berada di luar dist-rows utama
+        status_card = re.search(r'id="card-status-alat".*?</article>', body, re.S).group(0)
+        dist_rows_only = re.search(r'<div class="dist-rows">(.*?)</div>\s*<div class="dist-extra">', status_card, re.S).group(1)
+        self.assertNotIn("data-quick-masalah", dist_rows_only)
+        self.assertNotIn("data-quick-baterai", dist_rows_only)
+
+    def test_tmat_null_telemetri_baru_di_web_dan_wa(self):
+        conn = sqlite3.connect(":memory:")
+        conn.row_factory = sqlite3.Row
+        conn.executescript(SCHEMA)
+        try:
+            conn.execute(
+                "INSERT INTO station VALUES (?,?,?,?,?,?,?)",
+                ("867573071858086", "THIP MHO - 40-09", "Riau", "THIP", "MHO", "40-09", "2026-12-26T18:00:00Z"),
+            )
+            conn.execute(
+                """INSERT INTO reading (imei, hour_iso, tmat_cm, rain_mm, soil_pct,
+                   batt_soc, batt_v, batt_temp, rtt_ms, uplink_mode, sat, collected_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+                ("867573071858086", "2026-12-15T03:00:00Z", -23.4, 0.0, 94.2, 100.0, 14.1, 41.1, 35.0, "starlink", 5, "2026-12-15T03:10:00Z"),
+            )
+            conn.execute(
+                """INSERT INTO reading (imei, hour_iso, tmat_cm, rain_mm, soil_pct,
+                   batt_soc, batt_v, batt_temp, rtt_ms, uplink_mode, sat, collected_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+                ("867573071858086", "2026-12-26T18:00:00Z", None, 0.0, 94.0, 67.0, 13.01, 27.3, 51.0, "starlink", 4, "2026-12-26T18:10:00Z"),
+            )
+            ref = datetime(2026, 12, 26, 18, 37, tzinfo=timezone.utc)
+            isi, _, _ = halaman_stasiun(conn, "867573071858086", "", "THIP", ref)
+            self.assertIn("Tidak kirim", isi)
+            self.assertIn("-23,4 cm", isi)
+            self.assertIn("11 hari", isi)
+            self.assertIn("15 Desember 2026 pukul 10.00 WIB", isi)
+            self.assertIn("67%", isi)
+            self.assertIn("51 ms", isi)
+            self.assertIn("STARLINK", isi)
+
+            s_payload = build_stasiun_payload(conn, "867573071858086", sekarang=ref)
+            self.assertEqual(s_payload["status"]["label"], "Tidak kirim")
+            self.assertEqual(s_payload["terakhir"]["tmat_cm"], -23.4)
+            self.assertEqual(s_payload["terakhir"]["batt_soc"], 67.0)
+            self.assertEqual(s_payload["terakhir"]["rtt_ms"], 51.0)
+
+            mat_payload = build_matriks_payload(conn, ref)
+            st_item = mat_payload["stations"][0]
+            self.assertTrue(st_item["perlu_dicek"])
+            self.assertEqual(st_item["status"], "Tidak kirim")
+            self.assertIn("THIP MHO - 40-09", mat_payload["paket_wa"]["tidak_upload"])
+            self.assertIn("15/12/26 10.00 WIB", mat_payload["paket_wa"]["tidak_upload"])
         finally:
             conn.close()
 

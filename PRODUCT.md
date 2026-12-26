@@ -31,7 +31,7 @@ Dasbor operasional terstruktur bergaya CargoRix (mode terang default + mode gela
 
 - Sumber data: Grafana `TMAT Multi View` (`datalab.netra360.id`, `orgId=19`), memantau stasiun di wilayah `Kalbar` dan `Riau`.
 - Ambang batas terpusat di `aturan.py` (dapat diubah lewat `.env`):
-  - Pengiriman: `Aktif` (`<= ACTIVE_MAX_HOURS`, default `3 jam`), `Terlambat` (`> 3` sampai `<= LATE_MAX_HOURS`, default `24 jam`), `Tidak kirim` (`> 24 jam`), `Tidak ada data`.
+  - Pengiriman: dihitung dari pembacaan `tmat_cm IS NOT NULL` terakhir (telemetri baterai/sinyal tetap memakai baris terbaru). `Aktif` (`<= ACTIVE_MAX_HOURS`, default `3 jam`), `Terlambat` (`> 3` sampai `<= LATE_MAX_HOURS`, default `24 jam`), `Tidak kirim` (`> 24 jam`), `Tidak ada data`.
   - Baterai (SOC): `Lemah` (`<= BATTERY_LOW_MAX`, default `30%`), `Waspada` (`> 30%` sampai `<= BATTERY_WARN_MAX`, default `50%`), `Normal` (`> 50%`).
   - Jaringan (RTT): `Baik` (`< RTT_GOOD_MAX`, default `150 ms`), `Waspada` (`>= 150` sampai `<= RTT_WARN_MAX`, default `500 ms`), `Lemah` (`> 500 ms`).
   - Zona TMAT KPN: `Kering` (`< TMAT_DRY_MAX`, default `-40 cm`), `Ideal` (`-40` sampai `-10 cm`), `Sangat dangkal` (`> TMAT_SHALLOW_MIN`, default `-10 cm`).
@@ -42,11 +42,13 @@ Dasbor operasional terstruktur bergaya CargoRix (mode terang default + mode gela
   - Setelah data reguler disimpan, sistem memeriksa celah data untuk alat yang sedang aktif mengirim (termasuk alat yang baru pulih), dengan batas mundur default `14` hari (`--backfill-days` / `ARCHIVE_BACKFILL_MAX_DAYS=14`).
   - Status pemeriksaan dicatat di tabel SQLite `backfill_state` dengan jeda ulang 3 jam dan batas 3 kali kosong untuk lubang data internal.
   - Opsi `--backfill-force` memaksa pemeriksaan termasuk alat tidak aktif dan mengabaikan jeda ulang; `--backfill-chunk-stations` mengatur jumlah query per batch.
-- Pengiriman WhatsApp 1 bubble per PT (`aturan.py`, `wa_harian.py`, `kirim_wa.sh`):
+- Pengiriman WhatsApp 1 bubble per PT dan menu bot (`aturan.py`, `wa_harian.py`, `wa_menu.py`, `kirim_wa.sh`):
   - Setiap PT dikirim dalam satu pesan yang mengelompokkan alat `Tidak kirim data` lalu `Baterai lemah`, dipisahkan garis pemisah solid (`──────────────────────`).
-  - CLI mendukung `wa_harian.py daftar`, `wa_harian.py <PT>`, dan tetap kompatibel mundur untuk `wa_harian.py <kategori> <PT>`.
+  - Kepala pesan memakai tanggal penuh EYD (`27 Desember 2026 pukul 01.37 WIB`), sedangkan baris rincian alat memakai format ringkas `dd/mm/yy HH.MM WIB` (misalnya `07/12/26 05.00 WIB`).
+  - `wa_harian.py` mendukung `daftar`, `<PT>`, dan kompatibel mundur untuk `<kategori> <PT>` (keluar kode `1` bila 0 masalah).
+  - `wa_menu.py` mendukung `menu`, `ringkasan`, `perlu-dicek`, `pt [nama]`, `area [nama]`, `zona [PT|area]`, `cek [kata kunci]`, `info`, dan router teks bebas `jawab "<pesan>"`.
 - Fitur interaktif:
-  - 2 kartu ringkasan distribusi bertumpuk yang dapat diklik sebagai filter cepat.
+  - 2 kartu ringkasan distribusi bertumpuk dengan pembulatan Hamilton (`persen_bulat` / `persenBulat`) yang selalu berjumlah `100%` dan baris `Total` eksplisit; filter tambahan (`Perlu dicek`, `Baterai lemah`) dipisahkan di luar blok total.
   - Pencarian, filter, dan pengurutan instan di sisi klien tersinkron ke URL dan tautan Excel.
   - Tooltip adaptif pada setiap sel matriks 24 jam.
   - Laci ringkas cepat (`#station-drawer`) memuat data 3 hari dan grafik mini SVG.
@@ -54,7 +56,7 @@ Dasbor operasional terstruktur bergaya CargoRix (mode terang default + mode gela
   - Penyegaran JSON langsung dan sakelar muat ulang otomatis 5 menit (mati secara default).
   - Command Palette global (`Ctrl+K` / `Cmd+K` / `/`).
   - 3 tab grafik di halaman detail stasiun (`TMAT & hujan`, `Baterai`, `Jaringan`) dengan ekspor PNG 2x sesuai tema, serta sort dan paginasi tabel jam.
-- Bahasa Indonesia polos EYD: sentence case, tanpa tanda pisah em dash pada HTML, tanggal penuh, jam bertitik WIB, desimal koma, dan ejaan baku `kelembapan`.
+- Bahasa Indonesia polos EYD: sentence case, tanpa tanda pisah em dash pada HTML, tanggal penuh pada judul dan kepala pesan, jam bertitik WIB, desimal koma, dan ejaan baku `kelembapan`.
 
 ## Accessibility & Inclusion
 

@@ -39,10 +39,12 @@ from aturan import (
     masalah_alat,
     muat_aturan,
     muat_env,
+    muat_satu_stasiun,
     muat_stasiun,
     num,
     open_db,
     parse_hour,
+    persen_bulat,
     sejak_masalah,
     status_baterai,
     status_pengiriman,
@@ -89,10 +91,12 @@ __all__ = [
     "masalah_alat",
     "muat_aturan",
     "muat_env",
+    "muat_satu_stasiun",
     "muat_stasiun",
     "num",
     "open_db",
     "parse_hour",
+    "persen_bulat",
     "rentang_hari",
     "sejak_masalah",
     "status_baterai",
@@ -503,17 +507,7 @@ def build_stasiun_payload(
     """Bangun payload JSON untuk /api/stasiun/<imei>.json dan panel cepat drawer."""
     sekarang = sekarang or datetime.now(timezone.utc)
     a = aturan if aturan is not None else muat_aturan()
-    s = conn.execute(
-        """SELECT s.imei, s.name, s.region, s.pt, s.estate, s.block,
-                  r.hour_iso AS terakhir, r.tmat_cm AS nilai_terakhir,
-                  r.rain_mm, r.soil_pct, r.batt_soc, r.batt_v,
-                  r.batt_cur, r.batt_temp, r.rtt_ms, r.uplink_mode, r.sat
-           FROM station s
-           LEFT JOIN reading r ON r.imei = s.imei
-             AND r.hour_iso = (SELECT MAX(hour_iso) FROM reading WHERE imei = s.imei)
-           WHERE s.imei = ?""",
-        (imei,),
-    ).fetchone()
+    s = muat_satu_stasiun(conn, imei)
     if s is None:
         return None
 
@@ -549,13 +543,15 @@ def build_stasiun_payload(
     perhatian_raw = indikator_perhatian(conn, s, a)
 
     terakhir_obj: dict[str, Any] | None = None
-    if s["terakhir"]:
+    if s["terakhir"] or s["terakhir_telemetri"]:
         z = zona(s["nilai_terakhir"], a)
         lbl_b, cls_b = status_baterai(s["batt_soc"], a)
         lbl_s, cls_s = status_sinyal(s["rtt_ms"], a)
         terakhir_obj = {
             "hour_iso": s["terakhir"],
-            "waktu_label": label_lengkap(s["terakhir"]),
+            "waktu_label": label_lengkap(s["terakhir"])
+            if s["terakhir"]
+            else "Belum ada data TMAT",
             "tmat_cm": s["nilai_terakhir"],
             "zona": z,
             "zona_label": NAMA_ZONA[z],
@@ -925,12 +921,13 @@ def pita_24_jam(
 def _stacked_bar_html(segments: list[tuple[str, int, str]], total: int) -> str:
     if total <= 0:
         return '<span class="sb-seg sb-muted" style="width:100%" title="Belum ada alat"></span>'
+    pcts = persen_bulat([count for _, count, _ in segments])
     out: list[str] = []
-    for label, count, cls in segments:
+    for (label, count, cls), pct_bulat in zip(segments, pcts):
         if count <= 0:
             continue
         pct = (count / total) * 100.0
-        pct_label = f"{round(pct)}%"
+        pct_label = f"{pct_bulat}%"
         teks = pct_label if pct >= 12 else ""
         out.append(
             f'<span class="sb-seg {cls}" style="width:{pct:.2f}%" '
@@ -1089,8 +1086,13 @@ def halaman_matriks(
 
     jumlah_masalah = len(daftar_perlu)
 
-    def _pct(n: int) -> str:
-        return f"{round((n / total) * 100)}%" if total > 0 else "0%"
+    p_aktif, p_lambat, p_tidak, p_kosong_data = persen_bulat(
+        [c_aktif, c_lambat, c_tidak, c_kosong_data]
+    )
+    p_ideal, p_kering, p_dangkal, p_zona_kosong = persen_bulat(
+        [c_ideal, c_kering, c_dangkal, c_zona_kosong]
+    )
+    total_pct_label = "100%" if total > 0 else "0%"
 
     bar_status_html = _stacked_bar_html(
         [
@@ -1154,30 +1156,37 @@ def halaman_matriks(
         '<button type="button" class="dist-row" data-quick-status="Aktif" aria-pressed="false">'
         '<i class="dot dot-ok" aria-hidden="true"></i>'
         '<span class="dist-label">Aktif</span>'
-        f'<span class="dist-val">{c_aktif}</span><span class="dist-pct">{_pct(c_aktif)}</span></button>'
+        f'<span class="dist-val">{c_aktif}</span><span class="dist-pct">{p_aktif}%</span></button>'
         '<button type="button" class="dist-row" data-quick-status="Terlambat" aria-pressed="false">'
         '<i class="dot dot-warn" aria-hidden="true"></i>'
         '<span class="dist-label">Terlambat</span>'
-        f'<span class="dist-val">{c_lambat}</span><span class="dist-pct">{_pct(c_lambat)}</span></button>'
+        f'<span class="dist-val">{c_lambat}</span><span class="dist-pct">{p_lambat}%</span></button>'
         '<button type="button" class="dist-row" data-quick-status="Tidak kirim" aria-pressed="false">'
         '<i class="dot dot-danger" aria-hidden="true"></i>'
         '<span class="dist-label">Tidak kirim</span>'
-        f'<span class="dist-val">{c_tidak}</span><span class="dist-pct">{_pct(c_tidak)}</span></button>'
+        f'<span class="dist-val">{c_tidak}</span><span class="dist-pct">{p_tidak}%</span></button>'
         '<button type="button" class="dist-row" data-quick-status="Tidak ada data" aria-pressed="false">'
         '<i class="dot" style="background:var(--border-strong)" aria-hidden="true"></i>'
         '<span class="dist-label">Tidak ada data</span>'
-        f'<span class="dist-val">{c_kosong_data}</span><span class="dist-pct">{_pct(c_kosong_data)}</span></button>'
+        f'<span class="dist-val">{c_kosong_data}</span><span class="dist-pct">{p_kosong_data}%</span></button>'
+        '<div class="dist-total" data-dist-total="status">'
+        '<span class="dist-label">Total</span>'
+        f'<span class="dist-val">{total}</span>'
+        f'<span class="dist-pct">{total_pct_label}</span></div>'
+        "</div>"
+        '<div class="dist-extra">'
+        '<p class="dist-extra-title">Filter tambahan (di luar total di atas)</p>'
         f'<button type="button" class="dist-row{" is-active" if hanya_masalah else ""}" '
         f'data-quick-masalah="1" aria-pressed="{"true" if hanya_masalah else "false"}">'
         '<i class="dot dot-danger" aria-hidden="true"></i>'
-        '<span class="dist-label">Perlu dicek (kirim &amp; baterai lemah)</span>'
+        '<span class="dist-label">Perlu dicek (kirim dan baterai lemah)</span>'
         f'<span class="dist-val" id="metric-perlu-dicek">{jumlah_masalah}</span>'
-        f'<span class="dist-pct">{_pct(jumlah_masalah)}</span></button>'
+        '<span class="dist-unit">alat</span></button>'
         '<button type="button" class="dist-row" data-quick-baterai="1" aria-pressed="false">'
         '<i class="dot dot-warn" aria-hidden="true"></i>'
         f'<span class="dist-label">Baterai lemah (&le; {bat_lemah_batas}%)</span>'
         f'<span class="dist-val" id="metric-baterai-lemah">{c_bat_lemah}</span>'
-        f'<span class="dist-pct">{_pct(c_bat_lemah)}</span></button>'
+        '<span class="dist-unit">alat</span></button>'
         "</div></article>"
         '<article class="card" id="card-kondisi-gambut">'
         '<div class="card-head">'
@@ -1193,19 +1202,23 @@ def halaman_matriks(
         '<button type="button" class="dist-row" data-quick-zona="ideal" aria-pressed="false">'
         '<i class="sw sw-ideal" aria-hidden="true"></i>'
         f'<span class="dist-label">Ideal ({kering_batas} sampai {dangkal_batas} cm)</span>'
-        f'<span class="dist-val">{c_ideal}</span><span class="dist-pct">{_pct(c_ideal)}</span></button>'
+        f'<span class="dist-val">{c_ideal}</span><span class="dist-pct">{p_ideal}%</span></button>'
         '<button type="button" class="dist-row" data-quick-zona="kering" aria-pressed="false">'
         '<i class="sw sw-dry" aria-hidden="true"></i>'
         f'<span class="dist-label">Zona kering (&lt; {kering_batas} cm)</span>'
-        f'<span class="dist-val">{c_kering}</span><span class="dist-pct">{_pct(c_kering)}</span></button>'
+        f'<span class="dist-val">{c_kering}</span><span class="dist-pct">{p_kering}%</span></button>'
         '<button type="button" class="dist-row" data-quick-zona="dangkal" aria-pressed="false">'
         '<i class="sw sw-wet" aria-hidden="true"></i>'
         f'<span class="dist-label">Sangat dangkal (&gt; {dangkal_batas} cm)</span>'
-        f'<span class="dist-val">{c_dangkal}</span><span class="dist-pct">{_pct(c_dangkal)}</span></button>'
+        f'<span class="dist-val">{c_dangkal}</span><span class="dist-pct">{p_dangkal}%</span></button>'
         '<button type="button" class="dist-row" data-quick-zona="kosong" aria-pressed="false">'
         '<i class="dot" style="background:var(--border-strong)" aria-hidden="true"></i>'
         '<span class="dist-label">Tanpa angka</span>'
-        f'<span class="dist-val">{c_zona_kosong}</span><span class="dist-pct">{_pct(c_zona_kosong)}</span></button>'
+        f'<span class="dist-val">{c_zona_kosong}</span><span class="dist-pct">{p_zona_kosong}%</span></button>'
+        '<div class="dist-total" data-dist-total="zona">'
+        '<span class="dist-label">Total</span>'
+        f'<span class="dist-val">{total}</span>'
+        f'<span class="dist-pct">{total_pct_label}</span></div>'
         "</div>"
         "</article></section>"
     )
@@ -1463,17 +1476,7 @@ def halaman_stasiun(
 ) -> tuple[str, str, str] | None:
     sekarang = sekarang or datetime.now(timezone.utc)
     a = aturan if aturan is not None else muat_aturan()
-    s = conn.execute(
-        """SELECT s.imei, s.name, s.region, s.pt, s.estate, s.block,
-                  r.hour_iso AS terakhir, r.tmat_cm AS nilai_terakhir,
-                  r.rain_mm, r.soil_pct, r.batt_soc, r.batt_v,
-                  r.batt_cur, r.batt_temp, r.rtt_ms, r.uplink_mode, r.sat
-           FROM station s
-           LEFT JOIN reading r ON r.imei = s.imei
-             AND r.hour_iso = (SELECT MAX(hour_iso) FROM reading WHERE imei = s.imei)
-           WHERE s.imei = ?""",
-        (imei,),
-    ).fetchone()
+    s = muat_satu_stasiun(conn, imei)
     if s is None:
         return None
 
@@ -1571,9 +1574,15 @@ Arsip menyimpan data mulai {label_lengkap(awal) if awal else '-'}.</p>
         return isi, dateline_alat, f"{s['name']} · Arsip TMAT"
 
     akhir = rows[-1]
-    label_b, _kelas_b = status_baterai(akhir["batt_soc"], a)
-    label_s, _kelas_s = status_sinyal(akhir["rtt_ms"], a)
-    mode = (akhir["uplink_mode"] or "tidak tercatat").upper()
+    batt_soc_t = s["batt_soc"]
+    batt_v_t = s["batt_v"]
+    batt_temp_t = s["batt_temp"]
+    rtt_ms_t = s["rtt_ms"]
+    rain_t = s["rain_mm"] if s["rain_mm"] is not None else akhir["rain_mm"]
+    uplink_t = s["uplink_mode"] or akhir["uplink_mode"] or ""
+    label_b, _kelas_b = status_baterai(batt_soc_t, a)
+    label_s, _kelas_s = status_sinyal(rtt_ms_t, a)
+    mode = (uplink_t or "tidak tercatat").upper()
 
     data_grafik = [
         [
@@ -1599,7 +1608,7 @@ Arsip menyimpan data mulai {label_lengkap(awal) if awal else '-'}.</p>
             "pt": s["pt"] or "",
             "estate": s["estate"] or "",
             "block": s["block"] or "",
-            "uplink": akhir["uplink_mode"] or "",
+            "uplink": uplink_t,
             "netra_url": tautan,
         },
         "rentang": {
@@ -1704,10 +1713,10 @@ Arsip menyimpan data mulai {label_lengkap(awal) if awal else '-'}.</p>
 
     isi = f"""{head_stasiun}
 <dl class="sorot-grid">
-<div><dt>TMAT terakhir</dt><dd>{num(akhir['tmat_cm'])} cm<small>{NAMA_ZONA[zona(akhir['tmat_cm'], a)]} · {num(akhir['rain_mm'])} mm hujan</small></dd></div>
-<div><dt>Terakhir kirim</dt><dd>{esc(lama)}<small>{esc(label_lengkap(akhir['hour_iso']))}</small></dd></div>
-<div><dt>Baterai</dt><dd>{num(akhir['batt_soc'], 0)}%<small>{esc(label_b)} · {num(akhir['batt_v'], 2)} V · {num(akhir['batt_temp'], 1)} °C</small></dd></div>
-<div><dt>Jaringan</dt><dd>{num(akhir['rtt_ms'], 0)} ms<small>{esc(label_s)} · sambungan {esc(mode)}</small></dd></div>
+<div><dt>TMAT terakhir</dt><dd>{num(s['nilai_terakhir'])} cm<small>{NAMA_ZONA[zona(s['nilai_terakhir'], a)]} · {num(rain_t)} mm hujan</small></dd></div>
+<div><dt>Terakhir kirim</dt><dd>{esc(lama)}<small>{esc(label_lengkap(s['terakhir']) if s['terakhir'] else 'Belum ada data TMAT di arsip')}</small></dd></div>
+<div><dt>Baterai</dt><dd>{num(batt_soc_t, 0)}%<small>{esc(label_b)} · {num(batt_v_t, 2)} V · {num(batt_temp_t, 1)} °C</small></dd></div>
+<div><dt>Jaringan</dt><dd>{num(rtt_ms_t, 0)} ms<small>{esc(label_s)} · sambungan {esc(mode)}</small></dd></div>
 </dl>
 {form_rentang}
 <section class="card seksi">

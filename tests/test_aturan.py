@@ -15,6 +15,7 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from archive_hourly import SCHEMA  # noqa: E402
 from aturan import (  # noqa: E402
+    BALIK_MENU_WA,
     BULAN,
     BULAN_SINGKAT,
     KATEGORI_TIDAK_UPLOAD,
@@ -28,6 +29,7 @@ from aturan import (  # noqa: E402
     daftar_perlu_dicek,
     durasi,
     indikator_perhatian,
+    jawab_menu_wa,
     kategori_masalah,
     label_jam,
     label_lengkap,
@@ -37,17 +39,27 @@ from aturan import (  # noqa: E402
     label_waktu,
     masalah_alat,
     muat_aturan,
+    muat_satu_stasiun,
     muat_stasiun,
     num,
     open_db,
     parse_hour,
+    persen_bulat,
     sejak_masalah,
     status_baterai,
     status_pengiriman,
     status_sinyal,
+    teks_cek_alat,
+    teks_daftar_area,
+    teks_daftar_pt,
     teks_info,
+    teks_laporan_area,
+    teks_laporan_pt,
+    teks_menu,
+    teks_perlu_dicek,
     teks_ringkasan,
     teks_whatsapp,
+    teks_zona,
     waktu_ringkas,
     wib,
     zona,
@@ -186,10 +198,19 @@ class FormatDanStatusTest(unittest.TestCase):
         )
         self.assertEqual(label_tanggal_iso("2026-12-10"), "10 Desember 2026")
         self.assertEqual(label_tanggal_iso("invalid"), "invalid")
-        self.assertEqual(waktu_ringkas(iso), "26/12/2026 07:00 WIB")
+        self.assertEqual(waktu_ringkas(iso), "26/12/26 07.00 WIB")
+        self.assertEqual(waktu_ringkas("2026-03-07T00:00:00Z"), "07/03/26 07.00 WIB")
         self.assertEqual(durasi(0.5), "kurang dari 1 jam")
         self.assertEqual(durasi(5.9), "5 jam")
         self.assertEqual(durasi(49), "2 hari")
+
+    def test_persen_bulat_selalu_100(self):
+        self.assertEqual(persen_bulat([38, 5, 12, 2]), [67, 9, 21, 3])
+        self.assertEqual(sum(persen_bulat([38, 5, 12, 2])), 100)
+        self.assertEqual(persen_bulat([1, 1, 1]), [34, 33, 33])
+        self.assertEqual(sum(persen_bulat([1, 1, 1])), 100)
+        self.assertEqual(persen_bulat([54, 0, 3, 0]), [95, 0, 5, 0])
+        self.assertEqual(persen_bulat([0, 0, 0, 0]), [0, 0, 0, 0])
 
     def test_status_dengan_ambang_kustom(self):
         a = AturanAmbang(
@@ -316,9 +337,14 @@ class PemisahanPerluDicekTest(unittest.TestCase):
 
         # Ringkasan konsisten dengan daftar_perlu_dicek
         ringkasan = teks_ringkasan(self.conn, stasiun, self.sekarang)
-        self.assertIn("Perlu dicek: 3 alat.", ringkasan)
-        self.assertIn("- Kalbar: 3 alat, 1 perlu dicek", ringkasan)
-        self.assertIn("- Riau: 2 alat, 2 perlu dicek", ringkasan)
+        self.assertIn("26 Desember 2026 pukul 17.00 WIB", ringkasan)
+        self.assertIn("Dari 5 alat, 3 perlu dicek dan 2 aman:", ringkasan)
+        self.assertIn("• Tidak kirim data: 2 alat", ringkasan)
+        self.assertIn("• Baterai lemah (30% ke bawah): 1 alat", ringkasan)
+        self.assertIn("• *Riau*: 2 alat, 2 perlu dicek", ringkasan)
+        self.assertIn("  - PT THIP: 2 dari 2 alat", ringkasan)
+        self.assertIn("• *Kalbar*: 3 alat, 1 perlu dicek", ringkasan)
+        self.assertIn("  - PT AAJ: 1 dari 1 alat", ringkasan)
         self.assertNotIn("waspada", ringkasan.lower())
         self.assertNotIn("sinyal lemah", ringkasan.lower())
 
@@ -344,16 +370,16 @@ class PemisahanPerluDicekTest(unittest.TestCase):
             {"AAJ": 1, "THIP": 2},
         )
 
-        # Cek onset baterai dan keterangan tidak kirim di WA
+        # Cek onset baterai dan keterangan tidak kirim di WA (dd/mm/yy HH.MM WIB)
         self.assertIn(
-            "Baterai 20%, lemah sejak 26 Desember 2026 pukul 13.00 WIB (4 jam)",
+            "Baterai 20%, lemah sejak 26/12/26 13.00 WIB (4 jam)",
             paket["baterai"],
         )
         self.assertIn("30% ke bawah", paket["baterai"])
         self.assertNotIn("di bawah 30%", paket["baterai"])
         self.assertIn("MATI", paket["tidak_upload"])
         self.assertIn(
-            "Tidak kirim 2 hari (terakhir 24 Desember 2026 pukul 15.00 WIB)",
+            "Tidak kirim 2 hari (terakhir 24/12/26 15.00 WIB)",
             paket["tidak_upload"],
         )
         self.assertIn("KOSONG", paket["tidak_upload"])
@@ -474,9 +500,223 @@ class PemisahanPerluDicekTest(unittest.TestCase):
                 6,
             ),
         )
-        info = teks_info(self.conn)
-        self.assertIn("Data terakhir: 26/12/2026 16:00 WIB", info)
-        self.assertIn("Arsip terakhir: 26/12/2026 16:10 WIB, ok, 6 baris", info)
+        info = teks_info(self.conn, self.sekarang)
+        self.assertIn("ℹ️ *Info data TMAT*", info)
+        self.assertIn("26 Desember 2026 pukul 17.00 WIB", info)
+        self.assertIn("• Data terbaru: 26/12/26 16.00 WIB", info)
+        self.assertIn(
+            "• Pembaruan arsip terakhir: 26/12/26 16.10 WIB (berhasil, 6 catatan)", info
+        )
+        self.assertIn("• Jumlah alat terdaftar: 5 alat di 3 PT", info)
+
+
+class NullTmatDanMenuWhatsAppTest(unittest.TestCase):
+    def setUp(self):
+        self.conn = _buat_db()
+        self.sekarang = parse_hour("2026-12-26T18:37:00Z")
+        # 1. THIP MHO - 40-09: TMAT terakhir 11 hari lalu, telemetri terbaru dengan tmat_cm=None
+        _tambah_stasiun(self.conn, "867573071858086", "THIP MHO - 40-09", "Riau", "THIP")
+        _tambah_bacaan(
+            self.conn, "867573071858086", "2026-12-15T03:00:00Z", -23.4, 100.0, 35.0, "starlink"
+        )
+        _tambah_bacaan(
+            self.conn, "867573071858086", "2026-12-26T18:00:00Z", None, 67.0, 51.0, "starlink"
+        )
+        # 2. THIP CEN - 7-22: 1 jam lalu ada TMAT valid, jam terbaru tmat_cm=None => tetap Aktif
+        _tambah_stasiun(self.conn, "867573071921256", "THIP CEN - 7-22", "Riau", "THIP")
+        _tambah_bacaan(
+            self.conn, "867573071921256", "2026-12-26T17:00:00Z", -34.5, 70.0, 64.0, "gsm"
+        )
+        _tambah_bacaan(
+            self.conn, "867573071921256", "2026-12-26T18:00:00Z", None, 69.0, 575.0, "gsm"
+        )
+        # 3. Hanya telemetri tanpa pernah mengirim TMAT => Tidak ada data
+        _tambah_stasiun(self.conn, "333", "THIP ONLY - TELE", "Riau", "THIP")
+        _tambah_bacaan(
+            self.conn, "333", "2026-12-26T18:00:00Z", None, 80.0, 40.0, "gsm"
+        )
+        # 4. Alat Kalbar aman & zona kering (-53,0 cm)
+        _tambah_stasiun(self.conn, "444", "GAN1 - K01", "Kalbar", "GAN")
+        _tambah_bacaan(
+            self.conn, "444", "2026-12-26T18:00:00Z", -53.0, 88.0, 45.0, "starlink"
+        )
+        # 5. Alat Kalbar aman & zona sangat dangkal (12,5 cm) + baterai waspada (40%)
+        _tambah_stasiun(self.conn, "555", "GAN1 - D02", "Kalbar", "GAN")
+        _tambah_bacaan(
+            self.conn, "555", "2026-12-26T16:00:00Z", 12.5, 60.0, 40.0, "gsm"
+        )
+        _tambah_bacaan(
+            self.conn, "555", "2026-12-26T17:00:00Z", 12.5, 42.0, 40.0, "gsm"
+        )
+        _tambah_bacaan(
+            self.conn, "555", "2026-12-26T18:00:00Z", 12.5, 40.0, 40.0, "gsm"
+        )
+        # 6-7. Tambahan alat THIP untuk uji pencarian >3 hasil
+        for i in range(1, 5):
+            _tambah_stasiun(self.conn, f"60{i}", f"THIP EBO - 75-0{i}", "Riau", "THIP")
+            _tambah_bacaan(
+                self.conn, f"60{i}", "2026-12-26T18:00:00Z", -20.0, 85.0, 50.0, "gsm"
+            )
+
+    def tearDown(self):
+        self.conn.close()
+
+    def test_tmat_null_telemetri_baru_terdeteksi_tidak_kirim(self):
+        st = muat_stasiun(self.conn)
+        by_id = {s["imei"]: s for s in st}
+
+        # THIP MHO - 40-09 harus Tidak kirim 11 hari, bukan Aktif
+        mho = by_id["867573071858086"]
+        self.assertEqual(mho["terakhir"], "2026-12-15T03:00:00Z")
+        self.assertEqual(mho["nilai_terakhir"], -23.4)
+        self.assertEqual(mho["batt_soc"], 67.0)
+        self.assertEqual(mho["rtt_ms"], 51.0)
+        self.assertEqual(status_pengiriman(mho["terakhir"], self.sekarang)[0], "Tidak kirim")
+        self.assertEqual(muat_satu_stasiun(self.conn, mho["imei"])["nilai_terakhir"], -23.4)
+
+        # THIP CEN - 7-22 tetap Aktif dengan TMAT terakhir -34,5 cm
+        cen = by_id["867573071921256"]
+        self.assertEqual(cen["terakhir"], "2026-12-26T17:00:00Z")
+        self.assertEqual(cen["nilai_terakhir"], -34.5)
+        self.assertEqual(status_pengiriman(cen["terakhir"], self.sekarang)[0], "Aktif")
+        self.assertEqual(masalah_alat(self.conn, cen, self.sekarang), [])
+
+        # Alat yang hanya mengirim tmat_cm=None => Tidak ada data
+        tele = by_id["333"]
+        self.assertIsNone(tele["terakhir"])
+        self.assertIsNone(tele["nilai_terakhir"])
+        self.assertEqual(masalah_alat(self.conn, tele, self.sekarang)[0][0], "Tidak ada data")
+
+        perlu = daftar_perlu_dicek(self.conn, st, self.sekarang)
+        self.assertEqual({d["s"]["imei"] for d in perlu}, {"867573071858086", "333"})
+        wa = teks_whatsapp(perlu, len(st), "", "THIP", self.sekarang, "semua")
+        self.assertIn("THIP MHO - 40-09", wa)
+        self.assertIn("Tidak kirim 11 hari (terakhir 15/12/26 10.00 WIB)", wa)
+        self.assertIn("THIP ONLY - TELE", wa)
+        self.assertIn("Belum ada data di arsip", wa)
+        self.assertNotIn("THIP CEN - 7-22", wa)
+
+    def test_menu_ringkasan_dan_perlu_dicek(self):
+        st = muat_stasiun(self.conn)
+        menu = teks_menu()
+        self.assertIn("📋 *Menu TMAT*", menu)
+        for item in ("1. *Ringkasan*", "2. *Perlu dicek*", "3. *Laporan PT*", "4. *Laporan area*", "5. *Zona TMAT*", "6. *Cek alat*", "7. *Info data*"):
+            self.assertIn(item, menu)
+
+        ringkasan = teks_ringkasan(self.conn, st, self.sekarang)
+        self.assertIn("Dari 9 alat, 2 perlu dicek (tidak kirim data) dan 7 aman.", ringkasan)
+        self.assertIn("• *Riau*: 7 alat, 2 perlu dicek", ringkasan)
+        self.assertIn("  - PT THIP: 2 dari 7 alat", ringkasan)
+        self.assertIn("• *Kalbar*: 2 alat, semua aman", ringkasan)
+        self.assertNotIn(BALIK_MENU_WA, ringkasan)
+
+        perlu_teks = teks_perlu_dicek(self.conn, st, self.sekarang)
+        self.assertIn("THIP MHO - 40-09", perlu_teks)
+        self.assertNotIn(BALIK_MENU_WA, perlu_teks)
+
+        # Kondisi semua aman
+        st_aman = [s for s in st if s["pt"] == "GAN"]
+        aman_teks = teks_ringkasan(self.conn, st_aman, self.sekarang)
+        self.assertIn("✅ *Ringkasan TMAT*", aman_teks)
+        self.assertIn("Semua 2 alat aktif dan baterai normal. Tidak ada yang perlu dicek.", aman_teks)
+        self.assertIn("Tidak ada yang perlu dicek.", teks_perlu_dicek(self.conn, st_aman, self.sekarang))
+
+    def test_menu_pt_dan_area(self):
+        st = muat_stasiun(self.conn)
+        daftar_pt = teks_daftar_pt(self.conn, st, self.sekarang)
+        self.assertIn("• *THIP* (Riau) — 2 dari 7 alat perlu dicek", daftar_pt)
+        self.assertIn("• *GAN*", daftar_pt)
+        self.assertIn(BALIK_MENU_WA, daftar_pt)
+
+        self.assertIn("THIP MHO - 40-09", teks_laporan_pt(self.conn, st, "pt thip", self.sekarang))
+        gan_teks = teks_laporan_pt(self.conn, st, "gan", self.sekarang)
+        self.assertIn("✅ *Laporan TMAT — PT GAN*", gan_teks)
+        self.assertIn("Semua 2 alat di PT GAN aktif dan baterai normal.", gan_teks)
+        self.assertNotIn(BALIK_MENU_WA, gan_teks)
+        tidak_ada_pt = teks_laporan_pt(self.conn, st, "XYZ", self.sekarang)
+        self.assertIn('PT "XYZ" belum ditemukan.', tidak_ada_pt)
+        self.assertIn(BALIK_MENU_WA, tidak_ada_pt)
+
+        daftar_ar = teks_daftar_area(self.conn, st, self.sekarang)
+        self.assertIn("• *Riau* — 7 alat, 2 perlu dicek", daftar_ar)
+        self.assertIn("• *Kalbar* — 2 alat, semua aman", daftar_ar)
+        self.assertIn(BALIK_MENU_WA, daftar_ar)
+
+        kalbar = teks_laporan_area(self.conn, st, "Kalimantan Barat", self.sekarang)
+        self.assertIn("✅ *Laporan TMAT — Area Kalbar*", kalbar)
+        self.assertIn("THIP MHO - 40-09", teks_laporan_area(self.conn, st, "riau", self.sekarang))
+        tidak_ada_ar = teks_laporan_area(self.conn, st, "Papua", self.sekarang)
+        self.assertIn('Area "Papua" belum ditemukan.', tidak_ada_ar)
+        self.assertIn(BALIK_MENU_WA, tidak_ada_ar)
+
+    def test_menu_zona_dan_cek_alat(self):
+        st = muat_stasiun(self.conn)
+        z_all = teks_zona(st, self.sekarang)
+        self.assertIn("💧 *Zona TMAT — semua PT*", z_all)
+        self.assertIn("🏜️ *Kering (1 alat)*", z_all)
+        self.assertIn("*GAN1 - K01* — -53,0 cm", z_all)
+        self.assertIn("🌊 *Sangat dangkal (1 alat)*", z_all)
+        self.assertIn("*GAN1 - D02* — 12,5 cm", z_all)
+        self.assertNotIn(BALIK_MENU_WA, z_all)
+
+        z_thip = teks_zona(st, self.sekarang, "", "THIP")
+        self.assertIn("💧 *Zona TMAT — PT THIP*", z_thip)
+        self.assertIn("Semua alat yang mengirim angka berada di zona Ideal.", z_thip)
+
+        # 0 hasil
+        c0 = teks_cek_alat(self.conn, st, "ZZZ999", self.sekarang)
+        self.assertIn('Alat "ZZZ999" belum ditemukan.', c0)
+        self.assertIn(BALIK_MENU_WA, c0)
+
+        # 1 hasil lengkap (termasuk indikator waspada baterai & tanpa footer)
+        c1 = teks_cek_alat(self.conn, st, "d02", self.sekarang)
+        self.assertIn("📡 *GAN1 - D02*", c1)
+        self.assertIn("Status: ✅ Aman", c1)
+        self.assertIn("• Baterai: 40% — waspada sejak 27/12/26 00.00 WIB", c1)
+        self.assertNotIn(BALIK_MENU_WA, c1)
+
+        # 1 hasil untuk THIP MHO - 40-09
+        cmho = teks_cek_alat(self.conn, st, "mho 40", self.sekarang)
+        self.assertIn("Status: ⚠️ Perlu dicek (tidak kirim data)", cmho)
+        self.assertIn("terakhir 15/12/26 10.00 WIB", cmho)
+        self.assertIn("• TMAT: -23,4 cm (Ideal)", cmho)
+        self.assertIn("• Baterai: 67% (Normal)", cmho)
+
+        # 2–3 hasil => kartu ringkas semua
+        c2 = teks_cek_alat(self.conn, st, "GAN1", self.sekarang)
+        self.assertIn('Ditemukan 2 alat untuk "GAN1":', c2)
+        self.assertIn("GAN1 - K01", c2)
+        self.assertIn("GAN1 - D02", c2)
+        self.assertNotIn(BALIK_MENU_WA, c2)
+
+        # >3 hasil => daftar pilih maks 8 + footer
+        c4 = teks_cek_alat(self.conn, st, "EBO", self.sekarang)
+        self.assertIn('Ditemukan 4 alat untuk "EBO". Menampilkan 4 alat teratas:', c4)
+        self.assertIn(BALIK_MENU_WA, c4)
+
+        # Token angka pendek ('75') tidak boleh ikut mencocokkan awalan IMEI (867573...)
+        c_no_imei = teks_cek_alat(self.conn, st, "mho 75", self.sekarang)
+        self.assertIn('Alat "mho 75" belum ditemukan.', c_no_imei)
+
+    def test_jawab_menu_wa_hybrid(self):
+        st = muat_stasiun(self.conn)
+        self.assertIn("📋 *Menu TMAT*", jawab_menu_wa(self.conn, st, "0", self.sekarang))
+        self.assertIn("📋 *Menu TMAT*", jawab_menu_wa(self.conn, st, "/menu", self.sekarang))
+        self.assertIn("📋 *Menu TMAT*", jawab_menu_wa(self.conn, st, "halo", self.sekarang))
+        self.assertIn("📊 *Ringkasan TMAT*", jawab_menu_wa(self.conn, st, "1", self.sekarang))
+        self.assertIn("THIP MHO - 40-09", jawab_menu_wa(self.conn, st, "2", self.sekarang))
+        self.assertIn("🏢 *Pilih PT*", jawab_menu_wa(self.conn, st, "3", self.sekarang))
+        self.assertIn("THIP MHO - 40-09", jawab_menu_wa(self.conn, st, "THIP", self.sekarang))
+        self.assertIn("🗺️ *Pilih area*", jawab_menu_wa(self.conn, st, "4", self.sekarang))
+        self.assertIn("Area Kalbar", jawab_menu_wa(self.conn, st, "kalimantan barat", self.sekarang))
+        self.assertIn("💧 *Zona TMAT — semua PT*", jawab_menu_wa(self.conn, st, "5", self.sekarang))
+        self.assertIn("💧 *Zona TMAT — PT THIP*", jawab_menu_wa(self.conn, st, "zona THIP", self.sekarang))
+        self.assertIn("🔎 *Cek alat*", jawab_menu_wa(self.conn, st, "6", self.sekarang))
+        self.assertIn("📡 *THIP MHO - 40-09*", jawab_menu_wa(self.conn, st, "mho 40", self.sekarang))
+        self.assertIn("ℹ️ *Info data TMAT*", jawab_menu_wa(self.conn, st, "7", self.sekarang))
+        fallback = jawab_menu_wa(self.conn, st, "asal ketik", self.sekarang)
+        self.assertIn('Pesan "asal ketik" belum dikenali.', fallback)
+        self.assertIn(BALIK_MENU_WA, fallback)
 
 
 class CliDanContohDbTest(unittest.TestCase):
@@ -512,6 +752,16 @@ class CliDanContohDbTest(unittest.TestCase):
             )
             self.assertEqual(r_daftar.returncode, 1)
 
+            r_default_menu = subprocess.run(
+                [sys.executable, "wa_menu.py"],
+                cwd=PROJECT_ROOT,
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r_default_menu.returncode, 0)
+            self.assertIn("📋 *Menu TMAT*", r_default_menu.stdout)
+
             r_menu = subprocess.run(
                 [sys.executable, "wa_menu.py", "ringkasan"],
                 cwd=PROJECT_ROOT,
@@ -520,7 +770,17 @@ class CliDanContohDbTest(unittest.TestCase):
                 text=True,
             )
             self.assertEqual(r_menu.returncode, 0)
-            self.assertIn("Perlu dicek: 0 alat.", r_menu.stdout)
+            self.assertIn("Tidak ada yang perlu dicek.", r_menu.stdout)
+
+            r_perlu = subprocess.run(
+                [sys.executable, "wa_menu.py", "perlu-dicek"],
+                cwd=PROJECT_ROOT,
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r_perlu.returncode, 0)
+            self.assertIn("Tidak ada yang perlu dicek.", r_perlu.stdout)
 
             r_info = subprocess.run(
                 [sys.executable, "wa_menu.py", "info"],
@@ -530,7 +790,17 @@ class CliDanContohDbTest(unittest.TestCase):
                 text=True,
             )
             self.assertEqual(r_info.returncode, 0)
-            self.assertIn("*Info data TMAT*", r_info.stdout)
+            self.assertIn("ℹ️ *Info data TMAT*", r_info.stdout)
+
+            r_jawab = subprocess.run(
+                [sys.executable, "wa_menu.py", "jawab", "asal", "ketik"],
+                cwd=PROJECT_ROOT,
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r_jawab.returncode, 0)
+            self.assertIn("belum dikenali", r_jawab.stdout)
 
             r_bad = subprocess.run(
                 [sys.executable, "wa_harian.py", "argumen", "salah", "banget"],
@@ -602,6 +872,46 @@ class CliDanContohDbTest(unittest.TestCase):
             self.assertIn("LOWBAT", r_kat_ok.stdout)
             self.assertNotIn("SINYAL", r_kat_ok.stdout)
 
+            r_menu_pt = subprocess.run(
+                [sys.executable, "wa_menu.py", "pt", "THIP"],
+                cwd=PROJECT_ROOT,
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r_menu_pt.returncode, 0)
+            self.assertIn("LOWBAT", r_menu_pt.stdout)
+
+            r_menu_area = subprocess.run(
+                [sys.executable, "wa_menu.py", "area", "Kalbar"],
+                cwd=PROJECT_ROOT,
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r_menu_area.returncode, 0)
+            self.assertIn("Area Kalbar", r_menu_area.stdout)
+
+            r_menu_zona = subprocess.run(
+                [sys.executable, "wa_menu.py", "zona", "THIP"],
+                cwd=PROJECT_ROOT,
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r_menu_zona.returncode, 0)
+            self.assertIn("Zona TMAT — PT THIP", r_menu_zona.stdout)
+
+            r_menu_cek = subprocess.run(
+                [sys.executable, "wa_menu.py", "cek", "LOWBAT"],
+                cwd=PROJECT_ROOT,
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r_menu_cek.returncode, 0)
+            self.assertIn("📡 *LOWBAT*", r_menu_cek.stdout)
+
             for kat_telanjang in ("semua", "baterai", "tidak-upload"):
                 r_telanjang = subprocess.run(
                     [sys.executable, "wa_harian.py", kat_telanjang],
@@ -621,7 +931,7 @@ class CliDanContohDbTest(unittest.TestCase):
             sekarang = parse_hour(max_h)
             perlu = daftar_perlu_dicek(conn, stasiun, sekarang)
             ringkasan = teks_ringkasan(conn, stasiun, sekarang)
-            self.assertIn(f"Perlu dicek: {len(perlu)} alat.", ringkasan)
+            self.assertIn(f"{len(perlu)} perlu dicek", ringkasan)
 
             paket = daftar_paket_wa(stasiun, perlu, sekarang)
             for isi in (paket["semua"], paket["tidak_upload"], paket["baterai"]):

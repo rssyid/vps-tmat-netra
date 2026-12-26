@@ -4,12 +4,12 @@ Dashboard arsip tinggi muka air tanah (TMAT) per jam untuk 57 alat di perkebunan
 
 ## Isi
 
-- `aturan.py` - satu sumber kebenaran ambang batas (`.env`), helper waktu WIB, pemisahan `masalah_alat` vs `indikator_perhatian`, pembuka SQLite baca-saja, dan pembentuk teks WhatsApp serta ringkasan menu.
+- `aturan.py` - satu sumber kebenaran ambang batas (`.env`), helper waktu WIB, pembulatan persentase Hamilton (`persen_bulat`), pemisahan `masalah_alat` vs `indikator_perhatian`, kueri stasiun yang membedakan TMAT terakhir terisi (`tmat_cm IS NOT NULL`) dari telemetri terbaru, serta pembentuk teks WhatsApp dan menu bot.
 - `serve.py` - dashboard web bergaya CargoRix (Python standar, `ThreadingHTTPServer`, mode terang dan gelap) serta API JSON (`/api/matriks.json`, `/api/stasiun/<imei>.json`).
 - `archive_hourly.py` - ambil data per jam dari Grafana, simpan ke `data/tmat.db`, termasuk backfill otomatis saat alat kembali mengirim.
 - `ekspor.py` - unduh data Excel dari dashboard.
 - `wa_harian.py` - cetak teks WhatsApp 1 pesan (bubble) per PT (`daftar`, `<PT>`, atau `<kategori> <PT>` untuk kompatibilitas mundur) memakai `aturan.py`.
-- `wa_menu.py` - teks menu WhatsApp (`ringkasan`, `info`) memakai `aturan.py`.
+- `wa_menu.py` - teks menu bot WhatsApp (`menu`, `ringkasan`, `perlu-dicek`, `pt`, `area`, `zona`, `cek`, `info`, dan router teks bebas `jawab`) memakai `aturan.py`.
 - `kirim_wa.sh` - kirim 1 pesan WhatsApp per PT lewat Hermes, dipanggil cron 07.15 dan 16.15 WIB.
 - `src/netra_client.py`, `src/parser.py` - klien Grafana (termasuk reuse sesi untuk backfill) dan parser data.
 - `assets/app.css` - sistem desain CargoRix (mode terang default dan mode gelap `[data-theme="dark"]`).
@@ -34,17 +34,26 @@ python3 -m venv .venv
 
 Buka `http://localhost:3002`.
 
-Teks WhatsApp dan ringkasan dari database contoh:
+Teks WhatsApp dan menu bot dari database contoh:
 
 ```bash
 TMAT_DB=contoh/tmat.db .venv/bin/python wa_harian.py
 TMAT_DB=contoh/tmat.db .venv/bin/python wa_harian.py daftar
 TMAT_DB=contoh/tmat.db .venv/bin/python wa_harian.py THIP
 TMAT_DB=contoh/tmat.db .venv/bin/python wa_harian.py tidak-upload THIP
+TMAT_DB=contoh/tmat.db .venv/bin/python wa_menu.py menu
 TMAT_DB=contoh/tmat.db .venv/bin/python wa_menu.py ringkasan
+TMAT_DB=contoh/tmat.db .venv/bin/python wa_menu.py perlu-dicek
+TMAT_DB=contoh/tmat.db .venv/bin/python wa_menu.py pt
+TMAT_DB=contoh/tmat.db .venv/bin/python wa_menu.py pt THIP
+TMAT_DB=contoh/tmat.db .venv/bin/python wa_menu.py area
+TMAT_DB=contoh/tmat.db .venv/bin/python wa_menu.py zona
+TMAT_DB=contoh/tmat.db .venv/bin/python wa_menu.py cek "EBO 75"
+TMAT_DB=contoh/tmat.db .venv/bin/python wa_menu.py info
+TMAT_DB=contoh/tmat.db .venv/bin/python wa_menu.py jawab "THIP"
 ```
 
-Format pesan WhatsApp mengirim 1 bubble per PT. Di dalamnya, alat `Tidak kirim data` ditampilkan lebih dulu lalu `Baterai lemah`, dipisahkan garis solid (`──────────────────────`). Perintah `<kategori> <PT>` tetap dipertahankan untuk kompatibilitas mundur.
+Format pesan WhatsApp mengirim 1 bubble per PT. Kepala pesan memakai tanggal penuh EYD (`27 Desember 2026 pukul 01.37 WIB`), sedangkan baris rincian alat memakai format ringkas (`07/12/26 05.00 WIB`). Di dalamnya, alat `Tidak kirim data` ditampilkan lebih dulu lalu `Baterai lemah`, dipisahkan garis solid (`──────────────────────`). Status pengiriman dihitung dari pembacaan `tmat_cm IS NOT NULL` terakhir agar alat yang hanya mengirim telemetri kosong tetap terdeteksi `Tidak kirim` / `Tidak ada data`. Perintah `<kategori> <PT>` tetap dipertahankan untuk kompatibilitas mundur.
 
 ## Endpoint web dan JSON
 

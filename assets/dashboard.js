@@ -1003,15 +1003,46 @@
 
   // ---- 1. Kartu ringkasan --------------------------------------------------
 
+  function persenBulat(counts) {
+    var total = 0;
+    for (var i = 0; i < counts.length; i++) total += counts[i];
+    if (total <= 0) return counts.map(function () { return 0; });
+    var exact = [];
+    var floors = [];
+    var sumFloors = 0;
+    for (var j = 0; j < counts.length; j++) {
+      var val = (counts[j] * 100) / total;
+      var fl = Math.floor(val);
+      exact.push(val);
+      floors.push(fl);
+      sumFloors += fl;
+    }
+    var sisa = 100 - sumFloors;
+    if (sisa > 0) {
+      var idx = [];
+      for (var k = 0; k < counts.length; k++) idx.push(k);
+      idx.sort(function (a, b) {
+        var ra = exact[a] - floors[a];
+        var rb = exact[b] - floors[b];
+        if (rb !== ra) return rb - ra;
+        if (counts[b] !== counts[a]) return counts[b] - counts[a];
+        return a - b;
+      });
+      for (var m = 0; m < sisa; m++) floors[idx[m]] += 1;
+    }
+    return floors;
+  }
+
   function buildSegments(parts, total) {
     if (total <= 0) {
       return '<span class="sb-seg sb-muted" style="width:100%" title="Belum ada alat"></span>';
     }
+    var pcts = persenBulat(parts.map(function (p) { return p.count; }));
     var html = [];
-    parts.forEach(function (p) {
+    parts.forEach(function (p, i) {
       if (p.count <= 0) return;
       var pct = (p.count / total) * 100;
-      var pctLabel = Math.round(pct) + '%';
+      var pctLabel = pcts[i] + '%';
       var text = pct >= 12 ? esc(pctLabel) : '';
       html.push(
         '<span class="sb-seg ' + esc(p.cls) + '" style="width:' + pct.toFixed(2) + '%" ' +
@@ -1075,22 +1106,21 @@
     if (elMetricAktifRatio) elMetricAktifRatio.textContent = cAktif + '/' + total;
     if (elMetricHujan) elMetricHujan.textContent = String(cHujan);
 
-    // Perbarui angka/persen rincian di dalam kartu jika markup menyediakannya
+    // Perbarui angka/persen rincian di dalam kartu dengan pembulatan Hamilton (selalu 100%)
+    var statusPcts = persenBulat([cAktif, cLambat, cTidak, cKosongData]);
+    var zonaPcts = persenBulat([cIdeal, cKering, cDangkal, cZonaKosong]);
     var statusMap = {
-      'Aktif': cAktif,
-      'Terlambat': cLambat,
-      'Tidak kirim': cTidak,
-      'Tidak ada data': cKosongData
+      'Aktif': { count: cAktif, pct: statusPcts[0] },
+      'Terlambat': { count: cLambat, pct: statusPcts[1] },
+      'Tidak kirim': { count: cTidak, pct: statusPcts[2] },
+      'Tidak ada data': { count: cKosongData, pct: statusPcts[3] }
     };
     var zonaMap = {
-      'ideal': cIdeal,
-      'kering': cKering,
-      'dangkal': cDangkal,
-      'kosong': cZonaKosong
+      'ideal': { count: cIdeal, pct: zonaPcts[0] },
+      'kering': { count: cKering, pct: zonaPcts[1] },
+      'dangkal': { count: cDangkal, pct: zonaPcts[2] },
+      'kosong': { count: cZonaKosong, pct: zonaPcts[3] }
     };
-    function pctText(n) {
-      return total > 0 ? Math.round((n / total) * 100) + '%' : '0%';
-    }
     document.querySelectorAll('[data-quick-status]').forEach(function (el) {
       var st = el.dataset.quickStatus || '';
       var active = state.status === st && st !== '';
@@ -1098,8 +1128,8 @@
       el.setAttribute('aria-pressed', active ? 'true' : 'false');
       var cnt = el.querySelector('.dist-val');
       var pct = el.querySelector('.dist-pct');
-      if (cnt && Object.prototype.hasOwnProperty.call(statusMap, st)) cnt.textContent = String(statusMap[st]);
-      if (pct && Object.prototype.hasOwnProperty.call(statusMap, st)) pct.textContent = pctText(statusMap[st]);
+      if (cnt && Object.prototype.hasOwnProperty.call(statusMap, st)) cnt.textContent = String(statusMap[st].count);
+      if (pct && Object.prototype.hasOwnProperty.call(statusMap, st)) pct.textContent = statusMap[st].pct + '%';
     });
     document.querySelectorAll('[data-quick-zona]').forEach(function (el) {
       var z = el.dataset.quickZona || '';
@@ -1108,8 +1138,14 @@
       el.setAttribute('aria-pressed', active ? 'true' : 'false');
       var cnt = el.querySelector('.dist-val');
       var pct = el.querySelector('.dist-pct');
-      if (cnt && Object.prototype.hasOwnProperty.call(zonaMap, z)) cnt.textContent = String(zonaMap[z]);
-      if (pct && Object.prototype.hasOwnProperty.call(zonaMap, z)) pct.textContent = pctText(zonaMap[z]);
+      if (cnt && Object.prototype.hasOwnProperty.call(zonaMap, z)) cnt.textContent = String(zonaMap[z].count);
+      if (pct && Object.prototype.hasOwnProperty.call(zonaMap, z)) pct.textContent = zonaMap[z].pct + '%';
+    });
+    document.querySelectorAll('[data-dist-total]').forEach(function (el) {
+      var cnt = el.querySelector('.dist-val');
+      var pct = el.querySelector('.dist-pct');
+      if (cnt) cnt.textContent = String(total);
+      if (pct) pct.textContent = total > 0 ? '100%' : '0%';
     });
     document.querySelectorAll('[data-quick-masalah]').forEach(function (el) {
       el.classList.toggle('is-active', state.hanyaMasalah);
