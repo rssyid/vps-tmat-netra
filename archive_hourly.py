@@ -9,10 +9,12 @@ telat naik di Netra tanpa data dobel.
 from __future__ import annotations
 
 import argparse
+import fcntl
 import json
 import logging
 import os
 import sqlite3
+import subprocess
 import sys
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -63,6 +65,7 @@ CREATE TABLE IF NOT EXISTS reading (
     PRIMARY KEY (imei, hour_iso)
 );
 CREATE INDEX IF NOT EXISTS reading_hour ON reading (hour_iso);
+CREATE INDEX IF NOT EXISTS reading_imei_tmat ON reading (imei, hour_iso) WHERE tmat_cm IS NOT NULL;
 CREATE TABLE IF NOT EXISTS run (
     run_at        TEXT PRIMARY KEY,
     window_from   TEXT NOT NULL,
@@ -87,6 +90,11 @@ class BackfillTarget:
     start_dt: datetime
     end_dt: datetime
     reason: str  # "pulih", "baru_kirim", "lubang_internal", "paksa"
+    segments: tuple[tuple[datetime, datetime], ...] = ()
+
+    @property
+    def effective_segments(self) -> tuple[tuple[datetime, datetime], ...]:
+        return self.segments if self.segments else ((self.start_dt, self.end_dt),)
 
 
 def _to_utc(dt: datetime) -> datetime:
@@ -104,6 +112,57 @@ def _parse_iso(iso_str: str) -> datetime:
     if text.endswith("Z"):
         text = text[:-1] + "+00:00"
     return _to_utc(datetime.fromisoformat(text))
+
+
+def _parse_int_env(name: str, default: int, minimum: int = 0) -> int:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        val = int(raw.strip())
+    except ValueError:
+        return default
+    return max(minimum, val)
+
+
+def _parse_backoff(
+    raw: str | None, default: tuple[int, ...] = (15, 30, 60)
+) -> tuple[int, ...]:
+    if raw is None or not raw.strip():
+        return default
+    values: list[int] = []
+    for part in raw.split(","):
+        text = part.strip()
+        if not text:
+            continue
+        try:
+            num_val = int(text)
+        except ValueError:
+            return default
+        if num_val < 0:
+            return default
+        values.append(num_val)
+    return tuple(values) if values else default
+
+
+def kirim_alert_gagal(pesan: str) -> None:
+    """Kirim peringatan kegagalan ke Telegram jika ARCHIVE_ALERT_TELEGRAM=1."""
+    if os.getenv("ARCHIVE_ALERT_TELEGRAM", "0").strip() != "1":
+        return
+    hermes = os.getenv("HERMES_BIN", str(Path.home() / ".local" / "bin" / "hermes"))
+    waktu = datetime.now(WIB).strftime("%d/%m/%Y %H.%M WIB")
+    teks = f"Gagal menjalankan arsip TMAT pukul {waktu}.\n{pesan}\n"
+    try:
+        subprocess.run(
+            [hermes, "send", "--to", "telegram"],
+            input=teks,
+            text=True,
+            capture_output=True,
+            timeout=20,
+            check=False,
+        )
+    except Exception as exc:
+        logger.warning("Notifikasi Telegram gagal dikirim: %s", exc)
 
 
 def hour_iso(ts_ms: int) -> str:
@@ -124,6 +183,9 @@ KOLOM_TAMBAHAN = {
 def connect(path: Path) -> sqlite3.Connection:
     path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(path, timeout=30)
+    conn.execute("PRAGMA busy_timeout=30000")
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
     conn.executescript(SCHEMA)
     # Arsip lama belum punya kolom baterai dan sinyal.
     ada = {r[1] for r in conn.execute("PRAGMA table_info(reading)")}
@@ -136,9 +198,50 @@ def connect(path: Path) -> sqlite3.Connection:
 
 def snapshot_last_hours(conn: sqlite3.Connection) -> dict[str, str]:
     rows = conn.execute(
-        "SELECT imei, MAX(hour_iso) FROM reading GROUP BY imei"
+        "SELECT imei, MAX(hour_iso) FROM reading WHERE tmat_cm IS NOT NULL GROUP BY imei"
     ).fetchall()
     return {imei: last_iso for imei, last_iso in rows if last_iso is not None}
+
+
+def find_internal_holes(
+    hours_sorted: list[datetime], max_merge_gap_hours: int = 2
+) -> list[tuple[datetime, datetime]]:
+    if len(hours_sorted) < 2:
+        return []
+    ordered = sorted({_to_utc(h) for h in hours_sorted})
+    one_hour = timedelta(hours=1)
+    merge_gap = timedelta(hours=max(0, max_merge_gap_hours))
+    raw_holes: list[tuple[datetime, datetime]] = []
+    for prev_dt, curr_dt in zip(ordered, ordered[1:]):
+        if curr_dt - prev_dt > one_hour:
+            raw_holes.append((prev_dt + one_hour, curr_dt))
+    if not raw_holes:
+        return []
+    merged: list[tuple[datetime, datetime]] = [raw_holes[0]]
+    for start_dt, end_dt in raw_holes[1:]:
+        prev_start, prev_end = merged[-1]
+        if start_dt - prev_end <= merge_gap:
+            merged[-1] = (prev_start, max(prev_end, end_dt))
+        else:
+            merged.append((start_dt, end_dt))
+    return merged
+
+
+def _merge_intervals(
+    intervals: list[tuple[datetime, datetime]], max_merge_gap_hours: int = 2
+) -> tuple[tuple[datetime, datetime], ...]:
+    bersih = sorted((_to_utc(s), _to_utc(e)) for s, e in intervals if s < e)
+    if not bersih:
+        return ()
+    merge_gap = timedelta(hours=max(0, max_merge_gap_hours))
+    merged: list[tuple[datetime, datetime]] = [bersih[0]]
+    for start_dt, end_dt in bersih[1:]:
+        prev_start, prev_end = merged[-1]
+        if start_dt - prev_end <= merge_gap:
+            merged[-1] = (prev_start, max(prev_end, end_dt))
+        else:
+            merged.append((start_dt, end_dt))
+    return tuple(merged)
 
 
 def find_internal_hole(hours_sorted: list[datetime]) -> tuple[datetime, datetime] | None:
@@ -221,33 +324,32 @@ def detect_backfill_targets(
 
         hour_rows = conn.execute(
             """SELECT hour_iso FROM reading
-               WHERE imei = ? AND hour_iso >= ? AND hour_iso < ?
+               WHERE imei = ? AND hour_iso >= ? AND hour_iso < ? AND tmat_cm IS NOT NULL
                ORDER BY hour_iso""",
             (imei, cutoff_iso, win_to_iso),
         ).fetchall()
-        hole = find_internal_hole([_parse_iso(r[0]) for r in hour_rows])
+        holes = find_internal_holes([_parse_iso(r[0]) for r in hour_rows])
 
         if tail_start is not None and tail_end is not None and reason is not None:
-            start_dt = tail_start
-            end_dt = tail_end
-            if hole is not None:
-                start_dt = min(start_dt, hole[0])
-                end_dt = max(end_dt, hole[1])
-            if start_dt < end_dt:
+            combined = _merge_intervals([(tail_start, tail_end), *holes])
+            if combined:
                 targets.append(
                     BackfillTarget(
                         imei=imei,
-                        start_dt=start_dt,
-                        end_dt=end_dt,
+                        start_dt=combined[0][0],
+                        end_dt=combined[-1][1],
                         reason=reason,
+                        segments=combined,
                     )
                 )
             continue
 
-        if hole is None:
+        if not holes:
             continue
 
-        hole_from, hole_to = hole
+        hole_from = holes[0][0]
+        hole_to = holes[-1][1]
+        hole_segments = tuple(holes)
         if not is_active:
             targets.append(
                 BackfillTarget(
@@ -255,6 +357,7 @@ def detect_backfill_targets(
                     start_dt=hole_from,
                     end_dt=hole_to,
                     reason="paksa",
+                    segments=hole_segments,
                 )
             )
             continue
@@ -266,6 +369,7 @@ def detect_backfill_targets(
                     start_dt=hole_from,
                     end_dt=hole_to,
                     reason="lubang_internal",
+                    segments=hole_segments,
                 )
             )
             continue
@@ -293,6 +397,7 @@ def detect_backfill_targets(
                     start_dt=hole_from,
                     end_dt=hole_to,
                     reason="lubang_internal",
+                    segments=hole_segments,
                 )
             )
 
@@ -323,10 +428,24 @@ def store_points(conn: sqlite3.Connection, points, now_iso: str) -> int:
     if not rows:
         return 0
     conn.executemany(
-        """INSERT OR REPLACE INTO reading
+        """INSERT INTO reading
            (imei, hour_iso, tmat_cm, rain_mm, soil_pct, lat, lon, sat,
             batt_v, batt_soc, batt_cur, batt_temp, rtt_ms, uplink_mode, collected_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(imei, hour_iso) DO UPDATE SET
+               tmat_cm = COALESCE(excluded.tmat_cm, reading.tmat_cm),
+               rain_mm = COALESCE(excluded.rain_mm, reading.rain_mm),
+               soil_pct = COALESCE(excluded.soil_pct, reading.soil_pct),
+               lat = COALESCE(excluded.lat, reading.lat),
+               lon = COALESCE(excluded.lon, reading.lon),
+               sat = COALESCE(excluded.sat, reading.sat),
+               batt_v = COALESCE(excluded.batt_v, reading.batt_v),
+               batt_soc = COALESCE(excluded.batt_soc, reading.batt_soc),
+               batt_cur = COALESCE(excluded.batt_cur, reading.batt_cur),
+               batt_temp = COALESCE(excluded.batt_temp, reading.batt_temp),
+               rtt_ms = COALESCE(excluded.rtt_ms, reading.rtt_ms),
+               uplink_mode = COALESCE(excluded.uplink_mode, reading.uplink_mode),
+               collected_at = excluded.collected_at""",
         rows,
     )
     return len(rows)
@@ -379,6 +498,11 @@ def store(conn: sqlite3.Connection, fetch, now_iso: str) -> int:
 def record_run(
     conn: sqlite3.Connection, fetch, now_iso: str, status: str, count: int
 ) -> None:
+    ringkas = {
+        "stations": len(fetch.stations),
+        "points": len(fetch.points),
+        "raw_keys": len(fetch.raw) if isinstance(fetch.raw, dict) else 0,
+    }
     conn.execute(
         """INSERT OR REPLACE INTO run
            (run_at, window_from, window_to, status, reading_count, payload_json)
@@ -389,9 +513,22 @@ def record_run(
             hour_iso(int(fetch.window_to.timestamp() * 1000)),
             status,
             count,
-            json.dumps(fetch.raw, separators=(",", ":")),
+            json.dumps(ringkas, separators=(",", ":")),
         ),
     )
+
+
+def prune_old_run_payloads(
+    conn: sqlite3.Connection, now_dt: datetime, keep_days: int = 7
+) -> int:
+    """Pangkas payload_json lama yang besar (>512 byte) agar ukuran SQLite tetap ramping."""
+    cutoff_iso = _fmt_iso(_to_utc(now_dt) - timedelta(days=keep_days))
+    cur = conn.execute(
+        """UPDATE run SET payload_json = NULL
+           WHERE payload_json IS NOT NULL AND length(payload_json) > 512 AND run_at < ?""",
+        (cutoff_iso,),
+    )
+    return cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
 
 
 def build_client() -> NetraClient:
@@ -401,12 +538,17 @@ def build_client() -> NetraClient:
         dashboard_uid=os.getenv("NETRA_DASHBOARD_UID", "tmat-kpn-multi"),
         username=os.getenv("NETRA_USERNAME", ""),
         password=os.getenv("NETRA_PASSWORD", ""),
-        max_retries=int(os.getenv("MAX_RETRIES", "3")),
-        retry_backoff=(15, 30, 60),
+        max_retries=_parse_int_env("MAX_RETRIES", 3, minimum=1),
+        retry_backoff=_parse_backoff(os.getenv("RETRY_BACKOFF_SECONDS"), (15, 30, 60)),
     )
 
 
 def main() -> int:
+    logging.basicConfig(
+        level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s"
+    )
+    load_dotenv(ROOT / ".env")
+
     parser = argparse.ArgumentParser(description="Arsip TMAT per jam ke SQLite")
     parser.add_argument(
         "--hours", type=int, default=3, help="jendela mundur dalam jam (default 3)"
@@ -415,7 +557,7 @@ def main() -> int:
     parser.add_argument(
         "--backfill-days",
         type=int,
-        default=int(os.getenv("ARCHIVE_BACKFILL_MAX_DAYS", str(DEFAULT_BACKFILL_DAYS))),
+        default=_parse_int_env("ARCHIVE_BACKFILL_MAX_DAYS", DEFAULT_BACKFILL_DAYS, minimum=0),
         help="batas mundur backfill otomatis dalam hari (0 untuk menonaktifkan)",
     )
     parser.add_argument(
@@ -429,23 +571,38 @@ def main() -> int:
         default=10,
         help="jumlah maksimal query backfill per batch (default 10)",
     )
+    parser.add_argument(
+        "--no-lock",
+        action="store_true",
+        help="lewati penguncian proses flock",
+    )
     args = parser.parse_args()
 
-    logging.basicConfig(
-        level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s"
-    )
-    load_dotenv(ROOT / ".env")
-
     if not os.getenv("NETRA_USERNAME") or not os.getenv("NETRA_PASSWORD"):
-        logger.error("NETRA_USERNAME / NETRA_PASSWORD kosong di %s", ROOT / ".env")
+        pesan = f"NETRA_USERNAME / NETRA_PASSWORD kosong di {ROOT / '.env'}"
+        logger.error("%s", pesan)
+        kirim_alert_gagal(pesan)
         return 2
+
+    lock_fp = None
+    if not args.no_lock and str(args.db) != ":memory:":
+        args.db.parent.mkdir(parents=True, exist_ok=True)
+        lock_path = Path(f"{args.db}.lock")
+        lock_fp = lock_path.open("w")
+        try:
+            fcntl.flock(lock_fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            logger.warning("Proses arsip lain masih berjalan (%s), melewati.", lock_path)
+            lock_fp.close()
+            return 0
 
     now_wib = datetime.now(WIB)
     now_iso = _fmt_iso(now_wib)
 
     client = build_client()
-    conn = connect(args.db)
+    conn = None
     try:
+        conn = connect(args.db)
         prev_last_hours = snapshot_last_hours(conn)
         context = client.open_hourly_context()
         fetch = client.fetch_hourly_series(
@@ -464,7 +621,10 @@ def main() -> int:
         # A renamed InfluxDB field still answers HTTP 200 with all-NULL metrics.
         status = "ok" if filled else "kosong"
         record_run(conn, fetch, now_iso, status, count)
+        pruned = prune_old_run_payloads(conn, now_wib)
         conn.commit()
+        if pruned:
+            logger.info("Memangkas %d payload_json lama pada tabel run", pruned)
 
         logger.info(
             "Jendela %s sampai %s: %d baris, %d berisi TMAT, %d stasiun",
@@ -476,7 +636,7 @@ def main() -> int:
         )
 
         if args.backfill_days > 0:
-            active_now_imeis = {p.imei for p in fetch.points}
+            active_now_imeis = {p.imei for p in fetch.points if p.tmat_cm is not None}
             targets = detect_backfill_targets(
                 conn=conn,
                 imeis=[st.imei for st in fetch.stations],
@@ -489,17 +649,26 @@ def main() -> int:
                 now_dt=now_wib,
             )
             if targets:
+                ranges = [
+                    (t.imei, seg_s, seg_e)
+                    for t in targets
+                    for seg_s, seg_e in t.effective_segments
+                ]
+                failed_imeis: set[str] = set()
                 bf_points, bf_errors = client.fetch_hourly_ranges(
                     context,
-                    [(t.imei, t.start_dt, t.end_dt) for t in targets],
+                    ranges,
                     chunk_size=args.backfill_chunk_stations,
                     max_span_days=7,
+                    failed_imeis=failed_imeis,
                 )
                 added_total = store_points(conn, bf_points, now_iso)
                 added_by_imei: dict[str, int] = {}
                 for p in bf_points:
                     added_by_imei[p.imei] = added_by_imei.get(p.imei, 0) + 1
                 for target in targets:
+                    if target.imei in failed_imeis:
+                        continue
                     update_backfill_state(
                         conn, target, now_iso, added_by_imei.get(target.imei, 0)
                     )
@@ -507,18 +676,27 @@ def main() -> int:
                 for err in bf_errors:
                     logger.warning("Backfill parsial gagal: %s", err)
                 logger.info(
-                    "Backfill: %d stasiun dicek, %d baris ditambahkan",
+                    "Backfill: %d stasiun dicek, %d segmen, %d baris ditambahkan, %d stasiun gagal",
                     len(targets),
+                    len(ranges),
                     added_total,
+                    len(failed_imeis),
                 )
 
         if not filled:
-            logger.error(
-                "Semua TMAT kosong. Cek nama field InfluxDB atau panel dashboard."
-            )
+            pesan = "Semua TMAT kosong. Cek nama field InfluxDB atau panel dashboard."
+            logger.error("%s", pesan)
+            kirim_alert_gagal(pesan)
             return 3
+    except Exception as exc:
+        logger.exception("Pengarsipan gagal: %s", exc)
+        kirim_alert_gagal(f"Kesalahan tak terduga: {exc}")
+        return 1
     finally:
-        conn.close()
+        if conn is not None:
+            conn.close()
+        if lock_fp is not None:
+            lock_fp.close()
 
     return 0
 

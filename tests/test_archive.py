@@ -525,6 +525,163 @@ class NetraClientRangesTest(unittest.TestCase):
         self.assertEqual(points[0].tmat_cm, -15.0)
 
 
+class PaketABCArchiveTest(unittest.TestCase):
+    def test_parse_backoff_and_uplink_rtt_ms(self):
+        from archive_hourly import _parse_backoff, _parse_int_env
+
+        self.assertEqual(_parse_backoff("5, 10, 20"), (5, 10, 20))
+        self.assertEqual(_parse_backoff(""), (15, 30, 60))
+        self.assertEqual(_parse_backoff("abc"), (15, 30, 60))
+        self.assertEqual(_parse_backoff("-5,10"), (15, 30, 60))
+        with patch.dict("os.environ", {"MAX_RETRIES": "5"}):
+            self.assertEqual(_parse_int_env("MAX_RETRIES", 3, minimum=1), 5)
+        with patch.dict("os.environ", {"MAX_RETRIES": "0"}):
+            self.assertEqual(_parse_int_env("MAX_RETRIES", 3, minimum=1), 1)
+
+        p_sl = HourlyPoint("1", T0, rtt_gsm=250.0, rtt_sl=45.0, uplink_mode="starlink")
+        self.assertEqual(p_sl.rtt_ms, 45.0)
+        p_gsm = HourlyPoint("1", T0, rtt_gsm=120.0, rtt_sl=45.0, uplink_mode="gsm")
+        self.assertEqual(p_gsm.rtt_ms, 120.0)
+        p_fb = HourlyPoint("1", T0, rtt_gsm=None, rtt_sl=45.0, uplink_mode="gsm")
+        self.assertEqual(p_fb.rtt_ms, 45.0)
+        p_fb2 = HourlyPoint("1", T0, rtt_gsm=120.0, rtt_sl=None, uplink_mode="starlink")
+        self.assertEqual(p_fb2.rtt_ms, 120.0)
+
+    def test_snapshot_and_backfill_ignore_null_tmat_and_split_distant_holes(self):
+        from archive_hourly import find_internal_holes
+
+        conn = sqlite3.connect(":memory:")
+        conn.executescript(SCHEMA)
+        try:
+            win_to = datetime(2026, 12, 26, 12, 0, tzinfo=timezone.utc)
+            win_from = win_to - timedelta(hours=3)
+            # Last valid TMAT 5 days ago, plus telemetry-only rows yesterday
+            t_valid = win_from - timedelta(days=5)
+            _insert_reading(conn, "A", t_valid, tmat=-20.0)
+            t_null = (win_from - timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            conn.execute(
+                "INSERT INTO reading (imei, hour_iso, tmat_cm, batt_soc, collected_at) VALUES (?,?,?,?,?)",
+                ("A", t_null, None, 70.0, t_null),
+            )
+            prev = snapshot_last_hours(conn)
+            self.assertEqual(prev["A"], _insert_iso(t_valid))
+
+            _insert_reading(conn, "A", win_from, tmat=-21.0)
+            targets = detect_backfill_targets(
+                conn, ["A"], prev, {"A"}, win_from, win_to, max_days=14, now_dt=win_to
+            )
+            self.assertEqual(len(targets), 1)
+            self.assertEqual(targets[0].reason, "pulih")
+            self.assertEqual(targets[0].start_dt, t_valid + timedelta(hours=1))
+
+            # Distant holes stay separate; adjacent gaps merge
+            base = datetime(2026, 12, 10, 0, 0, tzinfo=timezone.utc)
+            hours = [
+                base,
+                base + timedelta(hours=2),  # hole 1: [01, 02)
+                base + timedelta(hours=4),  # hole 2: [03, 04) -> merged with hole 1 (gap 1h <= 2h)
+                *[base + timedelta(hours=h) for h in range(5, 30)],
+                base + timedelta(hours=33),  # distant hole: [30, 33)
+            ]
+            holes = find_internal_holes(hours, max_merge_gap_hours=2)
+            self.assertEqual(
+                holes,
+                [
+                    (base + timedelta(hours=1), base + timedelta(hours=4)),
+                    (base + timedelta(hours=30), base + timedelta(hours=33)),
+                ],
+            )
+        finally:
+            conn.close()
+
+    def test_store_points_coalesce_preserves_existing_non_null(self):
+        conn = sqlite3.connect(":memory:")
+        conn.executescript(SCHEMA)
+        try:
+            store_points(
+                conn,
+                [HourlyPoint("1", T0, tmat_cm=-30.0, rain_mm=2.5, batt_soc=80.0)],
+                "2026-12-26T01:00:00Z",
+            )
+            # Partial telemetry update with tmat_cm=None must NOT erase -30.0
+            store_points(
+                conn,
+                [HourlyPoint("1", T0, tmat_cm=None, rain_mm=None, batt_soc=75.0)],
+                "2026-12-26T02:00:00Z",
+            )
+            row = conn.execute(
+                "SELECT tmat_cm, rain_mm, batt_soc, collected_at FROM reading WHERE imei='1'"
+            ).fetchone()
+            self.assertEqual(row, (-30.0, 2.5, 75.0, "2026-12-26T02:00:00Z"))
+        finally:
+            conn.close()
+
+    def test_fetch_hourly_ranges_populates_failed_imeis(self):
+        client = NetraClient("https://example.test", "1", "uid", "u", "p", max_retries=1, retry_backoff=(0,))
+        ctx = HourlyContext(
+            session=MagicMock(),
+            stations=[StationMeta("S1", "111", "R", "C", "C - Full")],
+            datasource={"type": "influxdb", "uid": "ds1"},
+            measurement="new_nsense_2_db",
+        )
+        start_dt = datetime(2026, 12, 25, 0, 0, tzinfo=timezone.utc)
+        end_dt = datetime(2026, 12, 26, 0, 0, tzinfo=timezone.utc)
+        failed: set[str] = set()
+        with patch.object(client, "_query_batch", side_effect=RuntimeError("boom")):
+            pts, errs = client.fetch_hourly_ranges(
+                ctx, [("111", start_dt, end_dt)], failed_imeis=failed
+            )
+        self.assertEqual(pts, [])
+        self.assertEqual(len(errs), 1)
+        self.assertEqual(failed, {"111"})
+        self.assertEqual(client.last_failed_imeis, {"111"})
+
+    def test_connect_enables_wal_partial_index_and_prunes_old_payloads(self):
+        from archive_hourly import prune_old_run_payloads
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "wal.db"
+            conn = connect(db_path)
+            try:
+                mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
+                self.assertEqual(mode.lower(), "wal")
+                indexes = {
+                    r[0]
+                    for r in conn.execute(
+                        "SELECT name FROM sqlite_master WHERE type='index'"
+                    ).fetchall()
+                }
+                self.assertIn("reading_imei_tmat", indexes)
+
+                big_json = "{" + '"x":' + '"a"' * 200 + "}"
+                conn.execute(
+                    "INSERT INTO run VALUES (?,?,?,?,?,?)",
+                    ("2026-12-01T00:00:00Z", "2026-11-30T21:00:00Z", "2026-12-01T00:00:00Z", "ok", 1, big_json),
+                )
+                conn.execute(
+                    "INSERT INTO run VALUES (?,?,?,?,?,?)",
+                    ("2026-12-25T00:00:00Z", "2026-12-24T21:00:00Z", "2026-12-25T00:00:00Z", "ok", 1, big_json),
+                )
+                conn.execute(
+                    "INSERT INTO run VALUES (?,?,?,?,?,?)",
+                    ("2026-12-02T00:00:00Z", "2026-12-01T21:00:00Z", "2026-12-02T00:00:00Z", "ok", 1, '{"stations":57}'),
+                )
+                pruned = prune_old_run_payloads(
+                    conn, datetime(2026, 12, 26, 0, 0, tzinfo=timezone.utc), keep_days=7
+                )
+                self.assertEqual(pruned, 1)
+                rows = dict(conn.execute("SELECT run_at, payload_json FROM run").fetchall())
+                self.assertIsNone(rows["2026-12-01T00:00:00Z"])
+                self.assertEqual(rows["2026-12-25T00:00:00Z"], big_json)
+                self.assertEqual(rows["2026-12-02T00:00:00Z"], '{"stations":57}')
+            finally:
+                conn.close()
+
+
+def _insert_iso(dt_utc: datetime) -> str:
+    return dt_utc.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 if __name__ == "__main__":
     unittest.main()
 

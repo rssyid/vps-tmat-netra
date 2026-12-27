@@ -136,6 +136,13 @@ def muat_aturan(env: Mapping[str, str] | None = None) -> AturanAmbang:
     )
 
 
+def baca_batas_basi(env: Mapping[str, str] | None = None) -> float:
+    """Baca batas umur pengarsipan (jam) dari ARCHIVE_STALE_MAX_HOURS (default 2,5)."""
+    sumber = env if env is not None else os.environ
+    nilai = _baca_float(sumber, "ARCHIVE_STALE_MAX_HOURS", 2.5)
+    return nilai if nilai > 0 else 2.5
+
+
 def num(value: float | None, decimals: int = 1) -> str:
     """Format angka dengan koma desimal, atau tanda pisah untuk None."""
     if value is None:
@@ -412,6 +419,7 @@ def open_db(path: Path) -> sqlite3.Connection:
     """Buka database arsip SQLite dalam mode baca-saja."""
     uri = f"{Path(path).resolve().as_uri()}?mode=ro"
     conn = sqlite3.connect(uri, uri=True, timeout=10)
+    conn.execute("PRAGMA busy_timeout=10000")
     conn.row_factory = sqlite3.Row
     return conn
 
@@ -652,7 +660,7 @@ def daftar_paket_wa(
     pt: str = "",
     aturan: AturanAmbang | None = None,
 ) -> dict[str, Any]:
-    """Bangun paket teks WhatsApp gabungan dan per-PT untuk web dan CLI."""
+    """Bangun paket teks WhatsApp gabungan, per-area, dan per-PT untuk web dan CLI."""
     a = aturan if aturan is not None else muat_aturan()
     stasiun_terfilter = [
         s
@@ -666,8 +674,12 @@ def daftar_paket_wa(
     ]
     total = len(stasiun_terfilter)
     per_pt_daftar: dict[str, list[dict[str, Any]]] = {}
+    per_area_daftar: dict[str, list[dict[str, Any]]] = {}
     for d in daftar_terfilter:
         per_pt_daftar.setdefault(d["s"]["pt"], []).append(d)
+        reg = d["s"]["region"] or ""
+        if reg:
+            per_area_daftar.setdefault(reg, []).append(d)
     per_pt: list[dict[str, Any]] = []
     for nama_pt in sorted(per_pt_daftar):
         total_pt = sum(1 for s in stasiun_terfilter if s["pt"] == nama_pt)
@@ -691,6 +703,31 @@ def daftar_paket_wa(
                 "baterai": baterai_pt,
             }
         )
+    per_area: list[dict[str, Any]] = []
+    for nama_area in sorted(per_area_daftar):
+        total_area = sum(1 for s in stasiun_terfilter if s["region"] == nama_area)
+        item_area = per_area_daftar[nama_area]
+        semua_area = teks_whatsapp(
+            item_area, total_area, nama_area, "", sekarang, "semua", a
+        )
+        tidak_upload_area = teks_whatsapp(
+            item_area, total_area, nama_area, "", sekarang, "tidak-upload", a
+        )
+        baterai_area = teks_whatsapp(
+            item_area, total_area, nama_area, "", sekarang, "baterai", a
+        )
+        if not (semua_area or tidak_upload_area or baterai_area):
+            continue
+        per_area.append(
+            {
+                "area": nama_area,
+                "total": total_area,
+                "jumlah_perlu": len(item_area),
+                "semua": semua_area,
+                "tidak_upload": tidak_upload_area,
+                "baterai": baterai_area,
+            }
+        )
     return {
         "semua": teks_whatsapp(daftar_terfilter, total, area, pt, sekarang, "semua", a),
         "tidak_upload": teks_whatsapp(
@@ -700,6 +737,70 @@ def daftar_paket_wa(
             daftar_terfilter, total, area, pt, sekarang, "baterai", a
         ),
         "per_pt": per_pt,
+        "per_area": per_area,
+    }
+
+
+def status_kesegaran_arsip(
+    conn: sqlite3.Connection,
+    sekarang: datetime,
+    maks_umur_jam: float = 2.5,
+) -> dict[str, Any]:
+    """Periksa apakah pengarsipan terakhir berhasil dan belum melewati batas umur."""
+    run = conn.execute(
+        "SELECT run_at, status, reading_count FROM run ORDER BY run_at DESC LIMIT 1"
+    ).fetchone()
+    latest_row = conn.execute(
+        "SELECT MAX(hour_iso) AS h FROM reading WHERE tmat_cm IS NOT NULL"
+    ).fetchone()
+    latest_tmat_hour = latest_row["h"] if latest_row and latest_row["h"] else None
+    run_age_hours: float | None = None
+    data_age_hours: float | None = None
+    sekarang_utc = (
+        sekarang.replace(tzinfo=timezone.utc)
+        if sekarang.tzinfo is None
+        else sekarang.astimezone(timezone.utc)
+    )
+    if run and run["run_at"]:
+        run_age_hours = max(
+            0.0, (sekarang_utc - parse_hour(run["run_at"])).total_seconds() / 3600.0
+        )
+    if latest_tmat_hour:
+        data_age_hours = max(
+            0.0, (sekarang_utc - parse_hour(latest_tmat_hour)).total_seconds() / 3600.0
+        )
+
+    if run:
+        run_status_str = str(run["status"] or "").strip()
+        if run_status_str.lower() != "ok":
+            segar = False
+            alasan = (
+                f"Pengarsipan terakhir tidak berhasil (status: {run_status_str}) "
+                f"pada {waktu_ringkas(run['run_at'])}."
+            )
+        elif run_age_hours is not None and run_age_hours > maks_umur_jam:
+            segar = False
+            alasan = (
+                f"Pengarsipan terakhir sudah {durasi(run_age_hours)} lalu "
+                f"({waktu_ringkas(run['run_at'])}, batas {num(maks_umur_jam)} jam)."
+            )
+        else:
+            segar = True
+            alasan = ""
+    else:
+        segar = False
+        alasan = "Belum ada riwayat pengarsipan di tabel run."
+
+    return {
+        "segar": segar,
+        "alasan": alasan,
+        "maks_umur_jam": float(maks_umur_jam),
+        "run_at": run["run_at"] if run else None,
+        "run_status": run["status"] if run else None,
+        "run_reading_count": int(run["reading_count"]) if run else 0,
+        "run_age_hours": round(run_age_hours, 2) if run_age_hours is not None else None,
+        "latest_tmat_hour": latest_tmat_hour,
+        "data_age_hours": round(data_age_hours, 2) if data_age_hours is not None else None,
     }
 
 
@@ -1142,12 +1243,14 @@ def teks_zona(
     if kering:
         baris += ["", PEMISAH_WA, f"🏜️ *Kering ({len(kering)} alat)*", ""]
         for i, s in enumerate(kering, 1):
+            st_lbl = status_pengiriman(s["terakhir"], sekarang, a)[0]
             lokasi = " · ".join(
                 x
                 for x in (
                     "" if pt else s["pt"],
                     "" if area else s["region"],
                     waktu_ringkas(s["terakhir"]) if s["terakhir"] else "",
+                    st_lbl if st_lbl != "Aktif" else "",
                 )
                 if x
             )
@@ -1160,12 +1263,14 @@ def teks_zona(
     if dangkal:
         baris += ["", PEMISAH_WA, f"🌊 *Sangat dangkal ({len(dangkal)} alat)*", ""]
         for i, s in enumerate(dangkal, 1):
+            st_lbl = status_pengiriman(s["terakhir"], sekarang, a)[0]
             lokasi = " · ".join(
                 x
                 for x in (
                     "" if pt else s["pt"],
                     "" if area else s["region"],
                     waktu_ringkas(s["terakhir"]) if s["terakhir"] else "",
+                    st_lbl if st_lbl != "Aktif" else "",
                 )
                 if x
             )

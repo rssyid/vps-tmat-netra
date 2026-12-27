@@ -10,6 +10,8 @@ import argparse
 import gzip
 import html
 import json
+import os
+import re
 import sqlite3
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -25,6 +27,7 @@ from aturan import (
     PEMISAH_WA,
     WIB,
     AturanAmbang,
+    baca_batas_basi,
     daftar_paket_wa,
     daftar_perlu_dicek,
     durasi,
@@ -47,6 +50,7 @@ from aturan import (
     persen_bulat,
     sejak_masalah,
     status_baterai,
+    status_kesegaran_arsip,
     status_pengiriman,
     status_sinyal,
     teks_info,
@@ -113,11 +117,21 @@ __all__ = [
 ROOT = Path(__file__).resolve().parent
 DEFAULT_DB = ROOT / "data" / "tmat.db"
 ASET = ROOT / "assets"
+_ASET_CACHE: dict[tuple[str, int, bool], bytes] = {}
+_COMPRESSIBLE_EXTS = {".css", ".js", ".svg", ".json"}
 NETRA_SINGLE = (
     "https://datalab.netra360.id/d/tmat-kpn-single/tmat-single-view"
     "?orgId=19&var-station="
 )
 AREA = ["Kalbar", "Riau"]
+
+
+def _netra_single_base() -> str:
+    base = (os.getenv("NETRA_BASE_URL", "https://datalab.netra360.id") or "").strip().rstrip("/")
+    if not base:
+        base = "https://datalab.netra360.id"
+    org_id = (os.getenv("NETRA_ORG_ID", "19") or "19").strip()
+    return f"{base}/d/tmat-kpn-single/tmat-single-view?orgId={quote(org_id)}&var-station="
 
 ANTI_FOUC_HEAD = (
     "<script>(function(){try{"
@@ -401,9 +415,9 @@ def build_matriks_payload(
         for r in conn.execute(
             """SELECT imei, hour_iso, tmat_cm, rain_mm, soil_pct, batt_soc, rtt_ms
                FROM reading
-               WHERE hour_iso >= ?
+               WHERE hour_iso >= ? AND hour_iso <= ?
                ORDER BY hour_iso""",
-            (jam[0],),
+            (jam[0], jam[-1]),
         ):
             imei = r["imei"]
             tmat_v = r["tmat_cm"]
@@ -449,7 +463,7 @@ def build_matriks_payload(
                 "estate": s["estate"] or "",
                 "block": s["block"] or "",
                 "uplink": (s["uplink_mode"] or ""),
-                "netra_url": f"{NETRA_SINGLE}{imei}",
+                "netra_url": f"{_netra_single_base()}{imei}",
                 "terakhir": s["terakhir"],
                 "terakhir_jam": label_jam(s["terakhir"]) if s["terakhir"] else "",
                 "terakhir_label": label_lengkap(s["terakhir"]) if s["terakhir"] else "",
@@ -479,12 +493,14 @@ def build_matriks_payload(
     area_list = _daftar_area(stasiun)
     pt_list = sorted({s["pt"] for s in stasiun if s["pt"]})
     paket_wa = daftar_paket_wa(stasiun, daftar_perlu_raw, sekarang, "", "", a)
+    kesegaran = status_kesegaran_arsip(conn, sekarang, baca_batas_basi())
 
     return {
         "generated_at": iso_utc(sekarang),
         "generated_label": label_waktu(sekarang),
         "latest_hour": jam[-1] if jam else None,
         "latest_label": label_lengkap(jam[-1]) if jam else "",
+        "kesegaran": kesegaran,
         "aturan": a.ke_dict(),
         "jam": jam,
         "jam_labels": jam_labels,
@@ -493,6 +509,28 @@ def build_matriks_payload(
         "stations": stations_json,
         "paket_wa": paket_wa,
     }
+
+
+def _sidebar_counts_from_payload(
+    payload: dict[str, Any],
+) -> tuple[list[dict[str, Any]], dict[str, int], dict[str, int], dict[str, int], int]:
+    stations = payload.get("stations") or []
+    area_cnt: dict[str, int] = {}
+    pt_cnt: dict[str, int] = {}
+    pt_masalah: dict[str, int] = {}
+    total_masalah = 0
+    for s in stations:
+        reg = s.get("region") or ""
+        if reg:
+            area_cnt[reg] = area_cnt.get(reg, 0) + 1
+        pt_n = s.get("pt") or ""
+        if pt_n:
+            pt_cnt[pt_n] = pt_cnt.get(pt_n, 0) + 1
+        if s.get("perlu_dicek"):
+            total_masalah += 1
+            if pt_n:
+                pt_masalah[pt_n] = pt_masalah.get(pt_n, 0) + 1
+    return stations, area_cnt, pt_cnt, pt_masalah, total_masalah
 
 
 def build_stasiun_payload(
@@ -578,7 +616,7 @@ def build_stasiun_payload(
             "estate": s["estate"] or "",
             "block": s["block"] or "",
             "uplink": s["uplink_mode"] or "",
-            "netra_url": f"{NETRA_SINGLE}{s['imei']}",
+            "netra_url": f"{_netra_single_base()}{s['imei']}",
         },
         "status": {
             "label": status_lbl,
@@ -977,7 +1015,7 @@ def blok_perlu_dicek(
         lokasi = " · ".join(
             x for x in (s["pt"], s["region"], (s["uplink_mode"] or "").upper()) if x
         )
-        tautan_netra = f"{NETRA_SINGLE}{s['imei']}"
+        tautan_netra = f"{_netra_single_base()}{s['imei']}"
         detail_href = f"/stasiun/{esc(s['imei'])}{qs(area=area, pt=pt)}"
         baris.append(
             f'<li class="isu-item">'
@@ -1003,13 +1041,15 @@ def halaman_matriks(
     hanya_masalah: bool,
     sekarang: datetime | None = None,
     aturan: AturanAmbang | None = None,
+    payload: dict[str, Any] | None = None,
 ) -> tuple[str, str, str]:
     sekarang = sekarang or datetime.now(timezone.utc)
     a = aturan if aturan is not None else muat_aturan()
-    payload = build_matriks_payload(conn, sekarang, a)
-    jam = payload["jam"]
-    stasiun = muat_stasiun(conn)
-    if not jam or not stasiun:
+    if payload is None:
+        payload = build_matriks_payload(conn, sekarang, a)
+    jam: list[str] = payload["jam"]
+    stations_all: list[dict[str, Any]] = payload["stations"]
+    if not jam or not stations_all:
         return (
             '<section class="seksi"><p class="kosong-panel">Data arsip belum tersedia. '
             "Hubungi admin bila kondisi ini berulang.</p></section>",
@@ -1021,27 +1061,31 @@ def halaman_matriks(
     semua_pt: list[str] = payload["pt_list"]
     lingkup = [
         s
-        for s in stasiun
+        for s in stations_all
         if (not area or s["region"] == area) and (not pt or s["pt"] == pt)
     ]
-    masalah_map = {s["imei"]: masalah_alat(conn, s, sekarang, a) for s in lingkup}
-    perhatian_map = {s["imei"]: indikator_perhatian(conn, s, a) for s in lingkup}
     daftar_perlu = [
-        {"s": s, "masalah": masalah_map[s["imei"]]}
+        {
+            "s": {
+                **s,
+                "nilai_terakhir": s["tmat_cm"],
+                "uplink_mode": s["uplink"],
+            },
+            "masalah": [
+                (m["teks"], m["kelas"], m["waktu"], m["sejak"], m["sejak_iso"])
+                for m in s["masalah"]
+            ],
+        }
         for s in lingkup
-        if masalah_map[s["imei"]]
+        if s["perlu_dicek"]
     ]
-    tampil = [s for s in lingkup if masalah_map[s["imei"]]] if hanya_masalah else lingkup
+    tampil = [s for s in lingkup if s["perlu_dicek"]] if hanya_masalah else lingkup
 
     nilai: dict[tuple[str, str], float | None] = {}
-    hujan_24: dict[str, float] = {}
-    for r in conn.execute(
-        "SELECT imei, hour_iso, tmat_cm, rain_mm FROM reading WHERE hour_iso >= ?",
-        (jam[0],),
-    ):
-        nilai[(r["imei"], r["hour_iso"])] = r["tmat_cm"]
-        if r["rain_mm"] is not None and r["rain_mm"] > 0:
-            hujan_24[r["imei"]] = hujan_24.get(r["imei"], 0.0) + float(r["rain_mm"])
+    for s in lingkup:
+        imei_s = s["imei"]
+        for c in s.get("cells") or []:
+            nilai[(imei_s, c["h"])] = c["t"]
 
     total = len(lingkup)
     c_aktif = 0
@@ -1056,12 +1100,12 @@ def halaman_matriks(
     c_hujan = 0
     uplink_set: set[str] = set()
 
-    for s in stasiun:
-        if s["uplink_mode"]:
-            uplink_set.add(str(s["uplink_mode"]).upper())
+    for s in stations_all:
+        if s["uplink"]:
+            uplink_set.add(str(s["uplink"]).upper())
 
     for s in lingkup:
-        st_lbl = status_pengiriman(s["terakhir"], sekarang, a)[0]
+        st_lbl = s["status"]
         if st_lbl == "Aktif":
             c_aktif += 1
         elif st_lbl == "Terlambat":
@@ -1070,9 +1114,9 @@ def halaman_matriks(
             c_tidak += 1
         else:
             c_kosong_data += 1
-        if status_baterai(s["batt_soc"], a)[1] == "s-tidak":
+        if s["batt_kelas"] == "s-tidak":
             c_bat_lemah += 1
-        z = zona(s["nilai_terakhir"], a)
+        z = s["zona"]
         if z == "ideal":
             c_ideal += 1
         elif z == "kering":
@@ -1081,7 +1125,7 @@ def halaman_matriks(
             c_dangkal += 1
         else:
             c_zona_kosong += 1
-        if hujan_24.get(s["imei"], 0.0) > 0:
+        if (s.get("hujan_24") or 0.0) > 0:
             c_hujan += 1
 
     jumlah_masalah = len(daftar_perlu)
@@ -1116,18 +1160,39 @@ def halaman_matriks(
     tautan_xlsx = "/unduh/matriks.xlsx" + qs(
         area=area, pt=pt, masalah="1" if hanya_masalah else ""
     )
-    latest_label = label_lengkap(jam[-1])
+    latest_label = payload["latest_label"] or label_lengkap(jam[-1])
     area_text = "Kalimantan Barat dan Riau"
+    if pt:
+        area_text = f"PT {pt} ({area})" if area else f"PT {pt}"
+    elif area:
+        area_text = area
+    kesegaran = payload.get("kesegaran") or {}
+    if kesegaran.get("segar", True):
+        fresh_cls = "live-badge"
+        fresh_dot = "dot dot-ok"
+        fresh_txt = "Data terbaru"
+        fresh_title = ""
+    elif kesegaran.get("run_status") and str(kesegaran.get("run_status")).lower() != "ok":
+        fresh_cls = "live-badge is-danger"
+        fresh_dot = "dot dot-danger"
+        fresh_txt = "Arsip perlu dicek"
+        fresh_title = f' title="{esc(kesegaran.get("alasan") or "")}"'
+    else:
+        fresh_cls = "live-badge is-warn"
+        fresh_dot = "dot dot-warn"
+        fresh_txt = "Data belum diperbarui"
+        fresh_title = f' title="{esc(kesegaran.get("alasan") or "")}"'
 
     page_head = (
         '<section class="page-head">'
         '<div class="page-head-main">'
         '<div class="page-title-row">'
         "<h1>Arsip TMAT per jam</h1>"
-        '<span class="live-badge"><i class="dot dot-ok" aria-hidden="true"></i>Data terbaru</span>'
+        f'<span class="{fresh_cls}" id="badge-freshness"{fresh_title}>'
+        f'<i class="{fresh_dot}" aria-hidden="true"></i>{esc(fresh_txt)}</span>'
         "</div>"
-        f'<p class="page-subtitle"><span class="angka">{len(tampil)} alat</span> · '
-        f'<span class="angka">{esc(latest_label)}</span> · {area_text}</p>'
+        f'<p class="page-subtitle" id="page-subtitle"><span class="angka">{len(tampil)} alat</span> · '
+        f'<span class="angka">{esc(latest_label)}</span> · {esc(area_text)}</p>'
         "</div>"
         '<div class="page-head-actions">'
         f'<button type="button" class="btn btn-primary" id="btn-buka-wa">{IKON_WA} Pesan WhatsApp</button>'
@@ -1308,24 +1373,28 @@ def halaman_matriks(
                 f'<tr class="grup"><th colspan="{len(jam) + 5}" scope="rowgroup">'
                 f"PT {esc(grup_sekarang or 'Tanpa PT')}</th></tr>"
             )
-        status, lama, kelas = status_pengiriman(s["terakhir"], sekarang, a)
-        label_b, kelas_b = status_baterai(s["batt_soc"], a)
-        label_s, kelas_s = status_sinyal(s["rtt_ms"], a)
-        z = zona(s["nilai_terakhir"], a)
-        up = (s["uplink_mode"] or "").upper() or "Sambungan tidak tercatat"
-        if s["terakhir"] and s["nilai_terakhir"] is not None:
-            ket = f"<b>{esc(up)}</b> · {NAMA_ZONA[z]} · {label_jam(s['terakhir'])}&nbsp;WIB"
+        status = s["status"]
+        lama = s["lama"]
+        kelas = s["status_kelas"]
+        label_b = s["batt_label"]
+        kelas_b = s["batt_kelas"]
+        label_s = s["sinyal_label"]
+        kelas_s = s["sinyal_kelas"]
+        z = s["zona"]
+        up = (s["uplink"] or "").upper() or "Sambungan tidak tercatat"
+        if s["terakhir"] and s["tmat_cm"] is not None:
+            ket = f"<b>{esc(up)}</b> · {NAMA_ZONA[z]} · {esc(s['terakhir_jam'])}&nbsp;WIB"
         elif s["terakhir"]:
-            ket = f"<b>{esc(up)}</b> · angka kosong · {label_jam(s['terakhir'])}&nbsp;WIB"
+            ket = f"<b>{esc(up)}</b> · angka kosong · {esc(s['terakhir_jam'])}&nbsp;WIB"
         else:
             ket = f"<b>{esc(up)}</b> · belum pernah kirim"
 
-        perhatian_list = perhatian_map[s["imei"]]
+        perhatian_list = s["perhatian"]
         perhatian_html = (
             '<span class="perhatian-row">'
             + "".join(
-                f'<span class="tag tag-info" title="{esc("Sejak " + p_sejak if p_sejak else p_teks)}">{esc(p_teks)}</span>'
-                for p_teks, _p_kelas, _p_waktu, p_sejak, _p_iso in perhatian_list
+                f'<span class="tag tag-info" title="{esc("Sejak " + p["sejak"] if p["sejak"] else p["teks"])}">{esc(p["teks"])}</span>'
+                for p in perhatian_list
             )
             + "</span>"
             if perhatian_list
@@ -1339,7 +1408,7 @@ def halaman_matriks(
             f"{num(nilai.get((s['imei'], h)))}</td>"
             for i, h in enumerate(jam)
         )
-        pita = pita_24_jam(s["imei"], jam, nilai, hujan_24.get(s["imei"], 0.0), a)
+        pita = pita_24_jam(s["imei"], jam, nilai, s.get("hujan_24") or 0.0, a)
 
         sel_status = (
             f'<span class="st-tenang"><i class="dot dot-ok" aria-hidden="true"></i>{esc(status)}</span>'
@@ -1363,7 +1432,7 @@ def halaman_matriks(
             f'data-open-drawer="{esc(s["imei"])}">{esc(s["name"])}</a>'
             f'<span class="lokasi">{ket}</span>{perhatian_html}</th>'
             f'<td class="status">{sel_status}<span class="sub-val">{esc(lama)}</span></td>'
-            f'<td class="akhir v {z}" data-label="TMAT terakhir">{num(s["nilai_terakhir"])}</td>'
+            f'<td class="akhir v {z}" data-label="TMAT terakhir">{num(s["tmat_cm"])}</td>'
             f'<td class="baterai" data-label="Baterai">{sel_baterai}</td>'
             f'<td class="jaringan" data-label="Jaringan">{sel_jaringan}</td>'
             f'<td class="pita-sel">{pita}</td>'
@@ -1397,7 +1466,7 @@ Baterai waspada dan sinyal lemah tampil sebagai informasi pada tabel di bawah.</
 <p class="note">Angka adalah TMAT dalam cm, nilai terakhir pada jam itu. Angka negatif berarti
 muka air berada di bawah permukaan tanah. Klik atau arahkan kursor ke sel jam untuk rincian.</p>
 <div class="scroll matriks-wrap"><table class="tabel-matriks" id="tabel-matriks">
-<caption>Arsip TMAT per jam, 24 jam sampai {esc(latest_label)}. Angka dan warna zona selalu berpasangan.</caption>
+<caption id="tabel-matriks-caption">Arsip TMAT per jam, 24 jam sampai {esc(latest_label)}. Angka dan warna zona selalu berpasangan.</caption>
 <thead><tr><th class="alat" rowspan="2" scope="col">Alat</th>
 <th class="status" rowspan="2" scope="col">Status</th>
 <th class="akhir" rowspan="2" scope="col">Terakhir</th>
@@ -1501,7 +1570,7 @@ def halaman_stasiun(
         if x and x != "-" and (not bagian or bagian[-1] != x):
             bagian.append(x)
     lokasi = " · ".join(bagian)
-    tautan = f"{NETRA_SINGLE}{imei}"
+    tautan = f"{_netra_single_base()}{imei}"
     up = (s["uplink_mode"] or "").upper()
     dateline_alat = (
         f"{esc(lokasi)} · {esc(s['region'] or '-')} · "
@@ -1535,11 +1604,15 @@ def halaman_stasiun(
         "</form>"
     )
 
-    status_chip = (
-        f'<span class="st-tenang"><i class="dot dot-ok" aria-hidden="true"></i>{esc(status)}</span>'
-        if kelas == "s-aktif"
-        else f'<span class="tag {kelas}">{esc(status)}</span>'
+    ada_masalah_kirim = any(
+        kategori_masalah(t) == "tidak-upload" for t, _, _, _, _ in masalah_list
     )
+    if kelas == "s-aktif":
+        status_chip = f'<span class="st-tenang"><i class="dot dot-ok" aria-hidden="true"></i>{esc(status)}</span>'
+    elif not ada_masalah_kirim:
+        status_chip = f'<span class="tag {kelas}">{esc(status)}</span>'
+    else:
+        status_chip = ""
     badge_extra = "".join(
         f'<span class="tag {k}">{esc(t)}</span>' for t, k, _, _, _ in masalah_list
     ) + "".join(
@@ -1561,28 +1634,45 @@ def halaman_stasiun(
         "</div></section>"
     )
 
+    batt_soc_t = s["batt_soc"]
+    batt_v_t = s["batt_v"]
+    batt_temp_t = s["batt_temp"]
+    rtt_ms_t = s["rtt_ms"]
+    rain_t = s["rain_mm"] if s["rain_mm"] is not None else (rows[-1]["rain_mm"] if rows else None)
+    uplink_t = s["uplink_mode"] or (rows[-1]["uplink_mode"] if rows else "") or ""
+    label_b, _kelas_b = status_baterai(batt_soc_t, a)
+    label_s, _kelas_s = status_sinyal(rtt_ms_t, a)
+    mode = (uplink_t or "tidak tercatat").upper()
+
+    sorot_grid = f"""<dl class="sorot-grid">
+<div><dt>TMAT terakhir</dt><dd>{num(s['nilai_terakhir'])} cm<small>{NAMA_ZONA[zona(s['nilai_terakhir'], a)]} · {num(rain_t)} mm hujan</small></dd></div>
+<div><dt>Terakhir kirim</dt><dd>{esc(lama)}<small>{esc(label_lengkap(s['terakhir']) if s['terakhir'] else 'Belum ada data TMAT di arsip')}</small></dd></div>
+<div><dt>Baterai</dt><dd>{num(batt_soc_t, 0)}%<small>{esc(label_b)} · {num(batt_v_t, 2)} V · {num(batt_temp_t, 1)} °C</small></dd></div>
+<div><dt>Jaringan</dt><dd>{num(rtt_ms_t, 0)} ms<small>{esc(label_s)} · sambungan {esc(mode)}</small></dd></div>
+</dl>"""
+
     if not rows:
         awal = conn.execute("SELECT MIN(hour_iso) AS h FROM reading").fetchone()["h"]
+        tombol_lompat = ""
+        if s["terakhir"]:
+            t_akhir = wib(s["terakhir"]).date()
+            t_awal = t_akhir - timedelta(days=13)
+            lompat_href = f"/stasiun/{esc(imei)}{qs(area=area, pt=pt, dari=t_awal.isoformat(), sampai=t_akhir.isoformat())}"
+            tombol_lompat = (
+                f'<p><a class="btn btn-primary" href="{lompat_href}">'
+                "Lihat 14 hari terakhir saat alat aktif</a></p>"
+            )
         isi = f"""{head_stasiun}
+{sorot_grid}
 {form_rentang}
 <section class="card seksi">
 <h2>Ringkasan perangkat</h2>
 <p class="note">Belum ada data pada rentang {esc(rentang_eyd)}.
 Arsip menyimpan data mulai {label_lengkap(awal) if awal else '-'}.</p>
+{tombol_lompat}
 </section>
 <footer class="kaki"><p>Sumber data dari datalab.netra360.id.</p></footer>"""
         return isi, dateline_alat, f"{s['name']} · Arsip TMAT"
-
-    akhir = rows[-1]
-    batt_soc_t = s["batt_soc"]
-    batt_v_t = s["batt_v"]
-    batt_temp_t = s["batt_temp"]
-    rtt_ms_t = s["rtt_ms"]
-    rain_t = s["rain_mm"] if s["rain_mm"] is not None else akhir["rain_mm"]
-    uplink_t = s["uplink_mode"] or akhir["uplink_mode"] or ""
-    label_b, _kelas_b = status_baterai(batt_soc_t, a)
-    label_s, _kelas_s = status_sinyal(rtt_ms_t, a)
-    mode = (uplink_t or "tidak tercatat").upper()
 
     data_grafik = [
         [
@@ -1712,12 +1802,7 @@ Arsip menyimpan data mulai {label_lengkap(awal) if awal else '-'}.</p>
     )
 
     isi = f"""{head_stasiun}
-<dl class="sorot-grid">
-<div><dt>TMAT terakhir</dt><dd>{num(s['nilai_terakhir'])} cm<small>{NAMA_ZONA[zona(s['nilai_terakhir'], a)]} · {num(rain_t)} mm hujan</small></dd></div>
-<div><dt>Terakhir kirim</dt><dd>{esc(lama)}<small>{esc(label_lengkap(s['terakhir']) if s['terakhir'] else 'Belum ada data TMAT di arsip')}</small></dd></div>
-<div><dt>Baterai</dt><dd>{num(batt_soc_t, 0)}%<small>{esc(label_b)} · {num(batt_v_t, 2)} V · {num(batt_temp_t, 1)} °C</small></dd></div>
-<div><dt>Jaringan</dt><dd>{num(rtt_ms_t, 0)} ms<small>{esc(label_s)} · sambungan {esc(mode)}</small></dd></div>
-</dl>
+{sorot_grid}
 {form_rentang}
 <section class="card seksi">
 <div class="kepala-bagian">
@@ -1752,10 +1837,20 @@ target="_blank">tampilan baterai dan sinyal di Netra360</a> untuk data perangkat
     return isi, dateline_alat, f"{s['name']} · Arsip TMAT"
 
 
+class ServerTMAT(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+    request_queue_size = 32
+
+
 class Handler(BaseHTTPRequestHandler):
     db_path: Path = DEFAULT_DB
     server_version = "arsip-tmat/2.0"
     protocol_version = "HTTP/1.1"
+    timeout = 15
+
+    def do_HEAD(self) -> None:  # noqa: N802
+        self.do_GET()
 
     def do_GET(self) -> None:  # noqa: N802
         url = urlparse(self.path)
@@ -1763,6 +1858,12 @@ class Handler(BaseHTTPRequestHandler):
         area = (q.get("area", [""])[0] or "").strip()
         pt = (q.get("pt", [""])[0] or "").strip()
         masalah = q.get("masalah", ["0"])[0] == "1"
+        q_cari = (q.get("q", [""])[0] or "").strip()
+        status_f = (q.get("status", [""])[0] or "").strip()
+        zona_f = (q.get("zona", [""])[0] or "").strip()
+        uplink_f = (q.get("uplink", [""])[0] or "").strip()
+        perhatian_f = (q.get("perhatian", [""])[0] or "").strip()
+        sort_f = (q.get("sort", ["default"])[0] or "default").strip()
 
         dari = (q.get("dari", [""])[0] or "").strip()
         sampai = (q.get("sampai", [""])[0] or "").strip()
@@ -1782,7 +1883,7 @@ class Handler(BaseHTTPRequestHandler):
             hari = 14
 
         if url.path.startswith("/assets/"):
-            self.kirim_aset(url.path[len("/assets/") :])
+            self.kirim_aset(url.path[len("/assets/") :], versioned=("v" in q))
             return
 
         aturan = muat_aturan()
@@ -1791,6 +1892,16 @@ class Handler(BaseHTTPRequestHandler):
         try:
             conn = open_db(self.db_path)
         except sqlite3.Error:
+            if url.path == "/healthz":
+                self.kirim_json(
+                    503,
+                    {
+                        "ok": False,
+                        "status": "db_error",
+                        "error": "Arsip sedang tidak bisa dibuka.",
+                    },
+                )
+                return
             if url.path.startswith("/api/"):
                 self.kirim_json(503, {"error": "Arsip sedang tidak bisa dibuka."})
                 return
@@ -1809,7 +1920,21 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         try:
-            if url.path == "/api/matriks.json":
+            if url.path == "/healthz":
+                kesegaran = status_kesegaran_arsip(conn, sekarang, baca_batas_basi())
+                station_count = conn.execute("SELECT COUNT(*) FROM station").fetchone()[0]
+                strict = q.get("strict", ["0"])[0] == "1"
+                kode = 503 if (strict and not kesegaran["segar"]) else 200
+                self.kirim_json(
+                    kode,
+                    {
+                        "ok": kesegaran["segar"] if strict else True,
+                        "status": "ok" if kesegaran["segar"] else "stale",
+                        "station_count": station_count,
+                        **kesegaran,
+                    },
+                )
+            elif url.path == "/api/matriks.json":
                 self.kirim_json(200, build_matriks_payload(conn, sekarang, aturan))
             elif url.path.startswith("/api/stasiun/") and url.path.endswith(".json"):
                 imei = url.path[len("/api/stasiun/") : -len(".json")].strip("/")
@@ -1822,11 +1947,12 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     self.kirim_json(200, payload)
             elif url.path == "/":
-                stasiun, area_cnt, pt_cnt, pt_masalah, total_masalah = _sidebar_counts(
-                    conn, sekarang, aturan
+                payload = build_matriks_payload(conn, sekarang, aturan)
+                stasiun, area_cnt, pt_cnt, pt_masalah, total_masalah = (
+                    _sidebar_counts_from_payload(payload)
                 )
                 isi, _dateline, judul = halaman_matriks(
-                    conn, area, pt, masalah, sekarang, aturan
+                    conn, area, pt, masalah, sekarang, aturan, payload=payload
                 )
                 self.kirim(
                     200,
@@ -1852,13 +1978,27 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 dari_iso, sampai_iso, dari_s, sampai_s = rentang_hari(dari, sampai)
                 data = xlsx_stasiun(conn, imei, dari_iso, sampai_iso)
+                aman = re.sub(r"[^A-Za-z0-9._-]+", "-", str(s["name"])).strip("-") or imei
                 self.kirim_berkas(
                     data,
                     "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                    f"tmat-{s['name'].replace(' ', '-')}-{dari_s}-{sampai_s}.xlsx",
+                    f"tmat-{aman}-{dari_s}-{sampai_s}.xlsx",
                 )
             elif url.path == "/unduh/matriks.xlsx":
-                self.kirim_matriks_xlsx(conn, area, pt, masalah, sekarang, aturan)
+                self.kirim_matriks_xlsx(
+                    conn,
+                    area,
+                    pt,
+                    masalah,
+                    sekarang,
+                    aturan,
+                    q_cari=q_cari,
+                    status_f=status_f,
+                    zona_f=zona_f,
+                    uplink_f=uplink_f,
+                    perhatian_f=perhatian_f,
+                    sort_f=sort_f,
+                )
             elif url.path.startswith("/stasiun/"):
                 imei = url.path.rsplit("/", 1)[-1]
                 stasiun, area_cnt, pt_cnt, pt_masalah, total_masalah = _sidebar_counts(
@@ -1926,6 +2066,14 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             conn.close()
 
+    def _tulis_body(self, data: bytes) -> None:
+        if self.command == "HEAD":
+            return
+        try:
+            self.wfile.write(data)
+        except (BrokenPipeError, ConnectionResetError, TimeoutError):
+            pass
+
     @staticmethod
     def _404() -> str:
         return (
@@ -1933,46 +2081,64 @@ class Handler(BaseHTTPRequestHandler):
             '<p><a class="btn btn-primary" href="/">Buka daftar semua alat</a></p></section>'
         )
 
-    def kirim_aset(self, jalur: str) -> None:
+    def kirim_aset(self, jalur: str, versioned: bool = False) -> None:
         akar = ASET.resolve()
         berkas = (akar / jalur).resolve()
         if akar not in berkas.parents or not berkas.is_file():
             self.kirim(404, "tidak ada")
             return
+        ext = berkas.suffix.lower()
         tipe = {
             ".woff2": "font/woff2",
             ".js": "application/javascript; charset=utf-8",
             ".css": "text/css; charset=utf-8",
             ".svg": "image/svg+xml; charset=utf-8",
             ".json": "application/json; charset=utf-8",
-        }.get(berkas.suffix.lower(), "application/octet-stream")
-        data = berkas.read_bytes()
+        }.get(ext, "application/octet-stream")
+        mtime_ns = berkas.stat().st_mtime_ns
+        bisa_gzip = ext in _COMPRESSIBLE_EXTS
+        pakai_gzip = bisa_gzip and "gzip" in (self.headers.get("Accept-Encoding") or "")
+        kunci_cache = (str(berkas), mtime_ns, pakai_gzip)
+        data = _ASET_CACHE.get(kunci_cache)
+        if data is None:
+            raw = berkas.read_bytes()
+            data = gzip.compress(raw, 6) if pakai_gzip else raw
+            _ASET_CACHE[kunci_cache] = data
         self.send_response(200)
         self.send_header("Content-Type", tipe)
-        self.send_header("Cache-Control", "public, max-age=86400")
+        self.send_header(
+            "Cache-Control",
+            "public, max-age=31536000, immutable" if versioned else "public, max-age=86400",
+        )
+        if bisa_gzip:
+            self.send_header("Vary", "Accept-Encoding")
+        if pakai_gzip:
+            self.send_header("Content-Encoding", "gzip")
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
-        self.wfile.write(data)
+        self._tulis_body(data)
 
     def kirim_berkas(self, data: bytes, tipe: str, nama: str) -> None:
+        nama_aman = re.sub(r'["\r\n]+', "", nama)
         self.send_response(200)
         self.send_header("Content-Type", tipe)
-        self.send_header("Content-Disposition", f'attachment; filename="{nama}"')
+        self.send_header("Content-Disposition", f'attachment; filename="{nama_aman}"')
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
-        self.wfile.write(data)
+        self._tulis_body(data)
 
     def kirim_json(self, kode: int, obj: object) -> None:
         data = json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         self.send_response(kode)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Cache-Control", "no-store")
+        self.send_header("Vary", "Accept-Encoding")
         if "gzip" in (self.headers.get("Accept-Encoding") or ""):
             data = gzip.compress(data, 6)
             self.send_header("Content-Encoding", "gzip")
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
-        self.wfile.write(data)
+        self._tulis_body(data)
 
     def kirim_matriks_xlsx(
         self,
@@ -1982,31 +2148,124 @@ class Handler(BaseHTTPRequestHandler):
         masalah: bool,
         sekarang: datetime | None = None,
         aturan: AturanAmbang | None = None,
+        *,
+        q_cari: str = "",
+        status_f: str = "",
+        zona_f: str = "",
+        uplink_f: str = "",
+        perhatian_f: str = "",
+        sort_f: str = "default",
     ) -> None:
         sekarang = sekarang or datetime.now(timezone.utc)
         a = aturan if aturan is not None else muat_aturan()
         jam = jam_terakhir(conn)
         stasiun = muat_stasiun(conn)
-        if area:
-            stasiun = [s for s in stasiun if s["region"] == area]
-        if pt:
-            stasiun = [s for s in stasiun if s["pt"] == pt]
-        if masalah:
-            stasiun = [s for s in stasiun if masalah_alat(conn, s, sekarang, a)]
+        q_low = q_cari.lower()
+        up_up = uplink_f.upper()
+
+        terpilih: list[dict[str, Any]] = []
+        for s in stasiun:
+            if area and s["region"] != area:
+                continue
+            if pt and s["pt"] != pt:
+                continue
+            if up_up and (s["uplink_mode"] or "").upper() != up_up:
+                continue
+            if q_low:
+                hay = " ".join(
+                    str(s[k] or "")
+                    for k in ("name", "pt", "estate", "block", "region", "imei", "uplink_mode")
+                ).lower()
+                if q_low not in hay:
+                    continue
+            st_lbl, lama, _ = status_pengiriman(s["terakhir"], sekarang, a)
+            if status_f and st_lbl != status_f:
+                continue
+            z = zona(s["nilai_terakhir"], a)
+            if zona_f and z != zona_f:
+                continue
+            if masalah and not masalah_alat(conn, s, sekarang, a):
+                continue
+            if perhatian_f:
+                _, kelas_b = status_baterai(s["batt_soc"], a)
+                _, kelas_s = status_sinyal(s["rtt_ms"], a)
+                if perhatian_f == "baterai-lemah" and kelas_b != "s-tidak":
+                    continue
+                if perhatian_f == "baterai-waspada" and kelas_b != "s-lambat":
+                    continue
+                if perhatian_f == "sinyal-lemah" and kelas_s != "s-tidak":
+                    continue
+            age_h = (
+                max(0.0, (sekarang - parse_hour(s["terakhir"])).total_seconds() / 3600.0)
+                if s["terakhir"]
+                else -1.0
+            )
+            terpilih.append(
+                {
+                    "s": s,
+                    "status": st_lbl,
+                    "lama": lama,
+                    "age_hours": age_h,
+                }
+            )
+
+        status_rank = {"Tidak ada data": 0, "Tidak kirim": 1, "Terlambat": 2}
+        if sort_f == "nama":
+            terpilih.sort(key=lambda item: str(item["s"]["name"] or "").lower())
+        elif sort_f == "status":
+            terpilih.sort(
+                key=lambda item: (
+                    status_rank.get(item["status"], 3),
+                    -item["age_hours"],
+                    str(item["s"]["name"] or "").lower(),
+                )
+            )
+        elif sort_f == "tmat-asc":
+            terpilih.sort(
+                key=lambda item: (
+                    item["s"]["nilai_terakhir"] is None,
+                    item["s"]["nilai_terakhir"] if item["s"]["nilai_terakhir"] is not None else 0.0,
+                )
+            )
+        elif sort_f == "tmat-desc":
+            terpilih.sort(
+                key=lambda item: (
+                    item["s"]["nilai_terakhir"] is None,
+                    -(item["s"]["nilai_terakhir"] if item["s"]["nilai_terakhir"] is not None else 0.0),
+                )
+            )
+        elif sort_f == "baterai-asc":
+            terpilih.sort(
+                key=lambda item: (
+                    item["s"]["batt_soc"] is None,
+                    item["s"]["batt_soc"] if item["s"]["batt_soc"] is not None else 0.0,
+                )
+            )
+        elif sort_f == "rtt-desc":
+            terpilih.sort(
+                key=lambda item: (
+                    item["s"]["rtt_ms"] is None,
+                    -(item["s"]["rtt_ms"] if item["s"]["rtt_ms"] is not None else 0.0),
+                )
+            )
+
         nilai = (
             {
                 (r["imei"], r["hour_iso"]): r["tmat_cm"]
                 for r in conn.execute(
-                    "SELECT imei, hour_iso, tmat_cm FROM reading WHERE hour_iso >= ?",
-                    (jam[0],),
+                    "SELECT imei, hour_iso, tmat_cm FROM reading WHERE hour_iso >= ? AND hour_iso <= ?",
+                    (jam[0], jam[-1]),
                 )
             }
             if jam
             else {}
         )
         baris = []
-        for s in stasiun:
-            status, lama, _ = status_pengiriman(s["terakhir"], sekarang, a)
+        for item in terpilih:
+            s = item["s"]
+            status = item["status"]
+            lama = item["lama"]
+            terakhir_dt = wib(s["terakhir"]).replace(tzinfo=None) if s["terakhir"] else None
             baris.append(
                 (
                     s["name"],
@@ -2017,7 +2276,7 @@ class Handler(BaseHTTPRequestHandler):
                     f"{status} {lama}".strip()
                     if s["nilai_terakhir"] is not None
                     else "Tidak ada data",
-                    label_lengkap(s["terakhir"]) if s["terakhir"] else None,
+                    terakhir_dt,
                     s["nilai_terakhir"],
                     s["batt_soc"],
                     s["rtt_ms"],
@@ -2036,12 +2295,13 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(kode)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Cache-Control", "private, max-age=60")
+        self.send_header("Vary", "Accept-Encoding")
         if "gzip" in (self.headers.get("Accept-Encoding") or ""):
             data = gzip.compress(data, 6)
             self.send_header("Content-Encoding", "gzip")
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
-        self.wfile.write(data)
+        self._tulis_body(data)
 
     def log_message(self, fmt: str, *args: object) -> None:
         print(f"{self.address_string()} {fmt % args}", flush=True)
@@ -2052,11 +2312,11 @@ def main() -> None:
     p = argparse.ArgumentParser(description="Halaman arsip TMAT per jam")
     p.add_argument("--port", type=int, default=3002)
     p.add_argument("--host", default="0.0.0.0")
-    p.add_argument("--db", type=Path, default=DEFAULT_DB)
+    p.add_argument("--db", type=Path, default=Path(os.getenv("TMAT_DB", str(DEFAULT_DB))))
     args = p.parse_args()
 
     Handler.db_path = args.db
-    server = ThreadingHTTPServer((args.host, args.port), Handler)
+    server = ServerTMAT((args.host, args.port), Handler)
     print(
         f"Arsip TMAT jalan di http://{args.host}:{args.port} (db: {args.db})",
         flush=True,

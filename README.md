@@ -59,9 +59,10 @@ Format pesan WhatsApp mengirim 1 bubble per PT. Kepala pesan memakai tanggal pen
 
 - `GET /` - dashboard utama (ringkasan interaktif, `Perlu dicek`, matriks 24 jam).
 - `GET /stasiun/<imei>` - detail stasiun, grafik 3 tab, dan tabel jam.
+- `GET /healthz` - status kesehatan server dan kesegaran pengarsipan (`?strict=1` mengembalikan HTTP `503` bila arsip basi atau gagal).
 - `GET /api/matriks.json` - payload JSON lengkap untuk dasbor dan paket WhatsApp (`Cache-Control: no-store`, gzip opsional).
 - `GET /api/stasiun/<imei>.json?hari=3` (atau `?dari=&sampai=`) - deret waktu 10 kolom untuk laci ringkas dan integrasi.
-- `GET /unduh/matriks.xlsx` dan `GET /unduh/stasiun/<imei>.xlsx` - ekspor Excel.
+- `GET /unduh/matriks.xlsx` (mengikuti seluruh filter aktif di dasbor) dan `GET /unduh/stasiun/<imei>.xlsx` - ekspor Excel.
 
 ## Jalankan dengan data asli
 
@@ -72,7 +73,7 @@ Salin `.env.example` ke `.env`, isi kredensial Grafana (`NETRA_*`), lalu:
 .venv/bin/python serve.py --port 3002
 ```
 
-Data tersimpan di `data/tmat.db` (tidak ikut ke git).
+Data tersimpan di `data/tmat.db` (mode WAL, tidak ikut ke git).
 
 ### Backfill otomatis
 
@@ -85,6 +86,7 @@ Alat yang masih tidak aktif dilewati tanpa query tambahan agar tetap ringan.
 | `--backfill-days` / `ARCHIVE_BACKFILL_MAX_DAYS` | `14` | Batas mundur backfill otomatis dalam hari (`0` untuk menonaktifkan) |
 | `--backfill-force` | mati | Paksa backfill termasuk alat tidak aktif dan abaikan jeda ulang |
 | `--backfill-chunk-stations` | `10` | Jumlah maksimal query backfill per batch |
+| `--no-lock` | mati | Lewati kunci `flock` saat memang perlu menjalankan proses bersamaan |
 
 Contoh memaksa backfill 14 hari:
 
@@ -99,7 +101,7 @@ Contoh cron:
 15 7,16 * * * /path/ke/tmat-monitor/kirim_wa.sh >> logs/wa.log 2>&1
 ```
 
-`kirim_wa.sh` membaca daftar nomor dari `WHATSAPP_ALLOWED_USERS` di `~/.hermes/.env`, mengambil daftar PT lewat `wa_harian.py daftar`, lalu mengirim 1 pesan per PT memakai `hermes send`. Uji tanpa mengirim:
+`kirim_wa.sh` memakai kunci `flock`, mengecek kesegaran data lewat `wa_harian.py cek-segar` (lewati dengan `WA_ABAIKAN_BASI=1`), membaca daftar nomor dari `WHATSAPP_ALLOWED_USERS` di `~/.hermes/.env`, mengambil daftar PT lewat `wa_harian.py daftar`, lalu mengirim 1 pesan per PT memakai `hermes send` dengan jeda antar kiriman (`WA_JEDA`, default `2` detik). Uji tanpa mengirim:
 
 ```bash
 WA_DRY=1 bash kirim_wa.sh
@@ -120,6 +122,9 @@ Seluruh ambang batas dikelola di `aturan.py` dan dapat disesuaikan lewat `.env`:
 | `TMAT_DRY_MAX` | `-40` | Zona `Kering` jika TMAT `<` nilai ini (cm) |
 | `TMAT_SHALLOW_MIN` | `-10` | Zona `Sangat dangkal` jika TMAT `>` nilai ini (cm) |
 | `ARCHIVE_BACKFILL_MAX_DAYS` | `14` | Batas mundur backfill otomatis dalam hari (`0` untuk menonaktifkan) |
+| `ARCHIVE_STALE_MAX_HOURS` | `2.5` | Batas umur pengarsipan terakhir sebelum dianggap basi oleh `cek-segar` dan `/healthz` |
+| `RETRY_BACKOFF_SECONDS` | `15,30,60` | Jeda coba ulang (detik) saat Grafana gagal diakses |
+| `ARCHIVE_ALERT_TELEGRAM` | `0` | Isi `1` agar kegagalan `archive_hourly.py` mengirim notifikasi ke Telegram |
 
 Catatan: `Perlu dicek` di web, ringkasan bot, dan pesan WhatsApp hanya memuat gangguan pengiriman dan `Baterai lemah`. `Baterai waspada` serta `Sinyal lemah` tetap terlihat sebagai indikator perhatian dan filter di web.
 
@@ -139,4 +144,6 @@ Catatan: `Perlu dicek` di web, ringkasan bot, dan pesan WhatsApp hanya memuat ga
 
 ```bash
 .venv/bin/python -m unittest discover -s tests -v
+bash -n kirim_wa.sh
+node --check assets/dashboard.js assets/grafik.js
 ```

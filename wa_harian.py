@@ -23,11 +23,13 @@ if str(ROOT) not in sys.path:
 
 from aturan import (  # noqa: E402
     KATEGORI_WA,
+    baca_batas_basi,
     daftar_perlu_dicek,
     muat_aturan,
     muat_env,
     muat_stasiun,
     open_db,
+    status_kesegaran_arsip,
     teks_whatsapp,
 )
 
@@ -43,8 +45,19 @@ def main() -> int:
         return 2
     conn = open_db(db)
     try:
-        stasiun = muat_stasiun(conn)
         sekarang = datetime.now(timezone.utc)
+        arg = sys.argv[1:]
+        if arg == ["cek-segar"]:
+            info = status_kesegaran_arsip(conn, sekarang, baca_batas_basi())
+            if info["segar"]:
+                print(
+                    f"OK: pengarsipan terakhir {info['run_at']} "
+                    f"(umur {info['run_age_hours']} jam)"
+                )
+                return 0
+            print(info["alasan"], file=sys.stderr)
+            return 3
+        stasiun = muat_stasiun(conn)
         daftar = daftar_perlu_dicek(conn, stasiun, sekarang, "", "", aturan)
         per_pt: dict[str, list[dict]] = {}
         for d in daftar:
@@ -62,7 +75,6 @@ def main() -> int:
                 aturan,
             )
 
-        arg = sys.argv[1:]
         if not arg:
             gabungan = teks_whatsapp(
                 daftar, len(stasiun), "", "", sekarang, "semua", aturan

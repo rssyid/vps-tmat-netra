@@ -13,7 +13,6 @@ logger = logging.getLogger(__name__)
 
 WIB = timezone(timedelta(hours=7))
 DEFAULT_MEASUREMENT = "new_nsense_2_db"
-DEFAULT_VALUE_EXPR = 'last("calc_water_table_B") * -1 AS "p01"'
 
 # One row per station per hour: InfluxDB does the hourly aggregation.
 # Sinyal: tidak ada RSSI/CSQ di pengukuran ini, jadi dipakai rtt per antarmuka
@@ -56,7 +55,6 @@ _HOURLY_DECIMALS = {
 }
 
 
-
 @dataclass(frozen=True)
 class StationMeta:
     name: str
@@ -64,17 +62,6 @@ class StationMeta:
     region: str
     company_code: str
     company_full: str
-
-
-@dataclass(frozen=True)
-class StationReading:
-    meta: StationMeta
-    last_timestamp_wib: datetime | None
-    last_value_cm: float | None
-    source_window: str  # "7d", "all_time", or "never"
-    daily_counts_7d: tuple[tuple[str, int], ...] = ()
-    received_hours_7d: int | None = None
-    expected_hours_7d: int = 168
 
 
 @dataclass(frozen=True)
@@ -97,6 +84,11 @@ class HourlyPoint:
 
     @property
     def rtt_ms(self) -> float | None:
+        mode = (self.uplink_mode or "").strip().lower()
+        if mode == "starlink" and self.rtt_sl is not None:
+            return self.rtt_sl
+        if mode == "gsm" and self.rtt_gsm is not None:
+            return self.rtt_gsm
         return self.rtt_gsm if self.rtt_gsm is not None else self.rtt_sl
 
 
@@ -134,35 +126,6 @@ def _split_grafana_custom_query(query: str) -> list[tuple[str, str]]:
         else:
             pairs.append((item, item))
     return pairs
-
-
-def _extract_last_point(result_obj: dict[str, Any]) -> tuple[int, float] | None:
-    """Return the latest non-null (epoch_ms, float_value) from a Grafana InfluxDB table frame."""
-    frames = result_obj.get("frames") or []
-    for frame in frames:
-        fields = (frame.get("schema") or {}).get("fields") or []
-        values = (frame.get("data") or {}).get("values") or []
-        if not fields or len(values) < 2:
-            continue
-
-        time_idx = 0
-        val_idx = 1
-        for idx, field in enumerate(fields):
-            fname = str(field.get("name", "")).lower()
-            ftype = str(field.get("type", "")).lower()
-            if fname == "time" or ftype == "time":
-                time_idx = idx
-            elif fname == "p01":
-                val_idx = idx
-
-        times = values[time_idx]
-        nums = values[val_idx]
-        for i in range(len(times) - 1, -1, -1):
-            ts = times[i]
-            val = nums[i]
-            if ts is not None and val is not None:
-                return int(ts), float(val)
-    return None
 
 
 def _extract_hourly_points(result_obj: dict[str, Any], imei: str) -> list[HourlyPoint]:
@@ -221,59 +184,6 @@ def _extract_hourly_points(result_obj: dict[str, Any], imei: str) -> list[Hourly
     return [by_ms[k] for k in sorted(by_ms)]
 
 
-def _build_7d_calendar_window(
-    check_dt: datetime,
-) -> tuple[datetime, datetime, list[str]]:
-    avail_end_dt = check_dt.replace(hour=0, minute=0, second=0, microsecond=0)
-    avail_start_dt = avail_end_dt - timedelta(days=7)
-    date_strs = [(avail_start_dt + timedelta(days=i)).strftime("%Y-%m-%d") for i in range(7)]
-    return avail_start_dt, avail_end_dt, date_strs
-
-
-def _extract_daily_counts_7d(
-    result_obj: dict[str, Any],
-    avail_start_dt: datetime,
-    avail_end_dt: datetime,
-    date_strs: list[str],
-) -> tuple[tuple[str, int], ...]:
-    """Count unique non-null hourly slots per day within the 7 full calendar days [D-7, D-1]."""
-    seen_hours: set[tuple[str, int]] = set()
-    frames = result_obj.get("frames") or []
-    for frame in frames:
-        fields = (frame.get("schema") or {}).get("fields") or []
-        values = (frame.get("data") or {}).get("values") or []
-        if not fields or len(values) < 2:
-            continue
-
-        time_idx = 0
-        val_idx = 1
-        for idx, field in enumerate(fields):
-            fname = str(field.get("name", "")).lower()
-            ftype = str(field.get("type", "")).lower()
-            if fname == "time" or ftype == "time":
-                time_idx = idx
-            elif fname == "p01":
-                val_idx = idx
-
-        if time_idx >= len(values) or val_idx >= len(values):
-            continue
-
-        times = values[time_idx]
-        nums = values[val_idx]
-        for ts, val in zip(times, nums):
-            if ts is None or val is None:
-                continue
-            dt = datetime.fromtimestamp(int(ts) / 1000.0, tz=WIB)
-            if avail_start_dt <= dt < avail_end_dt:
-                seen_hours.add((dt.strftime("%Y-%m-%d"), dt.hour))
-
-    counts = {d: 0 for d in date_strs}
-    for date_key, _hour in seen_hours:
-        if date_key in counts:
-            counts[date_key] += 1
-    return tuple((d, counts[d]) for d in date_strs)
-
-
 class NetraClient:
     def __init__(
         self,
@@ -282,7 +192,6 @@ class NetraClient:
         dashboard_uid: str,
         username: str,
         password: str,
-        lookback_days: int = 7,
         max_retries: int = 3,
         retry_backoff: tuple[int, ...] = (15, 30, 60),
         timeout_sec: int = 30,
@@ -292,10 +201,10 @@ class NetraClient:
         self.dashboard_uid = dashboard_uid
         self.username = username
         self.password = password
-        self.lookback_days = lookback_days
         self.max_retries = max(1, max_retries)
         self.retry_backoff = retry_backoff
         self.timeout_sec = timeout_sec
+        self.last_failed_imeis: set[str] = set()
 
     def _run_with_retry(
         self,
@@ -354,7 +263,7 @@ class NetraClient:
 
     def _parse_dashboard(
         self, dashboard: dict[str, Any]
-    ) -> tuple[list[StationMeta], dict[str, str], str, str]:
+    ) -> tuple[list[StationMeta], dict[str, str], str]:
         templating = {
             v.get("name"): v for v in (dashboard.get("templating") or {}).get("list", [])
         }
@@ -424,17 +333,7 @@ class NetraClient:
             if match:
                 measurement = match.group(1)
 
-        value_expr = DEFAULT_VALUE_EXPR
-        for param_label, param_expr in _split_grafana_custom_query(
-            str((templating.get("parameter_name") or {}).get("query", ""))
-        ):
-            if "TMAT" in param_label or "Water Table" in param_label:
-                p01_match = re.search(r'([^,]+AS\s+"p01")', param_expr, re.IGNORECASE)
-                if p01_match:
-                    value_expr = p01_match.group(1).strip()
-                break
-
-        return stations, datasource, measurement, value_expr
+        return stations, datasource, measurement
 
     def _query_batch(
         self,
@@ -473,113 +372,6 @@ class NetraClient:
             raise RuntimeError(f"Respons /api/ds/query tidak memiliki 'results': {str(data)[:200]}")
         return data["results"]
 
-    def fetch_all_stations(
-        self,
-        check_time_wib: datetime | None = None,
-        on_retry: Callable[[int, int, int], None] | None = None,
-    ) -> tuple[datetime, list[StationReading]]:
-        check_dt = check_time_wib or datetime.now(WIB)
-
-        def _execute() -> tuple[datetime, list[StationReading]]:
-            session = self._create_authenticated_session()
-            dashboard = self._load_dashboard(session)
-            stations, datasource, measurement, value_expr = self._parse_dashboard(dashboard)
-
-            now_ms = int(check_dt.timestamp() * 1000)
-            avail_start_dt, avail_end_dt, date_strs = _build_7d_calendar_window(check_dt)
-            from_7d_ms = min(
-                now_ms - self.lookback_days * 86400 * 1000,
-                int(avail_start_dt.timestamp() * 1000),
-            )
-            expected_7d = len(date_strs) * 24
-
-            stage1_queries = [
-                {
-                    "refId": st.name,
-                    "query": (
-                        f'SELECT {value_expr} FROM "{measurement}" '
-                        f'WHERE ("imei"::tag = \'{st.imei}\') AND $timeFilter '
-                        f"GROUP BY time(1h) fill(none)"
-                    ),
-                }
-                for st in stations
-            ]
-            stage1_results = self._query_batch(session, datasource, from_7d_ms, now_ms, stage1_queries)
-
-            readings_by_name: dict[str, StationReading] = {}
-            missing_stations: list[StationMeta] = []
-            empty_daily_7d = tuple((d, 0) for d in date_strs)
-
-            for st in stations:
-                st_res = stage1_results.get(st.name, {})
-                daily_7d = _extract_daily_counts_7d(
-                    st_res, avail_start_dt, avail_end_dt, date_strs
-                )
-                received_7d = sum(cnt for _, cnt in daily_7d)
-                point = _extract_last_point(st_res)
-                if point is not None:
-                    ts_ms, val = point
-                    readings_by_name[st.name] = StationReading(
-                        meta=st,
-                        last_timestamp_wib=datetime.fromtimestamp(ts_ms / 1000, tz=WIB),
-                        last_value_cm=round(val, 1),
-                        source_window=f"{self.lookback_days}d",
-                        daily_counts_7d=daily_7d,
-                        received_hours_7d=received_7d,
-                        expected_hours_7d=expected_7d,
-                    )
-                else:
-                    missing_stations.append(st)
-
-            if missing_stations:
-                logger.info(
-                    "%d stasiun kosong pada %d hari terakhir; menjalankan fallback all-time.",
-                    len(missing_stations),
-                    self.lookback_days,
-                )
-                from_5y_ms = now_ms - 5 * 365 * 86400 * 1000
-                fallback_queries = [
-                    {
-                        "refId": st.name,
-                        "query": (
-                            f'SELECT {value_expr} FROM "{measurement}" '
-                            f'WHERE ("imei"::tag = \'{st.imei}\')'
-                        ),
-                    }
-                    for st in missing_stations
-                ]
-                fallback_results = self._query_batch(
-                    session, datasource, from_5y_ms, now_ms, fallback_queries
-                )
-                for st in missing_stations:
-                    point = _extract_last_point(fallback_results.get(st.name, {}))
-                    if point is not None:
-                        ts_ms, val = point
-                        readings_by_name[st.name] = StationReading(
-                            meta=st,
-                            last_timestamp_wib=datetime.fromtimestamp(ts_ms / 1000, tz=WIB),
-                            last_value_cm=round(val, 1),
-                            source_window="all_time",
-                            daily_counts_7d=empty_daily_7d,
-                            received_hours_7d=0,
-                            expected_hours_7d=expected_7d,
-                        )
-                    else:
-                        readings_by_name[st.name] = StationReading(
-                            meta=st,
-                            last_timestamp_wib=None,
-                            last_value_cm=None,
-                            source_window="never",
-                            daily_counts_7d=empty_daily_7d,
-                            received_hours_7d=0,
-                            expected_hours_7d=expected_7d,
-                        )
-
-            ordered_readings = [readings_by_name[st.name] for st in stations]
-            return check_dt, ordered_readings
-
-        return self._run_with_retry("Ambil data Grafana Netra360", _execute, on_retry=on_retry)
-
     def open_hourly_context(
         self,
         on_retry: Callable[[int, int, int], None] | None = None,
@@ -589,7 +381,7 @@ class NetraClient:
         def _execute() -> HourlyContext:
             session = self._create_authenticated_session()
             dashboard = self._load_dashboard(session)
-            stations, datasource, measurement, _ = self._parse_dashboard(dashboard)
+            stations, datasource, measurement = self._parse_dashboard(dashboard)
             return HourlyContext(
                 session=session,
                 stations=stations,
@@ -623,7 +415,7 @@ class NetraClient:
             if ctx is None:
                 session = self._create_authenticated_session()
                 dashboard = self._load_dashboard(session)
-                stations, datasource, measurement, _ = self._parse_dashboard(dashboard)
+                stations, datasource, measurement = self._parse_dashboard(dashboard)
                 ctx = HourlyContext(
                     session=session,
                     stations=stations,
@@ -666,6 +458,7 @@ class NetraClient:
         chunk_size: int = 10,
         max_span_days: int = 7,
         on_retry: Callable[[int, int, int], None] | None = None,
+        failed_imeis: set[str] | None = None,
     ) -> tuple[list[HourlyPoint], list[str]]:
         """Fetch hourly points for arbitrary (imei, start_dt, end_dt) ranges.
 
@@ -677,6 +470,7 @@ class NetraClient:
         chunk_size = max(1, chunk_size)
         max_span_days = max(1, max_span_days)
         span = timedelta(days=max_span_days)
+        self.last_failed_imeis = set()
 
         segments: list[tuple[str, int, int, str]] = []
         idx = 0
@@ -735,6 +529,10 @@ class NetraClient:
                 msg = f"Backfill batch {batch_no} ({len(batch)} segmen) gagal: {exc}"
                 logger.warning(msg)
                 errors.append(msg)
+                batch_imeis = {imei for imei, _f, _t, _ref in batch}
+                self.last_failed_imeis.update(batch_imeis)
+                if failed_imeis is not None:
+                    failed_imeis.update(batch_imeis)
                 continue
 
             for imei, _from_ms, _to_ms, ref_id in batch:

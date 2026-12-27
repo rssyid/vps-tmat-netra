@@ -6,7 +6,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -952,6 +952,83 @@ class CliDanContohDbTest(unittest.TestCase):
                     self.assertFalse(m[0].startswith("Sinyal lemah"))
         finally:
             conn.close()
+
+    def test_kesegaran_arsip_per_area_dan_zona_basi(self):
+        from aturan import status_kesegaran_arsip
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "fresh.db"
+            conn = sqlite3.connect(db_path)
+            conn.row_factory = sqlite3.Row
+            conn.executescript(SCHEMA)
+            try:
+                sekarang = datetime.now(timezone.utc).replace(second=0, microsecond=0)
+                baru_iso = (sekarang - timedelta(minutes=30)).strftime("%Y-%m-%dT%H:%M:%SZ")
+                basi_iso = (sekarang - timedelta(hours=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
+                stale_tmat_iso = (sekarang - timedelta(days=3)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+                # Empty run table -> not fresh
+                kosong = status_kesegaran_arsip(conn, sekarang, 2.5)
+                self.assertFalse(kosong["segar"])
+                self.assertIn("Belum ada riwayat", kosong["alasan"])
+
+                # Add stations and readings for per_area + teks_zona
+                _tambah_stasiun(conn, "1", "AKTIF_KERING", "Kalbar", "BAS")
+                _tambah_bacaan(conn, "1", baru_iso, tmat_cm=-55.0, batt_soc=80.0, rtt_ms=50.0)
+                _tambah_stasiun(conn, "2", "MATI_KERING", "Riau", "THIP")
+                _tambah_bacaan(conn, "2", stale_tmat_iso, tmat_cm=-60.0, batt_soc=80.0, rtt_ms=50.0)
+                conn.execute(
+                    "INSERT INTO run VALUES (?,?,?,?,?,?)",
+                    (baru_iso, basi_iso, baru_iso, "ok", 2, None),
+                )
+                conn.commit()
+
+                segar = status_kesegaran_arsip(conn, sekarang, 2.5)
+                self.assertTrue(segar["segar"])
+                self.assertEqual(segar["alasan"], "")
+
+                stasiun = muat_stasiun(conn)
+                perlu = daftar_perlu_dicek(conn, stasiun, sekarang)
+                paket = daftar_paket_wa(stasiun, perlu, sekarang)
+                self.assertIn("per_area", paket)
+                self.assertEqual([a["area"] for a in paket["per_area"]], ["Riau"])
+                self.assertIn("MATI_KERING", paket["per_area"][0]["semua"])
+
+                zona_txt = teks_zona(stasiun, sekarang)
+                self.assertIn("MATI_KERING", zona_txt)
+                self.assertIn("Tidak kirim", zona_txt)
+                for line in zona_txt.splitlines():
+                    if "Kalbar" in line and "BAS" in line:
+                        self.assertNotIn("Tidak kirim", line)
+            finally:
+                conn.close()
+
+            env = {**os.environ, "TMAT_DB": str(db_path)}
+            r_ok = subprocess.run(
+                [sys.executable, "wa_harian.py", "cek-segar"],
+                cwd=PROJECT_ROOT,
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r_ok.returncode, 0)
+            self.assertIn("OK:", r_ok.stdout)
+
+            # Mark run as failed -> cek-segar exit 3
+            conn = sqlite3.connect(db_path)
+            conn.execute("UPDATE run SET status = 'kosong'")
+            conn.commit()
+            conn.close()
+
+            r_fail = subprocess.run(
+                [sys.executable, "wa_harian.py", "cek-segar"],
+                cwd=PROJECT_ROOT,
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r_fail.returncode, 3)
+            self.assertIn("tidak berhasil", r_fail.stderr)
 
 
 if __name__ == "__main__":

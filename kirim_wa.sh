@@ -4,10 +4,13 @@
 # tanpa mengirim. Kalau gagal, kirim notifikasi ke Telegram.
 set -euo pipefail
 
-cd /home/ubuntu/tmat-monitor
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+cd "${TMAT_DIR:-$SCRIPT_DIR}"
 LOG_PREFIX="$(date '+%Y-%m-%d %H:%M:%S')"
-HERMES="/home/ubuntu/.local/bin/hermes"
-PY=".venv/bin/python"
+HERMES="${HERMES:-$HOME/.local/bin/hermes}"
+HERMES_ENV="${HERMES_ENV:-$HOME/.hermes/.env}"
+PY="${PY:-.venv/bin/python}"
+WA_JEDA="${WA_JEDA:-2}"
 
 catat_gagal() {
     echo "$LOG_PREFIX GAGAL: $1" >&2
@@ -20,6 +23,28 @@ catat_gagal() {
         | "$HERMES" send --to telegram \
         || echo "$LOG_PREFIX notifikasi Telegram juga gagal" >&2
 }
+
+if [ "${WA_DRY:-0}" != "1" ]; then
+    LOCK_FILE="${WA_LOCK_FILE:-/tmp/tmat-kirim-wa.lock}"
+    exec 9>"$LOCK_FILE"
+    if ! flock -n 9; then
+        echo "$LOG_PREFIX proses kirim_wa.sh lain masih berjalan, melewati"
+        exit 0
+    fi
+fi
+
+if [ "${WA_ABAIKAN_BASI:-0}" != "1" ]; then
+    KELUAR=0
+    CEK_SEGAR="$("$PY" wa_harian.py cek-segar 2>&1)" || KELUAR=$?
+    if [ "$KELUAR" != "0" ]; then
+        if [ "${WA_DRY:-0}" = "1" ]; then
+            echo "$LOG_PREFIX PERINGATAN (dry run): $CEK_SEGAR" >&2
+        else
+            catat_gagal "Pengiriman WhatsApp ditahan agar tidak mengirim alarm palsu. $CEK_SEGAR"
+            exit 1
+        fi
+    fi
+fi
 
 KELUAR=0
 DAFTAR_PESAN="$("$PY" wa_harian.py daftar 2>&1)" || KELUAR=$?
@@ -42,26 +67,40 @@ if [ "${WA_DRY:-0}" = "1" ]; then
     exit 0
 fi
 
-DAFTAR="${WA_NOMOR:-$(grep '^WHATSAPP_ALLOWED_USERS=' /home/ubuntu/.hermes/.env \
-    | cut -d= -f2 | tr -d ' ' | tr ',' ' ')}"
+if [ -n "${WA_NOMOR:-}" ]; then
+    DAFTAR="$WA_NOMOR"
+else
+    RAW_LINE="$(grep -m1 '^WHATSAPP_ALLOWED_USERS=' "$HERMES_ENV" 2>/dev/null || true)"
+    DAFTAR="${RAW_LINE#WHATSAPP_ALLOWED_USERS=}"
+    DAFTAR="$(printf '%s' "$DAFTAR" | tr -d "\"'\r " | tr ',' ' ')"
+fi
 read -ra NOMOR_LIST <<<"$DAFTAR"
-if [ "${#NOMOR_LIST[@]}" = "0" ]; then
-    catat_gagal "WHATSAPP_ALLOWED_USERS kosong"
+if [ "${#NOMOR_LIST[@]}" = "0" ] || [ -z "${NOMOR_LIST[0]:-}" ]; then
+    catat_gagal "WHATSAPP_ALLOWED_USERS kosong atau tidak ditemukan di $HERMES_ENV"
     exit 1
 fi
 
-GAGAL=0
+PT_LIST=()
 while IFS= read -r PT; do
     [ -z "$PT" ] && continue
+    PT_LIST+=("$PT")
+done <<<"$DAFTAR_PESAN"
+
+TOTAL_KIRIM=$(( ${#PT_LIST[@]} * ${#NOMOR_LIST[@]} ))
+SUDAH_KIRIM=0
+GAGAL=0
+for PT in "${PT_LIST[@]}"; do
     KELUAR=0
     TEKS="$("$PY" wa_harian.py "$PT" 2>&1)" || KELUAR=$?
     if [ "$KELUAR" != "0" ]; then
         catat_gagal "Pesan untuk PT $PT gagal dibuat (kode $KELUAR): $TEKS"
         GAGAL=1
+        SUDAH_KIRIM=$(( SUDAH_KIRIM + ${#NOMOR_LIST[@]} ))
         continue
     fi
     for NOMOR in "${NOMOR_LIST[@]}"; do
         [ -z "$NOMOR" ] && continue
+        SUDAH_KIRIM=$(( SUDAH_KIRIM + 1 ))
         HASIL=""
         TERKIRIM=0
         for COBA in 1 2 3; do
@@ -78,6 +117,9 @@ while IFS= read -r PT; do
             GAGAL=1
             catat_gagal "Laporan PT $PT gagal dikirim ke $NOMOR setelah 3 percobaan: $(printf '%s' "$HASIL" | tr '\n' ' ' | cut -c1-300)"
         fi
+        if [ "$SUDAH_KIRIM" -lt "$TOTAL_KIRIM" ] && [ "$WA_JEDA" -gt 0 ]; then
+            sleep "$WA_JEDA"
+        fi
     done
-done <<<"$DAFTAR_PESAN"
+done
 exit $GAGAL

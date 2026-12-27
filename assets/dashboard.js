@@ -767,6 +767,9 @@
   var elCntMatriks = document.getElementById('cnt-matriks');
   var elBtnXlsx = document.getElementById('btn-unduh-xlsx');
   var elNavXlsx = document.getElementById('nav-xlsx');
+  var elPageSubtitle = document.getElementById('page-subtitle');
+  var elTableCaption = document.getElementById('tabel-matriks-caption');
+  var elBadgeFreshness = document.getElementById('badge-freshness');
 
   var elBarStatus = document.getElementById('bar-status-alat');
   var elBarZona = document.getElementById('bar-zona-kpn');
@@ -906,7 +909,13 @@
     return '/unduh/matriks.xlsx' + queryStr({
       area: state.area,
       pt: state.pt,
-      masalah: state.hanyaMasalah ? '1' : ''
+      masalah: state.hanyaMasalah ? '1' : '',
+      q: state.search,
+      status: state.status,
+      zona: state.zona,
+      uplink: state.uplink,
+      perhatian: state.perhatian,
+      sort: state.sort !== 'default' ? state.sort : ''
     });
   }
 
@@ -988,17 +997,30 @@
 
   function rebuildPtOptions() {
     if (!elPt) return;
-    var pts = (state.data && state.data.pt_list) || [];
+    var pts = [];
+    if (state.area) {
+      var seenPt = {};
+      ((state.data && state.data.stations) || []).forEach(function (s) {
+        if (s.region === state.area && s.pt && !seenPt[s.pt]) {
+          seenPt[s.pt] = true;
+          pts.push(s.pt);
+        }
+      });
+      pts.sort();
+    } else {
+      pts = (state.data && state.data.pt_list) || [];
+    }
     var current = state.pt;
+    if (current && pts.indexOf(current) === -1) {
+      state.pt = '';
+      current = '';
+    }
     var html = ['<option value="">Semua PT</option>'];
     pts.forEach(function (p) {
       html.push('<option value="' + esc(p) + '"' + (p === current ? ' selected' : '') + '>' + esc(p) + '</option>');
     });
     elPt.innerHTML = html.join('');
-    if (current && pts.indexOf(current) === -1) {
-      state.pt = '';
-      elPt.value = '';
-    }
+    elPt.value = current;
   }
 
   // ---- 1. Kartu ringkasan --------------------------------------------------
@@ -1171,7 +1193,18 @@
 
     // Perbarui lencana sidebar berdasarkan seluruh data
     var allStations = (state.data && state.data.stations) || [];
-    var totalMasalahAll = allStations.filter(function (s) { return s.perlu_dicek; }).length;
+    var totalMasalahAll = 0;
+    var areaCount = {};
+    var ptTotal = {};
+    var ptMasalah = {};
+    allStations.forEach(function (s) {
+      if (s.region) areaCount[s.region] = (areaCount[s.region] || 0) + 1;
+      if (s.pt) ptTotal[s.pt] = (ptTotal[s.pt] || 0) + 1;
+      if (s.perlu_dicek) {
+        totalMasalahAll += 1;
+        if (s.pt) ptMasalah[s.pt] = (ptMasalah[s.pt] || 0) + 1;
+      }
+    });
     document.querySelectorAll('[data-nav-badge="masalah"]').forEach(function (b) {
       b.textContent = String(totalMasalahAll);
       b.classList.toggle('is-danger', totalMasalahAll > 0);
@@ -1179,6 +1212,68 @@
     document.querySelectorAll('[data-nav-badge="semua"]').forEach(function (b) {
       b.textContent = String(allStations.length);
     });
+    document.querySelectorAll('[data-nav-area]').forEach(function (el) {
+      var aName = el.dataset.navArea || '';
+      var badge = el.querySelector('.nav-badge');
+      if (badge) badge.textContent = String(areaCount[aName] || 0);
+    });
+    document.querySelectorAll('[data-nav-pt]').forEach(function (el) {
+      var pName = el.dataset.navPt || '';
+      var kena = ptMasalah[pName] || 0;
+      var totP = ptTotal[pName] || 0;
+      var badge = el.querySelector('.nav-badge');
+      if (badge) {
+        badge.textContent = kena > 0 ? (kena + '!') : String(totP);
+        badge.classList.toggle('is-danger', kena > 0);
+        badge.setAttribute('title', kena > 0 ? (kena + ' dari ' + totP + ' alat perlu dicek') : (totP + ' alat normal'));
+      }
+      var dot = el.querySelector('.dot');
+      if (dot) {
+        dot.classList.toggle('dot-danger', kena > 0);
+        dot.classList.toggle('dot-ok', kena === 0);
+      }
+    });
+  }
+
+  function syncHeaderAndFreshness(visibleCount) {
+    var latestLabel = (state.data && state.data.latest_label) || '';
+    if (elPageSubtitle) {
+      var areaScope = state.area || 'Kalimantan Barat dan Riau';
+      if (state.pt) areaScope = 'PT ' + state.pt + (state.area ? ' (' + state.area + ')' : '');
+      elPageSubtitle.innerHTML = (
+        '<span class="angka">' + visibleCount + ' alat</span> · ' +
+        '<span class="angka">' + esc(latestLabel) + '</span> · ' + esc(areaScope)
+      );
+    }
+    if (elTableCaption && latestLabel) {
+      elTableCaption.textContent = 'Arsip TMAT per jam, 24 jam sampai ' + latestLabel + '. Angka dan warna zona selalu berpasangan.';
+    }
+    if (elBadgeFreshness) {
+      var k = (state.data && state.data.kesegaran) || null;
+      if (k) {
+        var runStatus = String(k.run_status || '').toLowerCase();
+        var cls = 'live-badge';
+        var dotCls = 'dot dot-ok';
+        var label = 'Data terbaru';
+        var title = '';
+        if (!k.segar) {
+          if (k.run_status && runStatus !== 'ok') {
+            cls = 'live-badge is-danger';
+            dotCls = 'dot dot-danger';
+            label = 'Arsip perlu dicek';
+          } else {
+            cls = 'live-badge is-warn';
+            dotCls = 'dot dot-warn';
+            label = 'Data belum diperbarui';
+          }
+          title = String(k.alasan || '');
+        }
+        elBadgeFreshness.className = cls;
+        elBadgeFreshness.innerHTML = '<i class="' + dotCls + '" aria-hidden="true"></i>' + esc(label);
+        if (title) elBadgeFreshness.setAttribute('title', title);
+        else elBadgeFreshness.removeAttribute('title');
+      }
+    }
   }
 
   // ---- 2. Daftar perlu dicek -----------------------------------------------
@@ -1418,6 +1513,7 @@
     renderMatriks(visible);
     syncFilterControls();
     syncUrlAndLinks();
+    syncHeaderAndFreshness(visible.length);
     if (state.waOpen) {
       rebuildWaPtOptions();
       renderWaPreview();
@@ -1708,7 +1804,10 @@
     var rows = (payload && payload.rows) || [];
 
     var badges = [];
-    if (status.label) {
+    var hasUploadIssue = masalah.some(function (m) {
+      return m.kategori === 'tidak-upload';
+    });
+    if (status.label && (status.kelas === 's-aktif' || !hasUploadIssue)) {
       badges.push('<span class="tag ' + esc(status.kelas || '') + '">' + esc(status.label) + (status.lama ? ' · ' + esc(status.lama) : '') + '</span>');
     }
     masalah.forEach(function (m) {
@@ -1865,31 +1964,73 @@
 
   // ---- 6. Modal pratinjau dan salin WhatsApp -------------------------------
 
+  var WA_AREA_PREFIX = '__area__:';
+
   function rebuildWaPtOptions() {
     if (!waPtSelect) return;
     var paket = (state.data && state.data.paket_wa) || {};
+    var perArea = paket.per_area || [];
     var perPt = paket.per_pt || [];
     var html = ['<option value="">Semua PT</option>'];
-    perPt.forEach(function (item) {
-      var nama = String(item.pt || '').trim();
-      var labelPt = /^PT\s+/i.test(nama) ? nama : 'PT ' + nama;
-      var label = typeof item.jumlah_perlu === 'number'
-        ? labelPt + ' (' + item.jumlah_perlu + ' perlu dicek dari ' + item.total + ' alat)'
-        : nama + ' (' + item.total + ')';
-      html.push('<option value="' + esc(item.pt) + '">' + esc(label) + '</option>');
-    });
+
+    var areaTarget = (state.waPt && state.waPt.indexOf(WA_AREA_PREFIX) === 0)
+      ? state.waPt.slice(WA_AREA_PREFIX.length)
+      : '';
+    var hasSelectedArea = Boolean(areaTarget && perArea.some(function (x) { return x.area === areaTarget; }));
+    var hasSelectedPt = Boolean(state.waPt && !areaTarget && perPt.some(function (x) { return x.pt === state.waPt; }));
+
+    if (perArea.length || (areaTarget && !hasSelectedArea)) {
+      html.push('<optgroup label="Per area">');
+      if (areaTarget && !hasSelectedArea) {
+        html.push('<option value="' + esc(WA_AREA_PREFIX + areaTarget) + '">Area ' + esc(areaTarget) + ' (semua aman)</option>');
+      }
+      perArea.forEach(function (item) {
+        var nm = String(item.area || '').trim();
+        var lbl = typeof item.jumlah_perlu === 'number'
+          ? 'Area ' + nm + ' (' + item.jumlah_perlu + ' perlu dicek dari ' + item.total + ' alat)'
+          : 'Area ' + nm + ' (' + item.total + ')';
+        html.push('<option value="' + esc(WA_AREA_PREFIX + nm) + '">' + esc(lbl) + '</option>');
+      });
+      html.push('</optgroup>');
+    }
+
+    if (perPt.length || (state.waPt && !areaTarget && !hasSelectedPt)) {
+      html.push('<optgroup label="Per PT">');
+      if (state.waPt && !areaTarget && !hasSelectedPt) {
+        var labelAman = /^PT\s+/i.test(state.waPt) ? state.waPt : 'PT ' + state.waPt;
+        html.push('<option value="' + esc(state.waPt) + '">' + esc(labelAman) + ' (semua aman)</option>');
+      }
+      perPt.forEach(function (item) {
+        var nama = String(item.pt || '').trim();
+        var labelPt = /^PT\s+/i.test(nama) ? nama : 'PT ' + nama;
+        var label = typeof item.jumlah_perlu === 'number'
+          ? labelPt + ' (' + item.jumlah_perlu + ' perlu dicek dari ' + item.total + ' alat)'
+          : nama + ' (' + item.total + ')';
+        html.push('<option value="' + esc(item.pt) + '">' + esc(label) + '</option>');
+      });
+      html.push('</optgroup>');
+    }
+
     waPtSelect.innerHTML = html.join('');
-    var exists = perPt.some(function (item) { return item.pt === state.waPt; });
-    if (!exists) state.waPt = '';
+    var valid = !state.waPt || hasSelectedArea || hasSelectedPt ||
+      (areaTarget && areaTarget === state.area) ||
+      (!areaTarget && state.waPt === state.pt);
+    if (!valid) state.waPt = '';
     waPtSelect.value = state.waPt;
   }
 
-  function getWaText(kat, ptName) {
+  function getWaText(kat, target) {
     var paket = (state.data && state.data.paket_wa) || {};
     var key = String(kat || 'semua').replace(/-/g, '_');
-    if (ptName) {
+    if (target && String(target).indexOf(WA_AREA_PREFIX) === 0) {
+      var areaName = String(target).slice(WA_AREA_PREFIX.length);
+      var perArea = paket.per_area || [];
+      var foundArea = perArea.find(function (item) { return item.area === areaName; });
+      return foundArea ? (foundArea[key] || '') : '';
+    }
+    if (target) {
       var perPt = paket.per_pt || [];
-      var found = perPt.find(function (item) { return item.pt === ptName; });
+      var found = perPt.find(function (item) { return item.pt === target; });
       return found ? (found[key] || '') : '';
     }
     return paket[key] || '';
@@ -1924,8 +2065,14 @@
     state.waOpen = true;
     var paket = (state.data && state.data.paket_wa) || {};
     var perPt = paket.per_pt || [];
-    if (state.pt && perPt.some(function (x) { return x.pt === state.pt; })) {
+    var perArea = paket.per_area || [];
+    if (state.pt) {
       state.waPt = state.pt;
+    } else if (state.area) {
+      state.waPt = WA_AREA_PREFIX + state.area;
+    } else if (state.waPt && state.waPt.indexOf(WA_AREA_PREFIX) === 0) {
+      var curArea = state.waPt.slice(WA_AREA_PREFIX.length);
+      if (!perArea.some(function (x) { return x.area === curArea; })) state.waPt = '';
     } else if (!perPt.some(function (x) { return x.pt === state.waPt; })) {
       state.waPt = '';
     }
@@ -1997,11 +2144,11 @@
   if (btnSalinWaCepat) {
     var quickResetTimer = null;
     btnSalinWaCepat.addEventListener('click', function () {
-      var paket = (state.data && state.data.paket_wa) || {};
-      var text = (state.pt ? getWaText('semua', state.pt) : '') || paket.semua || '';
+      var target = state.pt || (state.area ? WA_AREA_PREFIX + state.area : '');
+      var text = getWaText('semua', target);
       if (!text) {
-        if (waCopyStatus) waCopyStatus.textContent = 'Tidak ada laporan WhatsApp saat ini.';
         openWaModal();
+        if (waCopyStatus) waCopyStatus.textContent = 'Tidak ada laporan WhatsApp untuk filter ini.';
         return;
       }
       var originalHtml = btnSalinWaCepat.dataset.origHtml || btnSalinWaCepat.innerHTML;
@@ -2130,6 +2277,7 @@
       if (btn.tagName === 'A' && (e.ctrlKey || e.metaKey || e.shiftKey)) return;
       e.preventDefault();
       state.area = btn.dataset.area || '';
+      rebuildPtOptions();
       renderAll();
     });
   }
@@ -2180,6 +2328,7 @@
       state.sort = 'default';
       state.hanyaMasalah = false;
       state.perhatian = '';
+      rebuildPtOptions();
       renderAll();
     });
   }
@@ -2251,6 +2400,7 @@
       e.preventDefault();
       state.area = navArea.dataset.navArea || '';
       state.pt = '';
+      rebuildPtOptions();
       closeMobileSidebar();
       renderAll();
       return;
@@ -2289,6 +2439,7 @@
         state.zona = '';
         state.uplink = '';
         state.perhatian = '';
+        rebuildPtOptions();
         renderAll();
         window.scrollTo({ top: 0, behavior: 'smooth' });
       } else if (kind === 'matriks') {
@@ -2318,6 +2469,7 @@
     applyArea: function (area) {
       state.area = area;
       state.pt = '';
+      rebuildPtOptions();
       renderAll();
     },
     applyPt: function (pt) {

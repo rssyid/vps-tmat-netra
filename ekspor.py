@@ -58,7 +58,8 @@ def _tulis(ws, kolom: list[tuple[str, int]], baris: list[tuple]) -> None:
             if isinstance(v, datetime):
                 sel.number_format = "dd/mm/yyyy hh:mm"
             elif isinstance(v, float):
-                sel.number_format = "0.0"
+                judul_kol = kolom[c - 1][0]
+                sel.number_format = "0.00" if judul_kol in ("Voltase V", "Arus A") else "0.0"
     ws.auto_filter.ref = f"A1:{get_column_letter(len(kolom))}{max(1, len(baris) + 1)}"
 
 

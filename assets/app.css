@@ -923,6 +923,18 @@ body.sidebar-open .backdrop {
   white-space: nowrap;
 }
 
+.live-badge.is-warn {
+  background: var(--warn-bg);
+  border-color: var(--warn-line);
+  color: var(--warn);
+}
+
+.live-badge.is-danger {
+  background: var(--danger-bg);
+  border-color: var(--danger-line);
+  color: var(--danger);
+}
+
 .page-subtitle {
   margin: 6px 0 0;
   color: var(--muted);

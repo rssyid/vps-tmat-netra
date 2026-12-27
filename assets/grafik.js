@@ -73,6 +73,8 @@
   var drag = null;
   var hover = null;
   var geom = null;
+  var hoverLayer = null;
+  var dragLayer = null;
 
   var BULAN = ['Jan', 'Feb', 'Mar', 'Apr', 'Mei', 'Jun', 'Jul', 'Agu', 'Sep', 'Okt', 'Nov', 'Des'];
   var BULAN_PENUH = [
@@ -366,19 +368,24 @@
 
   function drawBaterai(W, H, t0, t1, dalam) {
     var sempit = W < 480;
-    var mk = sempit ? { kiri: 42, kanan: 44 } : M_BAT;
+    var series = seriesByTab.baterai;
+    var battVals = dalam.map(function (r) { return r[4]; }).filter(function (v) { return typeof v === 'number'; });
+    var voltVals = dalam.map(function (r) { return r[5]; }).filter(function (v) { return typeof v === 'number'; });
+    var tempVals = dalam.map(function (r) { return r[6]; }).filter(function (v) { return typeof v === 'number'; });
+
+    var showVolt = Boolean(series.volt && voltVals.length);
+    var showTemp = Boolean(series.temp && tempVals.length);
+    var kananMargin = (showVolt && showTemp)
+      ? (sempit ? 84 : 104)
+      : (sempit ? 44 : M_BAT.kanan);
+    var mk = { kiri: sempit ? 42 : M_BAT.kiri, kanan: kananMargin };
     var plotW = W - mk.kiri - mk.kanan;
     var plotH = H - M_BAT.atas - M_BAT.bawah;
     var atas = M_BAT.atas;
     var bawah = atas + plotH;
     var kiriPlot = mk.kiri;
     var kananPlot = mk.kiri + plotW;
-    var series = seriesByTab.baterai;
     var xOf = function (t) { return kiriPlot + ((t - t0) / (t1 - t0)) * plotW; };
-
-    var battVals = dalam.map(function (r) { return r[4]; }).filter(function (v) { return typeof v === 'number'; });
-    var voltVals = dalam.map(function (r) { return r[5]; }).filter(function (v) { return typeof v === 'number'; });
-    var tempVals = dalam.map(function (r) { return r[6]; }).filter(function (v) { return typeof v === 'number'; });
 
     if (!battVals.length && !voltVals.length && !tempVals.length) {
       svg.appendChild(el('text', {
@@ -417,16 +424,32 @@
     }, 'Baterai (%)'));
 
     // Sumbu kanan: Tegangan (V)
-    if (series.volt && voltVals.length) {
+    if (showVolt) {
+      var voltTitleOffset = showTemp ? (sempit ? 30 : 40) : (sempit ? 34 : 46);
       ticks(vLo, vHi, 4).forEach(function (v) {
         var y = yVolt(v);
         svg.appendChild(el('text', { x: kananPlot + 6, y: (y + 4).toFixed(1), class: 'g-label' }, fmtFixed(v, 1)));
       });
       svg.appendChild(el('text', {
-        x: kananPlot + (sempit ? 34 : 46), y: (atas + plotH / 2).toFixed(1),
+        x: kananPlot + voltTitleOffset, y: (atas + plotH / 2).toFixed(1),
         'text-anchor': 'middle', class: 'g-judul-sumbu',
-        transform: 'rotate(-90 ' + (kananPlot + (sempit ? 34 : 46)) + ' ' + (atas + plotH / 2).toFixed(1) + ')'
+        transform: 'rotate(-90 ' + (kananPlot + voltTitleOffset) + ' ' + (atas + plotH / 2).toFixed(1) + ')'
       }, sempit ? 'Volt' : 'Tegangan (V)'));
+    }
+
+    // Sumbu kanan: Suhu (°C)
+    if (showTemp) {
+      var tempTickX = showVolt ? (kananPlot + (sempit ? 46 : 58)) : (kananPlot + 6);
+      var tempTitleX = showVolt ? (kananPlot + (sempit ? 74 : 92)) : (kananPlot + (sempit ? 34 : 46));
+      ticks(tLo, tHi, 4).forEach(function (v) {
+        var y = yTemp(v);
+        svg.appendChild(el('text', { x: tempTickX, y: (y + 4).toFixed(1), class: 'g-label' }, fmtFixed(v, 0)));
+      });
+      svg.appendChild(el('text', {
+        x: tempTitleX, y: (atas + plotH / 2).toFixed(1),
+        'text-anchor': 'middle', class: 'g-judul-sumbu',
+        transform: 'rotate(-90 ' + tempTitleX + ' ' + (atas + plotH / 2).toFixed(1) + ')'
+      }, sempit ? 'Suhu (°C)' : 'Suhu baterai (°C)'));
     }
 
     // Ambang baterai lemah & waspada
@@ -587,6 +610,10 @@
       fill: 'transparent', class: 'g-hit'
     });
     svg.appendChild(hit);
+    hoverLayer = el('g', { class: 'g-hover-layer' });
+    dragLayer = el('g', { class: 'g-drag-layer' });
+    svg.appendChild(hoverLayer);
+    svg.appendChild(dragLayer);
 
     if (hover) gambarHover();
 
@@ -595,6 +622,10 @@
       info.textContent = formatLengkap(view.t0) + ' sampai ' + formatLengkap(view.t1)
         + (view.t0 === full.t0 && view.t1 === full.t1 ? ' · seluruh rentang' : ' · diperbesar');
     }
+  }
+
+  function clearLayer(layer) {
+    while (layer && layer.firstChild) layer.removeChild(layer.firstChild);
   }
 
   // ---- Legenda & tab -------------------------------------------------------
@@ -684,38 +715,43 @@
 
   function gambarHover() {
     if (!geom || !hover || !geom.dalam.length) return;
+    if (!hoverLayer) {
+      hoverLayer = el('g', { class: 'g-hover-layer' });
+      svg.appendChild(hoverLayer);
+    }
+    clearLayer(hoverLayer);
     var r = geom.dalam[indeksTerdekat(geom.dalam, hover.t)];
     if (!r) return;
     var x = geom.xOf(r[0]);
-    svg.appendChild(el('line', {
+    hoverLayer.appendChild(el('line', {
       x1: x.toFixed(1), x2: x.toFixed(1), y1: geom.atas, y2: geom.bawah, class: 'g-silang'
     }));
 
     if (activeTab === 'tmat') {
       var st = seriesByTab.tmat;
       if (st.tmat && typeof r[1] === 'number' && geom.yTmat) {
-        svg.appendChild(el('circle', { cx: x.toFixed(1), cy: geom.yTmat(r[1]).toFixed(1), r: 3.5, class: 'g-titik g-titik-tmat' }));
+        hoverLayer.appendChild(el('circle', { cx: x.toFixed(1), cy: geom.yTmat(r[1]).toFixed(1), r: 3.5, class: 'g-titik g-titik-tmat' }));
       }
       if (st.soil && typeof r[3] === 'number' && geom.ySoil) {
-        svg.appendChild(el('circle', { cx: x.toFixed(1), cy: geom.ySoil(r[3]).toFixed(1), r: 3.5, class: 'g-titik g-titik-tanah' }));
+        hoverLayer.appendChild(el('circle', { cx: x.toFixed(1), cy: geom.ySoil(r[3]).toFixed(1), r: 3.5, class: 'g-titik g-titik-tanah' }));
       }
       if (st.rain && typeof r[2] === 'number' && geom.yHujan) {
-        svg.appendChild(el('circle', { cx: x.toFixed(1), cy: geom.yHujan(r[2]).toFixed(1), r: 3.5, class: 'g-titik g-titik-hujan' }));
+        hoverLayer.appendChild(el('circle', { cx: x.toFixed(1), cy: geom.yHujan(r[2]).toFixed(1), r: 3.5, class: 'g-titik g-titik-hujan' }));
       }
     } else if (activeTab === 'baterai') {
       var sb = seriesByTab.baterai;
       if (sb.batt && typeof r[4] === 'number' && geom.yBatt) {
-        svg.appendChild(el('circle', { cx: x.toFixed(1), cy: geom.yBatt(r[4]).toFixed(1), r: 3.5, class: 'g-titik g-titik-baterai' }));
+        hoverLayer.appendChild(el('circle', { cx: x.toFixed(1), cy: geom.yBatt(r[4]).toFixed(1), r: 3.5, class: 'g-titik g-titik-baterai' }));
       }
       if (sb.volt && typeof r[5] === 'number' && geom.yVolt) {
-        svg.appendChild(el('circle', { cx: x.toFixed(1), cy: geom.yVolt(r[5]).toFixed(1), r: 3.5, class: 'g-titik g-titik-volt' }));
+        hoverLayer.appendChild(el('circle', { cx: x.toFixed(1), cy: geom.yVolt(r[5]).toFixed(1), r: 3.5, class: 'g-titik g-titik-volt' }));
       }
       if (sb.temp && typeof r[6] === 'number' && geom.yTemp) {
-        svg.appendChild(el('circle', { cx: x.toFixed(1), cy: geom.yTemp(r[6]).toFixed(1), r: 3.5, class: 'g-titik g-titik-suhu' }));
+        hoverLayer.appendChild(el('circle', { cx: x.toFixed(1), cy: geom.yTemp(r[6]).toFixed(1), r: 3.5, class: 'g-titik g-titik-suhu' }));
       }
     } else if (activeTab === 'jaringan') {
       if (seriesByTab.jaringan.rtt && typeof r[7] === 'number' && geom.yRtt) {
-        svg.appendChild(el('circle', { cx: x.toFixed(1), cy: geom.yRtt(r[7]).toFixed(1), r: 3.5, class: 'g-titik g-titik-rtt' }));
+        hoverLayer.appendChild(el('circle', { cx: x.toFixed(1), cy: geom.yRtt(r[7]).toFixed(1), r: 3.5, class: 'g-titik g-titik-rtt' }));
       }
     }
 
@@ -759,7 +795,7 @@
     hover = null;
     var tip = document.getElementById('grafik-tip');
     if (tip) tip.hidden = true;
-    draw();
+    clearLayer(hoverLayer);
   }
 
   function keTitik(clientX) {
@@ -776,7 +812,7 @@
     var t = keTitik(e.clientX);
     if (t == null) { if (hover) sembunyiHover(); return; }
     hover = { t: t };
-    draw();
+    gambarHover();
   });
 
   svg.addEventListener('mouseleave', function () {
@@ -788,7 +824,7 @@
     var t = keTitik(e.touches[0].clientX);
     if (t == null) return;
     hover = { t: t };
-    draw();
+    gambarHover();
   }
 
   svg.addEventListener('touchstart', sentuhTitik, { passive: true });
@@ -831,11 +867,15 @@
     if (!drag || !geom) return;
     var rect = svg.getBoundingClientRect();
     drag.x1 = Math.max(0, Math.min(rect.width, e.clientX - rect.left));
-    draw();
+    if (!dragLayer) {
+      dragLayer = el('g', { class: 'g-drag-layer' });
+      svg.appendChild(dragLayer);
+    }
+    clearLayer(dragLayer);
     if (Math.abs(drag.x1 - drag.x0) > 4) {
       var kiri = Math.min(drag.x0, drag.x1);
       var lebar = Math.abs(drag.x1 - drag.x0);
-      svg.appendChild(el('rect', {
+      dragLayer.appendChild(el('rect', {
         x: kiri.toFixed(1), y: geom.atas, width: lebar.toFixed(1), height: geom.bawah - geom.atas, class: 'g-pilih'
       }));
     }
@@ -846,11 +886,12 @@
     var kiri = Math.min(drag.x0, drag.x1);
     var kanan = Math.max(drag.x0, drag.x1);
     drag = null;
-    if (kanan - kiri < 6) { draw(); return; }
+    clearLayer(dragLayer);
+    if (kanan - kiri < 6) return;
     var a = Math.max(0, Math.min(1, (kiri - geom.kiri) / geom.plotW));
     var b = Math.max(0, Math.min(1, (kanan - geom.kiri) / geom.plotW));
     var span = (geom.t1 - geom.t0) * (b - a);
-    if (span < 6 * 3600000) { draw(); return; }
+    if (span < 6 * 3600000) return;
     view.t0 = geom.t0 + a * (geom.t1 - geom.t0);
     view.t1 = geom.t0 + b * (geom.t1 - geom.t0);
     draw();
@@ -940,7 +981,7 @@
     var tabLabel = activeTab === 'baterai' ? 'Baterai' : (activeTab === 'jaringan' ? 'Jaringan' : 'TMAT dan hujan');
     var sub = [tabLabel, rentang].filter(Boolean).join(' · ');
     var pad = 20, skala = 2;
-    var tinggiKepala = 24 + 22 + 16;
+    var tinggiKepala = 24 + 22 + 24 + 16;
 
     var kanvas = document.createElement('canvas');
     kanvas.width = (W + pad * 2) * skala;
@@ -957,11 +998,49 @@
     ctx.font = '13px "Mona Sans",system-ui,-apple-system,"Segoe UI",sans-serif';
     ctx.fillText(sub, pad, pad + 42);
 
+    var gayaSeri = {
+      tmat: { warna: token('--seri-tmat', '#090B0C'), jenis: 'garis', dash: [] },
+      soil: { warna: token('--seri-tanah', '#B85D00'), jenis: 'garis', dash: [5, 3] },
+      rain: { warna: token('--seri-hujan', '#0084CC'), jenis: 'batang', dash: [] },
+      batt: { warna: token('--seri-baterai', '#008A38'), jenis: 'garis', dash: [] },
+      volt: { warna: token('--seri-volt', '#0070AD'), jenis: 'garis', dash: [5, 3] },
+      temp: { warna: token('--seri-suhu', '#B85D00'), jenis: 'garis', dash: [2, 3] },
+      rtt: { warna: token('--seri-rtt', '#3F6212'), jenis: 'garis', dash: [] }
+    };
+    var defsLeg = TAB_LEGEND[activeTab] || [];
+    var aktifLeg = seriesByTab[activeTab] || {};
+    var lx = pad;
+    var ly = pad + 64;
+    ctx.font = '12px "Mona Sans",system-ui,-apple-system,"Segoe UI",sans-serif';
+    defsLeg.forEach(function (d) {
+      if (!aktifLeg[d.key]) return;
+      var info = gayaSeri[d.key];
+      if (!info) return;
+      ctx.save();
+      if (info.jenis === 'batang') {
+        ctx.fillStyle = info.warna;
+        ctx.fillRect(lx, ly - 9, 12, 10);
+      } else {
+        ctx.strokeStyle = info.warna;
+        ctx.lineWidth = 2;
+        ctx.setLineDash(info.dash);
+        ctx.beginPath();
+        ctx.moveTo(lx, ly - 4);
+        ctx.lineTo(lx + 16, ly - 4);
+        ctx.stroke();
+      }
+      ctx.restore();
+      ctx.fillStyle = token('--ink-2', '#374347');
+      var tx = lx + (info.jenis === 'batang' ? 17 : 21);
+      ctx.fillText(d.label, tx, ly);
+      lx = tx + ctx.measureText(d.label).width + 18;
+    });
+
     var klon = svg.cloneNode(true);
     klon.setAttribute('xmlns', NS);
     klon.setAttribute('width', W);
     klon.setAttribute('height', H);
-    klon.querySelectorAll('.g-silang,.g-titik,.g-pilih,.g-hit').forEach(function (n) { n.remove(); });
+    klon.querySelectorAll('.g-silang,.g-titik,.g-pilih,.g-hit,.g-hover-layer,.g-drag-layer').forEach(function (n) { n.remove(); });
     var gaya = document.createElementNS(NS, 'style');
     gaya.textContent = gayaEkspor();
     klon.insertBefore(gaya, klon.firstChild);

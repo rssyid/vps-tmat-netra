@@ -127,7 +127,7 @@ class HalamanTest(unittest.TestCase):
     def test_matriks_punya_status_dan_caption(self):
         isi, sub, judul = halaman_matriks(self.conn, "", "", False, SEKARANG)
         self.assertIn('scope="col"', isi)
-        self.assertIn("<caption>", isi)
+        self.assertIn('<caption id="tabel-matriks-caption">', isi)
         self.assertIn("Tidak kirim", isi)
         self.assertIn("Perlu dicek", isi)
         self.assertIn("cm, nilai terakhir", isi)
@@ -685,6 +685,120 @@ class ServerHttpTest(unittest.TestCase):
             self.assertTrue(paket["tidak_upload"])
             for nama in tidak_kirim_nama:
                 self.assertIn(nama, paket["tidak_upload"])
+        finally:
+            conn.close()
+
+    def test_head_healthz_and_asset_gzip_caching(self):
+        # HEAD / and HEAD /assets/app.css
+        for path in ("/", "/assets/app.css"):
+            req = Request(f"http://127.0.0.1:{self.port}{path}", method="HEAD")
+            with urlopen(req, timeout=10) as resp:
+                self.assertEqual(resp.status, 200)
+                self.assertEqual(resp.read(), b"")
+
+        # /healthz default 200, strict=1 -> 503 because contoh/tmat.db has no fresh run
+        st, hdrs, body = self._get("/healthz")
+        self.assertEqual(st, 200)
+        hdata = json.loads(body)
+        self.assertIn("segar", hdata)
+        self.assertEqual(hdata["station_count"], 57)
+        with self.assertRaises(HTTPError) as ctx:
+            self._get("/healthz?strict=1")
+        self.assertEqual(ctx.exception.code, 503)
+
+        # Static asset gzip + Vary + Cache-Control based on ?v=
+        st, hdrs, _ = self._get("/assets/app.css", headers={"Accept-Encoding": "gzip"})
+        self.assertEqual(st, 200)
+        self.assertEqual(hdrs.get("Content-Encoding"), "gzip")
+        self.assertEqual(hdrs.get("Vary"), "Accept-Encoding")
+        self.assertEqual(hdrs.get("Cache-Control"), "public, max-age=86400")
+
+        st2, hdrs2, _ = self._get(
+            "/assets/app.css?v=123", headers={"Accept-Encoding": "gzip"}
+        )
+        self.assertEqual(st2, 200)
+        self.assertEqual(hdrs2.get("Content-Encoding"), "gzip")
+        self.assertEqual(hdrs2.get("Cache-Control"), "public, max-age=31536000, immutable")
+
+        # Dashboard HTML renders honest freshness badge (not green Data terbaru on stale db)
+        _, _, dash = self._get("/")
+        self.assertIn('id="badge-freshness"', dash)
+        self.assertIn("live-badge is-warn", dash)
+
+    def test_xlsx_filters_datetime_and_station_formatting(self):
+        # Filtered matrix XLSX with uplink & status & sort
+        req = Request(
+            f"http://127.0.0.1:{self.port}/unduh/matriks.xlsx?area=Riau&uplink=starlink&sort=nama"
+        )
+        with urlopen(req, timeout=10) as resp:
+            self.assertEqual(resp.status, 200)
+            raw = resp.read()
+        wb = load_workbook(BytesIO(raw))
+        ws = wb.active
+        self.assertGreater(ws.max_row, 1)
+        for row in ws.iter_rows(min_row=2, values_only=True):
+            self.assertEqual(row[3], "Riau")
+            self.assertEqual(row[4], "STARLINK")
+            if row[6] is not None:
+                self.assertIsInstance(row[6], datetime)
+
+        # Station XLSX formatting (Voltase V / Arus A -> 0.00) and filename sanitization
+        conn = sqlite3.connect(":memory:")
+        conn.row_factory = sqlite3.Row
+        conn.executescript(SCHEMA)
+        try:
+            conn.execute(
+                "INSERT INTO reading (imei, hour_iso, tmat_cm, batt_v, batt_cur, collected_at) VALUES (?,?,?,?,?,?)",
+                ("999", AWAL_JAM, -20.5, 12.34, -0.56, AWAL_JAM),
+            )
+            data = xlsx_stasiun(conn, "999", "2020-01-01T00:00:00Z", "2030-01-01T00:00:00Z")
+            swb = load_workbook(BytesIO(data))
+            sws = swb.active
+            self.assertEqual(sws["F2"].number_format, "0.00")
+            self.assertEqual(sws["G2"].number_format, "0.00")
+            self.assertEqual(sws["B2"].number_format, "0.0")
+        finally:
+            conn.close()
+
+        # Check filename sanitization on HTTP response
+        _, _, api_body = self._get("/api/matriks.json")
+        imei = json.loads(api_body)["stations"][0]["imei"]
+        with urlopen(f"http://127.0.0.1:{self.port}/unduh/stasiun/{imei}.xlsx", timeout=10) as resp:
+            disp = resp.headers.get("Content-Disposition", "")
+            self.assertTrue(disp.startswith('attachment; filename="tmat-'))
+            self.assertNotIn(" ", disp.split('filename="', 1)[1])
+
+    def test_halaman_stasiun_no_duplicate_pill_and_empty_range_kpis(self):
+        conn = sqlite3.connect(":memory:")
+        conn.row_factory = sqlite3.Row
+        conn.executescript(SCHEMA)
+        try:
+            conn.execute(
+                "INSERT INTO station VALUES (?,?,?,?,?,?,?)",
+                ("555", "THIP LAMA - 01", "Riau", "THIP", "LAMA", "01", "2026-10-01T00:00:00Z"),
+            )
+            conn.execute(
+                "INSERT INTO reading (imei, hour_iso, tmat_cm, batt_soc, batt_v, batt_temp, rtt_ms, uplink_mode, collected_at) VALUES (?,?,?,?,?,?,?,?,?)",
+                ("555", "2026-10-01T00:00:00Z", -35.2, 81.0, 12.9, 28.0, 42.0, "gsm", "2026-10-01T00:10:00Z"),
+            )
+            isi, _, _ = halaman_stasiun(
+                conn,
+                "555",
+                "",
+                "THIP",
+                datetime(2026, 12, 26, 0, 0, tzinfo=timezone.utc),
+                dari="2026-12-13",
+                sampai="2026-12-26",
+            )
+            # Only one offline pill in title row
+            title_row = re.search(r'<div class="page-title-row">(.*?)</div>', isi, re.S).group(1)
+            self.assertEqual(title_row.count("Tidak kirim"), 1)
+            # KPIs still visible and jump link present
+            self.assertIn('class="sorot-grid"', isi)
+            self.assertIn("-35,2 cm", isi)
+            self.assertIn("Lihat 14 hari terakhir saat alat aktif", isi)
+            self.assertIn("dari=2026-09-18&amp;sampai=2026-10-01", isi)
+            self.assertNotIn("—", strip_json_scripts(isi))
         finally:
             conn.close()
 
