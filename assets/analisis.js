@@ -312,6 +312,40 @@
   var EXPORT_PLOT_W = EXPORT_TOTAL_W - EXPORT_PAD_X * 2; // 1144
   var EXPORT_PLOT_H = EXPORT_TOTAL_H - EXPORT_PAD_TOP - EXPORT_HEAD_H - EXPORT_FOOT_H - EXPORT_PAD_BOTTOM; // 515
 
+  var FRAKSI_HUJAN = 0.20;
+  var FRAKSI_CELAH_HUJAN = 0.05;
+
+  function hitungRentangTmat(tmatVals, adaHujanAktif) {
+    var lantai = -40;
+    var atap = 10;
+    var tmatMinData = tmatVals.length ? Math.min.apply(null, tmatVals) : lantai;
+    var tmatMaxData = tmatVals.length ? Math.max.apply(null, tmatVals) : atap;
+    var tmatHi = Math.max(atap, Math.ceil(tmatMaxData / 10) * 10);
+    var tmatLo = Math.min(lantai, Math.floor(tmatMinData / 10) * 10);
+    if (adaHujanAktif && tmatVals.length) {
+      var fraksiBawah = FRAKSI_HUJAN + FRAKSI_CELAH_HUJAN;
+      var needLo = (tmatMinData - fraksiBawah * tmatHi) / (1 - fraksiBawah);
+      var loAman = Math.floor(needLo / 10) * 10;
+      if (loAman < tmatLo) tmatLo = loAman;
+    }
+    return { lo: tmatLo, hi: tmatHi };
+  }
+
+  function ticksTmat(lo, hi) {
+    var span = hi - lo;
+    if (span <= 80) {
+      var out = [];
+      for (var v = lo; v <= hi; v += 10) out.push(v);
+      return out;
+    }
+    if (span <= 160) {
+      var out2 = [];
+      for (var v2 = Math.ceil(lo / 20) * 20; v2 <= hi; v2 += 20) out2.push(v2);
+      return out2;
+    }
+    return ticks(lo, hi, 6);
+  }
+
   function drawChart(targetSvg, forceLight) {
     if (!targetSvg) return null;
     var detail = state.detail;
@@ -352,15 +386,16 @@
 
     var sempit = W < 520;
     var mLeft = sempit ? 48 : 58;
-    var mRight = sempit ? 60 : 68;
+    var mRight = sempit ? 64 : 74;
     var mTop = 18;
     var mBottom = 30;
     var plotW = W - mLeft - mRight;
     var totalPlotH = H - mTop - mBottom;
-    var gapPanel = 18;
-    var topH = Math.round((totalPlotH - gapPanel) * 0.72);
-    var botTop = mTop + topH + gapPanel;
-    var botH = totalPlotH - topH - gapPanel;
+    var plotBawah = mTop + totalPlotH;
+    var rainH = Math.round(totalPlotH * FRAKSI_HUJAN);
+    var gapH = Math.round(totalPlotH * FRAKSI_CELAH_HUJAN);
+    var soilH = Math.max(40, totalPlotH - rainH - gapH);
+    var rainTop = plotBawah - rainH;
 
     var t0 = rows[0][0];
     var t1 = rows[rows.length - 1][0];
@@ -372,32 +407,33 @@
       var x1 = Math.max(mLeft, xOf(ev.mulai_ts_ms));
       var x2 = Math.min(mLeft + plotW, Math.max(x1 + 4, xOf(ev.selesai_ts_ms)));
       targetSvg.appendChild(svgEl('rect', {
-        x: x1.toFixed(1), y: mTop, width: (x2 - x1).toFixed(1), height: topH + gapPanel + botH,
+        x: x1.toFixed(1), y: mTop, width: (x2 - x1).toFixed(1), height: totalPlotH,
         fill: cBand, class: 'event-band'
       }));
     });
 
-    // Skala TMAT (kiri panel atas)
-    var tmatVals = rows.map(function (r) { return r[1]; }).filter(function (v) { return typeof v === 'number'; });
-    var tLo = tmatVals.length ? Math.floor((Math.min.apply(null, tmatVals) - 2) / 5) * 5 : -50;
-    var tHi = tmatVals.length ? Math.ceil((Math.max.apply(null, tmatVals) + 2) / 5) * 5 : 0;
-    if (tHi <= tLo) { tLo -= 5; tHi += 5; }
-    var yTmat = function (v) { return (mTop + topH) - ((v - tLo) / (tHi - tLo)) * topH; };
+    // Skala curah hujan (pita 20% terbawah)
+    var rainVals = rows.map(function (r) { return r[2]; }).filter(function (v) { return typeof v === 'number'; });
+    var maxRain = rainVals.length ? Math.max.apply(null, rainVals) : 0;
+    var rMax = maxRain > 0 ? Math.max(5, Math.ceil(maxRain * 1.15)) : 5;
+    var yRain = function (v) { return plotBawah - (Math.max(0, Math.min(rMax, v)) / rMax) * rainH; };
 
-    // Skala Kelembapan tanah (kanan panel atas)
+    // Skala TMAT (sumbu kiri penuh dari atas sampai dasar, dengan bantalan anti-overlap hujan)
+    var tmatVals = rows.map(function (r) { return r[1]; }).filter(function (v) { return typeof v === 'number'; });
+    var rentangTmat = hitungRentangTmat(tmatVals, maxRain > 0);
+    var tLo = rentangTmat.lo;
+    var tHi = rentangTmat.hi;
+    var yTmat = function (v) { return plotBawah - ((Math.max(tLo, Math.min(tHi, v)) - tLo) / (tHi - tLo || 1)) * totalPlotH; };
+
+    // Skala Kelembapan tanah (kanan atas, di atas zona bar hujan)
     var soilVals = rows.map(function (r) { return r[3]; }).filter(function (v) { return typeof v === 'number'; });
     var sLo = soilVals.length ? Math.max(0, Math.floor((Math.min.apply(null, soilVals) - 5) / 10) * 10) : 0;
     var sHi = soilVals.length ? Math.min(100, Math.ceil((Math.max.apply(null, soilVals) + 5) / 10) * 10) : 100;
     if (sHi <= sLo) { sLo = Math.max(0, sLo - 10); sHi = Math.min(100, sHi + 10); }
-    var ySoil = function (v) { return (mTop + topH) - ((v - sLo) / (sHi - sLo)) * topH; };
+    var ySoil = function (v) { return (mTop + soilH) - ((v - sLo) / (sHi - sLo)) * soilH; };
 
-    // Skala hujan (panel bawah)
-    var rainVals = rows.map(function (r) { return r[2]; }).filter(function (v) { return typeof v === 'number'; });
-    var rMax = rainVals.length ? Math.max(5, Math.ceil(Math.max.apply(null, rainVals) * 1.15)) : 5;
-    var yRain = function (v) { return (botTop + botH) - (Math.max(0, Math.min(rMax, v)) / rMax) * botH; };
-
-    // Grid & label panel atas
-    ticks(tLo, tHi, 4).forEach(function (v) {
+    // Grid & label TMAT penuh
+    ticksTmat(tLo, tHi).forEach(function (v) {
       var y = yTmat(v);
       targetSvg.appendChild(svgEl('line', { x1: mLeft, x2: mLeft + plotW, y1: y.toFixed(1), y2: y.toFixed(1), stroke: cGrid, 'stroke-width': 1 }));
       targetSvg.appendChild(svgEl('text', {
@@ -413,25 +449,31 @@
       }, fmt0.format(v) + '%'));
     });
 
-    // Judul sumbu
+    // Judul sumbu kiri (TMAT penuh) dan kanan (Tanah atas, Hujan bawah)
     targetSvg.appendChild(svgEl('text', {
-      x: 11, y: mTop + topH / 2, 'text-anchor': 'middle', fill: cMuted, 'font-size': 11,
-      transform: 'rotate(-90 11 ' + (mTop + topH / 2) + ')'
+      x: 11, y: mTop + totalPlotH / 2, 'text-anchor': 'middle', fill: cMuted, 'font-size': 11,
+      transform: 'rotate(-90 11 ' + (mTop + totalPlotH / 2) + ')'
     }, 'TMAT (cm)'));
     targetSvg.appendChild(svgEl('text', {
-      x: W - 10, y: mTop + topH / 2, 'text-anchor': 'middle', fill: cSoil, 'font-size': 11,
-      transform: 'rotate(-90 ' + (W - 10) + ' ' + (mTop + topH / 2) + ')'
+      x: W - 10, y: mTop + soilH / 2, 'text-anchor': 'middle', fill: cSoil, 'font-size': 11,
+      transform: 'rotate(-90 ' + (W - 10) + ' ' + (mTop + soilH / 2) + ')'
     }, 'Tanah (%)'));
 
-    // Grid & label panel hujan
-    targetSvg.appendChild(svgEl('line', { x1: mLeft, x2: mLeft + plotW, y1: botTop, y2: botTop, stroke: cAxis, 'stroke-width': 1 }));
-    targetSvg.appendChild(svgEl('line', { x1: mLeft, x2: mLeft + plotW, y1: botTop + botH, y2: botTop + botH, stroke: cAxis, 'stroke-width': 1 }));
+    // Garis dasar dan label skala hujan di kanan bawah
+    targetSvg.appendChild(svgEl('line', { x1: mLeft, x2: mLeft + plotW, y1: plotBawah, y2: plotBawah, stroke: cAxis, 'stroke-width': 1 }));
+    targetSvg.appendChild(svgEl('line', {
+      x1: mLeft, x2: mLeft + plotW, y1: rainTop.toFixed(1), y2: rainTop.toFixed(1),
+      stroke: 'rgba(0,132,204,0.18)', 'stroke-width': 1, 'stroke-dasharray': '3 4'
+    }));
     targetSvg.appendChild(svgEl('text', {
-      x: mLeft + plotW + 6, y: botTop + 9, fill: cRain, 'font-family': '"JetBrains Mono",monospace', 'font-size': 10.5
+      x: mLeft + plotW + 6, y: (rainTop + 6).toFixed(1), fill: cRain, 'font-family': '"JetBrains Mono",monospace', 'font-size': 10
     }, fmt0.format(rMax) + ' mm'));
     targetSvg.appendChild(svgEl('text', {
-      x: 11, y: botTop + botH / 2, 'text-anchor': 'middle', fill: cRain, 'font-size': 10.5,
-      transform: 'rotate(-90 11 ' + (botTop + botH / 2) + ')'
+      x: mLeft + plotW + 6, y: (plotBawah + 3).toFixed(1), fill: cRain, 'font-family': '"JetBrains Mono",monospace', 'font-size': 10
+    }, '0 mm'));
+    targetSvg.appendChild(svgEl('text', {
+      x: W - 10, y: rainTop + rainH / 2, 'text-anchor': 'middle', fill: cRain, 'font-size': 10,
+      transform: 'rotate(-90 ' + (W - 10) + ' ' + (rainTop + rainH / 2) + ')'
     }, 'Hujan'));
 
     // Sumbu waktu
@@ -455,7 +497,7 @@
       if (typeof r[2] !== 'number' || r[2] <= 0) return;
       var bx = xOf(r[0]) - barW / 2;
       var by = yRain(r[2]);
-      var bh = Math.max(2, (botTop + botH) - by);
+      var bh = Math.max(2, plotBawah - by);
       targetSvg.appendChild(svgEl('rect', {
         x: bx.toFixed(1), y: by.toFixed(1), width: barW.toFixed(1), height: bh.toFixed(1),
         fill: cRain, rx: 1.5
@@ -484,7 +526,7 @@
       var hoverLayer = svgEl('g', { class: 'ana-hover-layer' });
       targetSvg.appendChild(hoverLayer);
       geom = {
-        mLeft: mLeft, plotW: plotW, mTop: mTop, bawah: botTop + botH, t0: t0, t1: t1,
+        mLeft: mLeft, plotW: plotW, mTop: mTop, bawah: plotBawah, t0: t0, t1: t1,
         xOf: xOf, yTmat: yTmat, ySoil: ySoil, rows: rows, hoverLayer: hoverLayer
       };
     }

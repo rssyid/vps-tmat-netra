@@ -213,6 +213,40 @@
 
   // ---- Penggambaran per tab ------------------------------------------------
 
+  var FRAKSI_HUJAN = 0.20;
+  var FRAKSI_CELAH_HUJAN = 0.05;
+
+  function hitungRentangTmat(tmatVals, adaHujanAktif, batasKering) {
+    var lantai = typeof batasKering === 'number' ? Math.min(-40, Math.floor(batasKering / 10) * 10) : -40;
+    var atap = 10;
+    var tmatMinData = tmatVals.length ? Math.min.apply(null, tmatVals) : lantai;
+    var tmatMaxData = tmatVals.length ? Math.max.apply(null, tmatVals) : atap;
+    var tmatHi = Math.max(atap, Math.ceil(tmatMaxData / 10) * 10);
+    var tmatLo = Math.min(lantai, Math.floor(tmatMinData / 10) * 10);
+    if (adaHujanAktif && tmatVals.length) {
+      var fraksiBawah = FRAKSI_HUJAN + FRAKSI_CELAH_HUJAN;
+      var needLo = (tmatMinData - fraksiBawah * tmatHi) / (1 - fraksiBawah);
+      var loAman = Math.floor(needLo / 10) * 10;
+      if (loAman < tmatLo) tmatLo = loAman;
+    }
+    return { lo: tmatLo, hi: tmatHi };
+  }
+
+  function ticksTmat(lo, hi) {
+    var span = hi - lo;
+    if (span <= 80) {
+      var out = [];
+      for (var v = lo; v <= hi; v += 10) out.push(v);
+      return out;
+    }
+    if (span <= 160) {
+      var out2 = [];
+      for (var v2 = Math.ceil(lo / 20) * 20; v2 <= hi; v2 += 20) out2.push(v2);
+      return out2;
+    }
+    return ticks(lo, hi, 6);
+  }
+
   function drawTmat(W, H, t0, t1, dalam, targetSvg) {
     var tSvg = targetSvg || svg;
     var sempit = W < 480;
@@ -225,42 +259,42 @@
     var kananPlot = mk.kiri + plotW;
     var series = seriesByTab.tmat;
 
-    var jarak = 16;
-    var tinggiHujan = Math.round(plotH * 0.28);
-    var tinggiUtama = plotH - tinggiHujan - jarak;
-    var utamaAtas = atas;
-    var utamaBawah = atas + tinggiUtama;
-    var hujanAtas = utamaBawah + jarak;
+    var tinggiHujan = Math.round(plotH * FRAKSI_HUJAN);
+    var celahAman = Math.round(plotH * FRAKSI_CELAH_HUJAN);
+    var tinggiTanah = series.rain ? Math.max(40, plotH - tinggiHujan - celahAman) : plotH;
+    var hujanAtas = bawah - tinggiHujan;
     var hujanBawah = bawah;
 
     var xOf = function (t) { return kiriPlot + ((t - t0) / (t1 - t0)) * plotW; };
 
     var tmatVals = dalam.map(function (r) { return r[1]; }).filter(function (v) { return typeof v === 'number'; });
-    var tmatMinData = tmatVals.length ? Math.min.apply(null, tmatVals) : (aturan.tmat_kering_batas - 5);
-    var tmatMaxData = tmatVals.length ? Math.max.apply(null, tmatVals) : 0;
-    var tmatLo = Math.min(aturan.tmat_kering_batas - 5, Math.floor(tmatMinData / 10) * 10);
-    var tmatHi = tmatMaxData > 0 ? Math.ceil(tmatMaxData / 10) * 10 : 0;
+    var hujanVals = dalam.map(function (r) { return r[2]; }).filter(function (v) { return typeof v === 'number'; });
+    var hujanMaxData = hujanVals.length ? Math.max.apply(null, hujanVals) : 0;
+    var adaHujanAktif = Boolean(series.rain && hujanMaxData > 0);
+    var rentangTmat = hitungRentangTmat(tmatVals, adaHujanAktif, aturan.tmat_kering_batas);
+    var tmatLo = rentangTmat.lo;
+    var tmatHi = rentangTmat.hi;
+
     var yTmat = function (v) {
-      return utamaAtas + ((tmatHi - Math.max(tmatLo, Math.min(tmatHi, v))) / (tmatHi - tmatLo || 1)) * tinggiUtama;
+      return atas + ((tmatHi - Math.max(tmatLo, Math.min(tmatHi, v))) / (tmatHi - tmatLo || 1)) * plotH;
     };
     var ySoil = function (v) {
-      return utamaAtas + ((100 - Math.max(0, Math.min(100, v))) / 100) * tinggiUtama;
+      return atas + ((100 - Math.max(0, Math.min(100, v))) / 100) * tinggiTanah;
     };
-    var hujanVals = dalam.map(function (r) { return r[2]; }).filter(function (v) { return typeof v === 'number'; });
-    var hujanHi = batasHujan(hujanVals.length ? Math.max.apply(null, hujanVals) : 0);
+    var hujanHi = batasHujan(hujanMaxData);
     var yHujan = function (v) {
       return hujanBawah - (Math.max(0, Math.min(hujanHi, v)) / hujanHi) * tinggiHujan;
     };
 
-    // Kisi TMAT dan sumbu kiri
-    ticks(tmatLo, tmatHi, 4).forEach(function (v) {
+    // Kisi TMAT dan sumbu kiri penuh dari atas sampai dasar
+    ticksTmat(tmatLo, tmatHi).forEach(function (v) {
       var y = yTmat(v);
       tSvg.appendChild(el('line', { x1: kiriPlot, x2: kananPlot, y1: y.toFixed(1), y2: y.toFixed(1), class: 'g-grid' }));
       tSvg.appendChild(el('text', { x: kiriPlot - 6, y: (y + 4).toFixed(1), 'text-anchor': 'end', class: 'g-label' }, fmtAngka.format(v)));
     });
     tSvg.appendChild(el('text', {
-      x: 13, y: (utamaAtas + tinggiUtama / 2).toFixed(1), 'text-anchor': 'middle', class: 'g-judul-sumbu',
-      transform: 'rotate(-90 13 ' + (utamaAtas + tinggiUtama / 2).toFixed(1) + ')'
+      x: 13, y: (atas + plotH / 2).toFixed(1), 'text-anchor': 'middle', class: 'g-judul-sumbu',
+      transform: 'rotate(-90 13 ' + (atas + plotH / 2).toFixed(1) + ')'
     }, 'TMAT (cm)'));
 
     // Garis batas ambang KPN dinamis
@@ -281,20 +315,20 @@
       }
     }
 
-    // Sumbu kanan dalam: kelembapan tanah 0-100%
+    // Sumbu kanan dalam: kelembapan tanah 0-100% di atas zona bar hujan
     if (series.soil) {
       [0, 25, 50, 75, 100].forEach(function (v) {
         var y = ySoil(v);
         tSvg.appendChild(el('text', { x: kananPlot + (sempit ? 4 : 6), y: (y + 4).toFixed(1), class: 'g-label' }, String(v)));
       });
       tSvg.appendChild(el('text', {
-        x: kananPlot + (sempit ? 30 : 40), y: (utamaAtas + tinggiUtama / 2).toFixed(1),
+        x: kananPlot + (sempit ? 30 : 40), y: (atas + tinggiTanah / 2).toFixed(1),
         'text-anchor': 'middle', class: 'g-judul-sumbu',
-        transform: 'rotate(-90 ' + (kananPlot + (sempit ? 30 : 40)) + ' ' + (utamaAtas + tinggiUtama / 2).toFixed(1) + ')'
+        transform: 'rotate(-90 ' + (kananPlot + (sempit ? 30 : 40)) + ' ' + (atas + tinggiTanah / 2).toFixed(1) + ')'
       }, sempit ? 'Tanah (%)' : 'Kelembapan tanah (%)'));
     }
 
-    // Sumbu kanan luar: curah hujan (mm)
+    // Sumbu kanan luar: curah hujan (mm) pada pita 20% terbawah
     if (series.rain) {
       ticks(0, hujanHi, 2).forEach(function (v) {
         var y = yHujan(v);
@@ -309,10 +343,10 @@
         x: kananPlot + (sempit ? 74 : 92), y: ((hujanAtas + hujanBawah) / 2).toFixed(1),
         'text-anchor': 'middle', class: 'g-judul-sumbu',
         transform: 'rotate(-90 ' + (kananPlot + (sempit ? 74 : 92)) + ' ' + ((hujanAtas + hujanBawah) / 2).toFixed(1) + ')'
-      }, sempit ? 'Hujan (mm)' : 'Curah hujan (mm)'));
+      }, (sempit || tinggiHujan < 105) ? 'Hujan (mm)' : 'Curah hujan (mm)'));
     } else {
       tSvg.appendChild(el('line', {
-        x1: kiriPlot, x2: kananPlot, y1: utamaBawah.toFixed(1), y2: utamaBawah.toFixed(1), class: 'g-axis'
+        x1: kiriPlot, x2: kananPlot, y1: bawah.toFixed(1), y2: bawah.toFixed(1), class: 'g-axis'
       }));
     }
 
@@ -655,7 +689,7 @@
   };
 
   var TAB_NOTE = {
-    tmat: 'TMAT dan kelembapan tanah memakai panel atas, sedangkan curah hujan memakai pita bawah dengan skala sendiri. Seret atau gulir grafik untuk memperbesar, lalu klik dua kali untuk kembali. Arahkan kursor atau ketuk grafik untuk membaca angka per jam.',
+    tmat: 'Sumbu kiri TMAT membentang penuh (minimal -40 hingga 10 cm) dengan bantalan otomatis agar garis tidak bertumpuk dengan batang curah hujan di pita bawah. Seret atau gulir grafik untuk memperbesar, lalu klik dua kali untuk kembali. Arahkan kursor atau ketuk grafik untuk membaca angka per jam.',
     baterai: 'Baterai (SOC %) memakai sumbu kiri dan tegangan (V) memakai sumbu kanan. Garis putus menandai batas lemah dan waspada. Aktifkan suhu (°C) pada legenda bila ingin membandingkan tren panas perangkat.',
     jaringan: 'Latensi RTT (ms) dihitung saat pengiriman data. Garis putus menandai batas sambungan baik dan lemah. Arahkan kursor atau ketuk grafik untuk melihat jenis sambungan dan jumlah satelit.'
   };

@@ -1671,29 +1671,35 @@
     var pad = { kiri: 42, kanan: 16, atas: 16, bawah: 26 };
     var plotW = W - pad.kiri - pad.kanan;
     var plotH = H - pad.atas - pad.bawah;
-    var rainH = Math.round(plotH * 0.24);
-    var tmatH = plotH - rainH - 8;
+    var rainH = Math.round(plotH * 0.20);
     var tmatTop = pad.atas;
-    var tmatBot = tmatTop + tmatH;
+    var tmatH = plotH;
     var rainBot = pad.atas + plotH;
 
     var t0 = rows[0][0];
     var t1 = rows[rows.length - 1][0];
     if (t1 <= t0) t1 = t0 + 3600000;
 
-    var tmatVals = rows.map(function (r) { return r[1]; }).filter(function (v) { return typeof v === 'number'; });
-    var minData = tmatVals.length ? Math.min.apply(null, tmatVals) : batasKering - 5;
-    var tmatLo = Math.min(batasKering - 5, Math.floor(minData / 10) * 10);
-    var maxData = tmatVals.length ? Math.max.apply(null, tmatVals) : 0;
-    var tmatHi = Math.max(0, Math.ceil(maxData / 5) * 5);
-    var tmatSpan = tmatHi - tmatLo || 1;
-
     var rainVals = rows.map(function (r) { return r[2]; }).filter(function (v) { return typeof v === 'number'; });
     var maxRain = rainVals.length ? Math.max.apply(null, rainVals) : 0;
     var rainHi = Math.max(5, Math.ceil(maxRain * 1.15));
 
+    var tmatVals = rows.map(function (r) { return r[1]; }).filter(function (v) { return typeof v === 'number'; });
+    var lantai = Math.min(-40, Math.floor(batasKering / 10) * 10);
+    var minData = tmatVals.length ? Math.min.apply(null, tmatVals) : lantai;
+    var maxData = tmatVals.length ? Math.max.apply(null, tmatVals) : 10;
+    var tmatHi = Math.max(10, Math.ceil(maxData / 10) * 10);
+    var tmatLo = Math.min(lantai, Math.floor(minData / 10) * 10);
+    if (maxRain > 0 && tmatVals.length) {
+      var fraksiBawah = 0.25;
+      var needLo = (minData - fraksiBawah * tmatHi) / (1 - fraksiBawah);
+      var loAman = Math.floor(needLo / 10) * 10;
+      if (loAman < tmatLo) tmatLo = loAman;
+    }
+    var tmatSpan = tmatHi - tmatLo || 1;
+
     var xOf = function (t) { return pad.kiri + ((t - t0) / (t1 - t0)) * plotW; };
-    var yTmat = function (v) { return tmatTop + ((tmatHi - v) / tmatSpan) * tmatH; };
+    var yTmat = function (v) { return tmatTop + ((tmatHi - Math.max(tmatLo, Math.min(tmatHi, v))) / tmatSpan) * tmatH; };
     var yRain = function (v) { return rainBot - (Math.max(0, Math.min(rainHi, v)) / rainHi) * rainH; };
 
     var cGrid = cssVar('--grid-line', '#EDF0F0');
@@ -1711,8 +1717,12 @@
       'aria-label': 'Grafik TMAT dan curah hujan 3 hari terakhir'
     });
 
-    // Kisi horizontal
-    [tmatHi, Math.round((tmatHi + tmatLo) / 2), tmatLo].forEach(function (v) {
+    // Kisi horizontal (kelipatan 10 cm bila <= 50 cm, else 20 cm agar tetap lega di tinggi 190px)
+    var stepMini = tmatSpan <= 50 ? 10 : (tmatSpan <= 120 ? 20 : Math.ceil(tmatSpan / 4 / 10) * 10);
+    var miniTicks = [];
+    for (var mv = tmatLo; mv <= tmatHi; mv += stepMini) miniTicks.push(mv);
+    if (miniTicks[miniTicks.length - 1] !== tmatHi) miniTicks.push(tmatHi);
+    miniTicks.forEach(function (v) {
       var y = yTmat(v);
       svg.appendChild(svgEl('line', {
         x1: pad.kiri, x2: W - pad.kanan, y1: y.toFixed(1), y2: y.toFixed(1),
