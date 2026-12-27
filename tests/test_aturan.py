@@ -798,17 +798,21 @@ class NullTmatDanMenuWhatsAppTest(unittest.TestCase):
 
         old_url = os.environ.get("PUBLIC_BASE_URL")
         try:
-            os.environ["PUBLIC_BASE_URL"] = "https://tmat.contoh.id/"
+            os.environ["PUBLIC_BASE_URL"] = "https://web-iot.duckdns.org/?foo=1#frag"
             detail = teks_cek_alat(self.conn, st, "GAN1 - K01", self.sekarang)
             self.assertIn("⚠️ *Data belum terbaru:*", detail)
             self.assertIn("• TMAT: -53,0 cm (Kering, naik 4,5 cm/24 jam)", detail)
             self.assertIn("• Hujan 24 jam: 18,4 mm (2 jam hujan)", detail)
-            self.assertIn("• Grafik: https://tmat.contoh.id/stasiun/444", detail)
+            self.assertIn(
+                "\n\n🔗 *Buka grafik:*\nhttps://web-iot.duckdns.org/stasiun/444",
+                detail,
+            )
 
-            # Skema non-http harus ditolak
-            os.environ["PUBLIC_BASE_URL"] = "javascript:alert(1)"
-            detail_bad = teks_cek_alat(self.conn, st, "GAN1 - K01", self.sekarang)
-            self.assertNotIn("Grafik:", detail_bad)
+            # Skema non-http dan URL tanpa host harus ditolak
+            for buruk in ("javascript:alert(1)", "https://", "http:///path"):
+                os.environ["PUBLIC_BASE_URL"] = buruk
+                detail_bad = teks_cek_alat(self.conn, st, "GAN1 - K01", self.sekarang)
+                self.assertNotIn("Buka grafik", detail_bad)
         finally:
             if old_url is None:
                 os.environ.pop("PUBLIC_BASE_URL", None)

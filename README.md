@@ -131,7 +131,7 @@ Seluruh ambang batas dikelola di `aturan.py` dan dapat disesuaikan lewat `.env`:
 | `ARCHIVE_STALE_MAX_HOURS` | `2.5` | Batas umur pengarsipan terakhir sebelum dianggap basi oleh `cek-segar`, `/healthz`, dan banner bot WA |
 | `RETRY_BACKOFF_SECONDS` | `15,30,60` | Jeda coba ulang (detik) saat Grafana gagal diakses |
 | `ARCHIVE_ALERT_TELEGRAM` | `0` | Isi `1` agar kegagalan `archive_hourly.py` mengirim notifikasi ke Telegram |
-| `PUBLIC_BASE_URL` | kosong | URL publik dashboard (opsional) untuk menampilkan tautan grafik di balasan `Cek alat` WhatsApp |
+| `PUBLIC_BASE_URL` | kosong | URL publik dashboard (pakai domain HTTPS, mis. `https://web-iot.duckdns.org`, agar tautan grafik di balasan `Cek alat` WhatsApp bisa langsung diklik) |
 
 Catatan: `Perlu dicek` di web, ringkasan bot, dan pesan WhatsApp hanya memuat gangguan pengiriman dan `Baterai lemah`. `Baterai waspada` serta `Sinyal lemah` tetap terlihat sebagai indikator perhatian dan filter di web.
 

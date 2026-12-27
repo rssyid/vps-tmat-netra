@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit, urlunsplit
 
 ROOT = Path(__file__).resolve().parent
 WIB = timezone(timedelta(hours=7))
@@ -839,7 +840,10 @@ def _public_base_url(env: Mapping[str, str] | None = None) -> str:
         return ""
     if not mentah.startswith(("http://", "https://")):
         return ""
-    return mentah.rstrip("/")
+    bagian = urlsplit(mentah)
+    if not bagian.hostname:
+        return ""
+    return urlunsplit((bagian.scheme, bagian.netloc, bagian.path.rstrip("/"), "", ""))
 
 
 def _jendela_24jam_iso(sekarang: datetime) -> tuple[str, str]:
@@ -1575,7 +1579,7 @@ def _kartu_detail_alat(
 
     base_url = _public_base_url()
     if base_url:
-        baris.append(f"• Grafik: {base_url}/stasiun/{s['imei']}")
+        baris += ["", "🔗 *Buka grafik:*", f"{base_url}/stasiun/{s['imei']}"]
 
     return _sisip_banner_basi("\n".join(baris), conn, sekarang)
 
