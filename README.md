@@ -58,11 +58,15 @@ Format pesan WhatsApp mengirim 1 bubble per PT. Kepala pesan memakai tanggal pen
 ## Endpoint web dan JSON
 
 - `GET /` - dashboard utama (ringkasan interaktif, `Perlu dicek`, matriks 24 jam).
+- `GET /laporan` - laporan ketersediaan data, update terakhir, dan masalah per PT serta detail per alat.
+- `GET /analisis` - analisis hubungan curah hujan, TMAT, dan kelembapan tanah tiap alat.
 - `GET /stasiun/<imei>` - detail stasiun, grafik 3 tab, dan tabel jam.
 - `GET /healthz` - status kesehatan server dan kesegaran pengarsipan (`?strict=1` mengembalikan HTTP `503` bila arsip basi atau gagal).
-- `GET /api/matriks.json` - payload JSON lengkap untuk dasbor dan paket WhatsApp (`Cache-Control: no-store`, gzip opsional).
+- `GET /api/matriks.json`, `GET /api/laporan.json`, `GET /api/analisis.json`, `GET /api/analisis/<imei>.json` - payload JSON (`Cache-Control: no-store`, gzip opsional).
 - `GET /api/stasiun/<imei>.json?hari=3` (atau `?dari=&sampai=`) - deret waktu 10 kolom untuk laci ringkas dan integrasi.
-- `GET /unduh/matriks.xlsx` (mengikuti seluruh filter aktif di dasbor) dan `GET /unduh/stasiun/<imei>.xlsx` - ekspor Excel.
+- `GET /unduh/matriks.xlsx`, `GET /unduh/stasiun/<imei>.xlsx`, `GET /unduh/laporan-pt.xlsx`, `GET /unduh/laporan-alat.xlsx`, `GET /unduh/laporan-lengkap.xlsx` (2 sheet), `GET /unduh/analisis.xlsx`, dan `GET /unduh/analisis/<imei>.xlsx` - ekspor Excel mengikuti filter aktif.
+
+Setiap tabel di seluruh halaman juga dilengkapi tombol `Salin gambar` (PNG 2x mode terang agar siap ditempel ke WhatsApp, Word, atau slide laporan). Pada HTTPS atau `localhost`, gambar langsung masuk ke clipboard dalam satu klik. Pada akses HTTP langsung ke IP VPS, tombol membuka pratinjau PNG siap klik kanan (`Salin gambar`) beserta tombol `Unduh PNG` dan panduan mengaktifkan salin satu klik di Chrome atau Edge.
 
 ## Jalankan dengan data asli
 
@@ -145,5 +149,5 @@ Catatan: `Perlu dicek` di web, ringkasan bot, dan pesan WhatsApp hanya memuat ga
 ```bash
 .venv/bin/python -m unittest discover -s tests -v
 bash -n kirim_wa.sh
-node --check assets/dashboard.js assets/grafik.js
+node --check assets/dashboard.js assets/grafik.js assets/tabel_gambar.js assets/laporan.js assets/analisis.js
 ```

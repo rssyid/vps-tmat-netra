@@ -406,6 +406,20 @@
     }
     actions.push({
       group: 'Aksi cepat',
+      label: 'Buka laporan ketersediaan dan masalah',
+      meta: 'Ringkasan per PT dan detail per alat',
+      search: 'laporan ketersediaan data masalah pt detail export excel',
+      run: function () { window.location.href = '/laporan'; }
+    });
+    actions.push({
+      group: 'Aksi cepat',
+      label: 'Buka analisis hujan, TMAT, dan kelembapan',
+      meta: 'Bandingkan respons antar sensor per alat',
+      search: 'analisis hujan tmat kelembapan tanah korelasi sensor',
+      run: function () { window.location.href = '/analisis'; }
+    });
+    actions.push({
+      group: 'Aksi cepat',
       label: 'Ganti mode tema',
       meta: currentTheme() === 'dark' ? 'Beralih ke mode terang' : 'Beralih ke mode gelap',
       search: 'ganti mode tema gelap terang dark light',
@@ -940,6 +954,8 @@
     var xlsxHref = getXlsxHref();
     if (elBtnXlsx) elBtnXlsx.setAttribute('href', xlsxHref);
     if (elNavXlsx) elNavXlsx.setAttribute('href', xlsxHref);
+    var elBtnXlsxTbl = document.getElementById('btn-unduh-matriks-tbl');
+    if (elBtnXlsxTbl) elBtnXlsxTbl.setAttribute('href', xlsxHref);
   }
 
   function syncFilterControls() {
@@ -2485,6 +2501,89 @@
       return false;
     }
   };
+
+  var btnSalinMatriksImg = document.getElementById('btn-salin-matriks-img');
+  if (btnSalinMatriksImg) {
+    btnSalinMatriksImg.addEventListener('click', function () {
+      if (!window.TMATGambar) return;
+      var data = state.data || {};
+      var all = data.stations || [];
+      var visible = sortStations(all.filter(matchesFullFilter));
+      var jamLabels = data.jam_labels || [];
+
+      var bands = [];
+      jamLabels.forEach(function (jl) {
+        if (!bands.length || bands[bands.length - 1].tanggal !== jl.tanggal) {
+          bands.push({ label: jl.tanggal, colspan: 1, align: 'center' });
+        } else {
+          bands[bands.length - 1].colspan += 1;
+        }
+      });
+      var headerTop = [{ label: 'Ringkasan alat', colspan: 5, align: 'left' }].concat(bands);
+      var headers = [
+        { label: 'Alat', minW: 140, maxW: 200 },
+        { label: 'Status', minW: 78 },
+        { label: 'Akhir', align: 'right', mono: true, minW: 52 },
+        { label: 'Bat %', align: 'right', mono: true, minW: 48 },
+        { label: 'RTT ms', align: 'right', mono: true, minW: 52 }
+      ].concat(jamLabels.map(function (jl) {
+        return { label: jl.jam, align: 'right', mono: true, minW: 42, maxW: 48 };
+      }));
+
+      var groupByPt = (state.sort || 'default') === 'default';
+      var currentPt = null;
+      var rows = [];
+      visible.forEach(function (s) {
+        if (groupByPt && s.pt !== currentPt) {
+          currentPt = s.pt;
+          rows.push({ group: 'PT ' + (currentPt || 'Tanpa PT') });
+        }
+        var cellsByHour = {};
+        (s.cells || []).forEach(function (c) { cellsByHour[c.h] = c; });
+        var baseCells = [
+          { text: s.name, bold: true },
+          { text: s.status, tone: s.status_kelas, pill: true },
+          { text: fmtNum(s.tmat_cm, 1), tone: s.zona || 'kosong', align: 'right', mono: true, bold: true },
+          { text: typeof s.batt_soc === 'number' ? (fmtNum(s.batt_soc, 0) + '%') : '-', align: 'right', mono: true },
+          { text: typeof s.rtt_ms === 'number' ? fmtNum(s.rtt_ms, 0) : '-', align: 'right', mono: true }
+        ];
+        jamLabels.forEach(function (jl) {
+          var c = cellsByHour[jl.iso];
+          baseCells.push({
+            text: (c && typeof c.t === 'number') ? fmtNum(c.t, 1) : '-',
+            tone: (c && c.z) ? c.z : 'kosong',
+            align: 'right',
+            mono: true
+          });
+        });
+        rows.push({ cells: baseCells });
+      });
+
+      var filterInfo = [];
+      if (state.area) filterInfo.push('Area ' + state.area);
+      if (state.pt) filterInfo.push('PT ' + state.pt);
+      if (state.hanyaMasalah) filterInfo.push('Hanya perlu dicek');
+      if (state.status) filterInfo.push('Status ' + state.status);
+      if (state.zona) filterInfo.push('Zona ' + state.zona);
+      if (state.uplink) filterInfo.push(state.uplink.toUpperCase());
+
+      var p = window.TMATGambar.renderTabelKeBlob({
+        judul: 'Matriks TMAT 24 jam',
+        subjudul: (data.latest_label || '') + ' · ' + visible.length + ' alat' + (filterInfo.length ? (' · ' + filterInfo.join(', ')) : ''),
+        catatan: 'Angka adalah TMAT dalam cm (nilai terakhir per jam). Oranye: kering, biru: sangat dangkal, putih: ideal.',
+        compact: true,
+        headerTop: headerTop,
+        headers: headers,
+        rows: rows
+      });
+      window.TMATGambar.salinAtauPratinjau(p, {
+        judul: 'Matriks TMAT 24 jam',
+        namaFile: 'matriks-tmat-' + new Date().toISOString().slice(0, 10) + '.png',
+        tombolEl: btnSalinMatriksImg,
+        statusEl: document.getElementById('matriks-img-status')
+      });
+    });
+  }
 
   // Inisialisasi pertama
   indexData();

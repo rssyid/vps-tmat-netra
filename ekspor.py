@@ -69,6 +69,180 @@ def _simpan(wb: Workbook) -> bytes:
     return buf.getvalue()
 
 
+def _tulis_sheet(
+    ws,
+    kolom: list[tuple[str, int, str]],
+    baris: list[tuple],
+    baris_total: tuple | None = None,
+) -> None:
+    """Tulis satu sheet dengan format kolom (judul, lebar, jenis_format) dan baris total opsional."""
+    for i, (judul, lebar, _fmt) in enumerate(kolom, 1):
+        sel = ws.cell(row=1, column=i, value=judul)
+        sel.font = Font(bold=True)
+        sel.alignment = Alignment(horizontal="left" if i == 1 else "right")
+        ws.column_dimensions[get_column_letter(i)].width = lebar
+    ws.freeze_panes = "A2"
+    for r, nilai in enumerate(baris, 2):
+        for c, v in enumerate(nilai, 1):
+            sel = ws.cell(row=r, column=c, value=v)
+            fmt = kolom[c - 1][2]
+            if isinstance(v, datetime):
+                sel.number_format = "dd/mm/yyyy hh:mm"
+            elif isinstance(v, (int, float)) and fmt:
+                sel.number_format = fmt
+    last_data_row = max(1, len(baris) + 1)
+    ws.auto_filter.ref = f"A1:{get_column_letter(len(kolom))}{last_data_row}"
+    if baris_total is not None:
+        r_tot = len(baris) + 2
+        for c, v in enumerate(baris_total, 1):
+            sel = ws.cell(row=r_tot, column=c, value=v)
+            sel.font = Font(bold=True)
+            fmt = kolom[c - 1][2]
+            if isinstance(v, datetime):
+                sel.number_format = "dd/mm/yyyy hh:mm"
+            elif isinstance(v, (int, float)) and fmt:
+                sel.number_format = fmt
+
+
+def _wib_or_none(iso: str | None) -> datetime | None:
+    if not iso:
+        return None
+    try:
+        return _wib(iso)
+    except ValueError:
+        return None
+
+
+KOLOM_LAPORAN_PT: list[tuple[str, int, str]] = [
+    ("PT", 10, ""),
+    ("Area", 10, ""),
+    ("Total alat", 11, "0"),
+    ("Aktif", 8, "0"),
+    ("Terlambat", 10, "0"),
+    ("Tidak kirim", 12, "0"),
+    ("Tanpa data", 11, "0"),
+    ("Baterai lemah", 14, "0"),
+    ("Perlu dicek", 12, "0"),
+    ("Ketersediaan %", 15, '0.0"%"'),
+    ("Update terakhir", 19, ""),
+    ("Ringkasan masalah", 30, ""),
+    ("Catatan perhatian", 26, ""),
+]
+
+KOLOM_LAPORAN_ALAT: list[tuple[str, int, str]] = [
+    ("Alat", 26, ""),
+    ("IMEI", 18, ""),
+    ("PT", 8, ""),
+    ("Area", 10, ""),
+    ("Uplink", 10, ""),
+    ("Status", 14, ""),
+    ("Update terakhir", 19, ""),
+    ("Jam tersedia", 13, "0"),
+    ("Total jam", 10, "0"),
+    ("Ketersediaan %", 15, '0.0"%"'),
+    ("TMAT cm", 10, "0.0"),
+    ("Baterai %", 10, "0"),
+    ("Jaringan ms", 12, "0"),
+    ("Masalah (perlu dicek)", 30, ""),
+    ("Catatan perhatian", 26, ""),
+]
+
+KOLOM_ANALISIS_RINGKASAN: list[tuple[str, int, str]] = [
+    ("Alat", 26, ""),
+    ("IMEI", 18, ""),
+    ("PT", 8, ""),
+    ("Area", 10, ""),
+    ("Status respons", 18, ""),
+    ("Kejadian hujan", 14, "0"),
+    ("Total hujan mm", 14, "0.0"),
+    ("Maks naik TMAT cm", 17, "0.0"),
+    ("Jeda TMAT jam", 14, "0.0"),
+    ("Maks naik tanah %", 17, "0.0"),
+    ("Korelasi hujan-TMAT", 19, "0.00"),
+    ("Korelasi TMAT-tanah", 19, "0.00"),
+    ("Catatan sensor", 38, ""),
+    ("Kesimpulan", 48, ""),
+]
+
+KOLOM_ANALISIS_KEJADIAN: list[tuple[str, int, str]] = [
+    ("Mulai WIB", 19, ""),
+    ("Selesai WIB", 19, ""),
+    ("Durasi jam", 11, "0"),
+    ("Total hujan mm", 14, "0.0"),
+    ("Puncak hujan mm", 15, "0.0"),
+    ("TMAT awal cm", 13, "0.0"),
+    ("TMAT puncak cm", 14, "0.0"),
+    ("Naik TMAT cm", 13, "0.0"),
+    ("Jeda TMAT jam", 13, "0"),
+    ("Tanah awal %", 13, "0.0"),
+    ("Tanah puncak %", 14, "0.0"),
+    ("Naik tanah %", 13, "0.0"),
+    ("Penilaian", 18, ""),
+]
+
+
+def _baris_pt(ringkasan_pt: list[dict]) -> list[tuple]:
+    return [
+        (
+            r["pt"],
+            r["region"],
+            r["total"],
+            r["aktif"],
+            r["terlambat"],
+            r["tidak_kirim"],
+            r["tidak_ada_data"],
+            r["baterai_lemah"],
+            r["perlu_dicek"],
+            r["ketersediaan_pct"],
+            _wib_or_none(r.get("update_terakhir_iso")),
+            r["ringkasan_masalah"],
+            r["ringkasan_perhatian"] or "-",
+        )
+        for r in ringkasan_pt
+    ]
+
+
+def _baris_total_pt(ringkasan_global: dict) -> tuple:
+    return (
+        "Total / Rata-rata",
+        "Semua area",
+        ringkasan_global["total"],
+        ringkasan_global["aktif"],
+        ringkasan_global["terlambat"],
+        ringkasan_global["tidak_kirim"],
+        ringkasan_global["tidak_ada_data"],
+        ringkasan_global["baterai_lemah"],
+        ringkasan_global["perlu_dicek"],
+        ringkasan_global["ketersediaan_pct"],
+        _wib_or_none(ringkasan_global.get("update_terakhir_iso")),
+        ringkasan_global["ringkasan_masalah"],
+        ringkasan_global["ringkasan_perhatian"] or "-",
+    )
+
+
+def _baris_alat(detail_alat: list[dict]) -> list[tuple]:
+    return [
+        (
+            d["name"],
+            d["imei"],
+            d["pt"],
+            d["region"],
+            d["uplink"] or "-",
+            d["status"],
+            _wib_or_none(d.get("update_terakhir_iso")),
+            d["jam_tmat"],
+            d["jam_target"],
+            d["ketersediaan_pct"],
+            d["tmat_cm"],
+            d["batt_soc"],
+            d["rtt_ms"],
+            d["masalah_teks"] or "-",
+            d["perhatian_teks"] or "-",
+        )
+        for d in detail_alat
+    ]
+
+
 def xlsx_stasiun(
     conn: sqlite3.Connection, imei: str, dari_iso: str, sampai_iso: str
 ) -> bytes:
@@ -103,4 +277,87 @@ def xlsx_matriks(jam: list[str], baris: list[tuple]) -> bytes:
     ws = wb.active
     ws.title = "Arsip TMAT"
     _tulis(ws, kolom, baris)
+    return _simpan(wb)
+
+
+def xlsx_laporan_pt(ringkasan_pt: list[dict], ringkasan_global: dict) -> bytes:
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Ringkasan per PT"
+    _tulis_sheet(ws, KOLOM_LAPORAN_PT, _baris_pt(ringkasan_pt), _baris_total_pt(ringkasan_global))
+    return _simpan(wb)
+
+
+def xlsx_laporan_alat(detail_alat: list[dict]) -> bytes:
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Detail per alat"
+    _tulis_sheet(ws, KOLOM_LAPORAN_ALAT, _baris_alat(detail_alat))
+    return _simpan(wb)
+
+
+def xlsx_laporan_lengkap(
+    ringkasan_pt: list[dict],
+    detail_alat: list[dict],
+    ringkasan_global: dict,
+) -> bytes:
+    wb = Workbook()
+    ws_pt = wb.active
+    ws_pt.title = "Ringkasan per PT"
+    _tulis_sheet(ws_pt, KOLOM_LAPORAN_PT, _baris_pt(ringkasan_pt), _baris_total_pt(ringkasan_global))
+    ws_alat = wb.create_sheet("Detail per alat")
+    _tulis_sheet(ws_alat, KOLOM_LAPORAN_ALAT, _baris_alat(detail_alat))
+    return _simpan(wb)
+
+
+def xlsx_analisis_ringkasan(ringkasan_alat: list[dict]) -> bytes:
+    data = [
+        (
+            r["name"],
+            r["imei"],
+            r["pt"],
+            r["region"],
+            r["status"],
+            r["jumlah_kejadian"],
+            r["total_hujan_mm"],
+            r["maks_delta_tmat_cm"],
+            r["median_lag_tmat_jam"],
+            r["maks_delta_soil_pct"],
+            r["r_hujan_tmat"],
+            r["r_tmat_soil"],
+            r["catatan_teks"] or "-",
+            r["kesimpulan"],
+        )
+        for r in ringkasan_alat
+    ]
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Analisis sensor"
+    _tulis_sheet(ws, KOLOM_ANALISIS_RINGKASAN, data)
+    return _simpan(wb)
+
+
+def xlsx_analisis_kejadian(kejadian: list[dict]) -> bytes:
+    data = [
+        (
+            _wib_or_none(k.get("mulai_iso")),
+            _wib_or_none(k.get("selesai_iso")),
+            k["durasi_jam"],
+            k["total_hujan_mm"],
+            k["puncak_hujan_mm"],
+            k["tmat_awal_cm"],
+            k["tmat_puncak_cm"],
+            k["delta_tmat_cm"],
+            k["lag_tmat_jam"],
+            k["soil_awal_pct"],
+            k["soil_puncak_pct"],
+            k["delta_soil_pct"],
+            k["status"],
+        )
+        for k in kejadian
+    ]
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Kejadian hujan"
+    _tulis_sheet(ws, KOLOM_ANALISIS_KEJADIAN, data)
     return _simpan(wb)

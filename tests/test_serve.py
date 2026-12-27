@@ -802,6 +802,88 @@ class ServerHttpTest(unittest.TestCase):
         finally:
             conn.close()
 
+    def test_laporan_dan_analisis_http_dan_xlsx(self):
+        # Halaman beranda & stasiun punya tombol salin gambar + modal pratinjau
+        status_home, _, body_home = self._get("/")
+        self.assertEqual(status_home, 200)
+        self.assertIn('id="btn-salin-matriks-img"', body_home)
+        self.assertIn('id="btn-unduh-matriks-tbl"', body_home)
+        self.assertIn('id="img-copy-modal"', body_home)
+        self.assertNotIn("—", strip_json_scripts(body_home))
+
+        # /laporan + API + 3 Excel
+        status_lap, _, body_lap = self._get("/laporan")
+        self.assertEqual(status_lap, 200)
+        self.assertIn('id="tabel-lap-pt"', body_lap)
+        self.assertIn('id="tabel-lap-alat"', body_lap)
+        self.assertIn('id="btn-salin-lap-pt"', body_lap)
+        self.assertIn('id="btn-salin-lap-alat"', body_lap)
+        self.assertIn('id="img-copy-modal"', body_lap)
+        self.assertNotIn("—", strip_json_scripts(body_lap))
+
+        status_lapi, _, body_lapi = self._get("/api/laporan.json?hari=7")
+        self.assertEqual(status_lapi, 200)
+        l_json = json.loads(body_lapi)
+        self.assertEqual(l_json["ringkasan_global"]["total"], 57)
+
+        for path_xlsx, expected_sheets in (
+            ("/unduh/laporan-pt.xlsx?hari=7", ["Ringkasan per PT"]),
+            ("/unduh/laporan-alat.xlsx?hari=7&area=Riau", ["Detail per alat"]),
+            ("/unduh/laporan-lengkap.xlsx?hari=7", ["Ringkasan per PT", "Detail per alat"]),
+        ):
+            with urlopen(f"http://127.0.0.1:{self.port}{path_xlsx}", timeout=10) as resp:
+                self.assertEqual(resp.status, 200)
+                wb = load_workbook(BytesIO(resp.read()))
+                self.assertEqual(wb.sheetnames, expected_sheets)
+
+        # /analisis + API + 2 Excel + 404
+        status_ana, _, body_ana = self._get("/analisis")
+        self.assertEqual(status_ana, 200)
+        self.assertIn('id="tabel-ana-ringkasan"', body_ana)
+        self.assertIn('id="tabel-ana-kejadian"', body_ana)
+        self.assertIn('id="btn-salin-ana-ringkasan"', body_ana)
+        self.assertIn('id="btn-salin-ana-grafik"', body_ana)
+        self.assertIn('id="btn-salin-ana-kejadian"', body_ana)
+        self.assertIn('id="img-copy-modal"', body_ana)
+        self.assertNotIn("—", strip_json_scripts(body_ana))
+
+        status_aapi, _, body_aapi = self._get("/api/analisis.json?hari=14")
+        self.assertEqual(status_aapi, 200)
+        a_json = json.loads(body_aapi)
+        imei_aktif = a_json["imei_aktif"]
+        self.assertTrue(imei_aktif)
+
+        status_det, _, body_det = self._get(f"/api/analisis/{imei_aktif}.json?hari=14")
+        self.assertEqual(status_det, 200)
+        self.assertEqual(json.loads(body_det)["ringkasan"]["imei"], imei_aktif)
+
+        from urllib.error import HTTPError
+        with self.assertRaises(HTTPError) as ctx:
+            self._get("/api/analisis/TIDAK-ADA-999.json")
+        self.assertEqual(ctx.exception.code, 404)
+
+        with urlopen(f"http://127.0.0.1:{self.port}/unduh/analisis.xlsx?hari=14", timeout=10) as resp:
+            self.assertEqual(resp.status, 200)
+            wb = load_workbook(BytesIO(resp.read()))
+            self.assertEqual(wb.sheetnames, ["Analisis sensor"])
+
+        with urlopen(f"http://127.0.0.1:{self.port}/unduh/analisis/{imei_aktif}.xlsx?hari=14", timeout=10) as resp:
+            self.assertEqual(resp.status, 200)
+            wb = load_workbook(BytesIO(resp.read()))
+            self.assertEqual(wb.sheetnames, ["Kejadian hujan"])
+
+        # Halaman stasiun punya tombol salin tabel jam + modal pratinjau
+        status_st, _, body_st = self._get(f"/stasiun/{imei_aktif}")
+        self.assertEqual(status_st, 200)
+        self.assertIn('id="btn-salin-tabel-jam"', body_st)
+        self.assertIn('id="img-copy-modal"', body_st)
+        self.assertNotIn("—", strip_json_scripts(body_st))
+
+        # Aset JS baru tersedia HTTP 200
+        for js_name in ("tabel_gambar.js", "laporan.js", "analisis.js"):
+            status_js, _, _ = self._get(f"/assets/{js_name}")
+            self.assertEqual(status_js, 200)
+
 
 if __name__ == "__main__":
     unittest.main()

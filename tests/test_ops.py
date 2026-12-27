@@ -183,7 +183,13 @@ class KirimWaScriptTest(unittest.TestCase):
 @unittest.skipUnless(shutil.which("node"), "node tidak terpasang")
 class JsChecksTest(unittest.TestCase):
     def test_js_syntax_and_wa_quick_copy_no_fallback(self):
-        for rel in ("assets/dashboard.js", "assets/grafik.js"):
+        for rel in (
+            "assets/dashboard.js",
+            "assets/grafik.js",
+            "assets/tabel_gambar.js",
+            "assets/laporan.js",
+            "assets/analisis.js",
+        ):
             r = subprocess.run(
                 ["node", "--check", str(PROJECT_ROOT / rel)],
                 capture_output=True,

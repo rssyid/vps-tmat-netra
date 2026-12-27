@@ -927,23 +927,24 @@
   }
 
   function gayaEkspor() {
-    var tmat = token('--seri-tmat', '#090B0C');
-    var tanah = token('--seri-tanah', '#B85D00');
-    var hujan = token('--seri-hujan', '#0084CC');
-    var hujanGaris = token('--seri-hujan-garis', 'rgba(0,132,204,0.18)');
-    var baterai = token('--seri-baterai', '#008A38');
-    var volt = token('--seri-volt', '#0070AD');
-    var suhu = token('--seri-suhu', '#B85D00');
-    var rtt = token('--seri-rtt', '#3F6212');
-    var kering = token('--dry', '#B43C09');
-    var dangkal = token('--wet', '#1D4ED8');
-    var bahaya = token('--danger', '#CC0012');
-    var waspada = token('--warn', '#B85D00');
-    var ok = token('--ok', '#008A38');
-    var redup = token('--muted', '#5A6B70');
-    var garis = token('--grid-line', token('--line-soft', '#EDF0F0'));
-    var sumbu = token('--border', token('--line', '#E3E7E8'));
-    var permukaan = token('--bg-card', token('--bg', '#FFFFFF'));
+    // Selalu mode terang agar rapi ditempel ke WhatsApp, Word, dan slide laporan
+    var tmat = '#090B0C';
+    var tanah = '#B85D00';
+    var hujan = '#0084CC';
+    var hujanGaris = 'rgba(0,132,204,0.18)';
+    var baterai = '#008A38';
+    var volt = '#0070AD';
+    var suhu = '#B85D00';
+    var rtt = '#3F6212';
+    var kering = '#B43C09';
+    var dangkal = '#1D4ED8';
+    var bahaya = '#CC0012';
+    var waspada = '#B85D00';
+    var ok = '#008A38';
+    var redup = '#5A6B70';
+    var garis = '#EDF0F0';
+    var sumbu = '#E3E7E8';
+    var permukaan = '#FFFFFF';
     return ''
       + 'text{font-family:"Mona Sans",system-ui,-apple-system,"Segoe UI",sans-serif;font-size:12px}'
       + '.g-grid{stroke:' + garis + ';stroke-width:1}'
@@ -988,24 +989,24 @@
     kanvas.height = (H + tinggiKepala + pad * 2) * skala;
     var ctx = kanvas.getContext('2d');
     ctx.scale(skala, skala);
-    ctx.fillStyle = token('--bg-card', token('--bg', '#FFFFFF'));
+    ctx.fillStyle = '#FFFFFF';
     ctx.fillRect(0, 0, W + pad * 2, H + tinggiKepala + pad * 2);
 
-    ctx.fillStyle = token('--ink', '#090B0C');
+    ctx.fillStyle = '#090B0C';
     ctx.font = '600 18px "Mona Sans",system-ui,-apple-system,"Segoe UI",sans-serif';
     ctx.fillText(nama, pad, pad + 20);
-    ctx.fillStyle = token('--muted', '#5A6B70');
+    ctx.fillStyle = '#5A6B70';
     ctx.font = '13px "Mona Sans",system-ui,-apple-system,"Segoe UI",sans-serif';
     ctx.fillText(sub, pad, pad + 42);
 
     var gayaSeri = {
-      tmat: { warna: token('--seri-tmat', '#090B0C'), jenis: 'garis', dash: [] },
-      soil: { warna: token('--seri-tanah', '#B85D00'), jenis: 'garis', dash: [5, 3] },
-      rain: { warna: token('--seri-hujan', '#0084CC'), jenis: 'batang', dash: [] },
-      batt: { warna: token('--seri-baterai', '#008A38'), jenis: 'garis', dash: [] },
-      volt: { warna: token('--seri-volt', '#0070AD'), jenis: 'garis', dash: [5, 3] },
-      temp: { warna: token('--seri-suhu', '#B85D00'), jenis: 'garis', dash: [2, 3] },
-      rtt: { warna: token('--seri-rtt', '#3F6212'), jenis: 'garis', dash: [] }
+      tmat: { warna: '#090B0C', jenis: 'garis', dash: [] },
+      soil: { warna: '#B85D00', jenis: 'garis', dash: [5, 3] },
+      rain: { warna: '#0084CC', jenis: 'batang', dash: [] },
+      batt: { warna: '#008A38', jenis: 'garis', dash: [] },
+      volt: { warna: '#0070AD', jenis: 'garis', dash: [5, 3] },
+      temp: { warna: '#B85D00', jenis: 'garis', dash: [2, 3] },
+      rtt: { warna: '#3F6212', jenis: 'garis', dash: [] }
     };
     var defsLeg = TAB_LEGEND[activeTab] || [];
     var aktifLeg = seriesByTab[activeTab] || {};
@@ -1030,7 +1031,7 @@
         ctx.stroke();
       }
       ctx.restore();
-      ctx.fillStyle = token('--ink-2', '#374347');
+      ctx.fillStyle = '#374347';
       var tx = lx + (info.jenis === 'batang' ? 17 : 21);
       ctx.fillText(d.label, tx, ly);
       lx = tx + ctx.measureText(d.label).width + 18;
@@ -1075,22 +1076,52 @@
   var salin = document.getElementById('grafik-salin');
   if (salin) salin.addEventListener('click', function () {
     beriStatus('Menyiapkan gambar...');
+    var namaFile = 'grafik-' + activeTab + '-' + new Date().toISOString().slice(0, 10) + '.png';
+    var namaAlat = ((document.getElementById('grafik-nama') || {}).textContent || '').trim();
+    if (window.TMATGambar) {
+      var blobPromise = new Promise(function (resolve, reject) {
+        buatPng(function (blob) {
+          if (blob) resolve(blob);
+          else reject(new Error('Gagal membuat gambar'));
+        });
+      });
+      window.TMATGambar.salinAtauPratinjau(blobPromise, {
+        judul: 'Grafik ' + (activeTab === 'baterai' ? 'Baterai' : (activeTab === 'jaringan' ? 'Jaringan' : 'TMAT dan hujan')) + (namaAlat ? (': ' + namaAlat) : ''),
+        namaFile: namaFile,
+        tombolEl: salin,
+        statusEl: document.getElementById('grafik-status')
+      });
+      return;
+    }
     buatPng(function (blob) {
       if (!blob) { beriStatus('Gagal membuat gambar.'); return; }
-      var bisaSalin = window.isSecureContext && navigator.clipboard && window.ClipboardItem;
-      if (bisaSalin) {
-        navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]).then(function () {
-          beriStatus('Gambar tersalin. Tempel langsung di WhatsApp atau dokumen.');
-        }).catch(function () {
-          unduhPng(blob);
-          beriStatus('Salin gambar ditolak browser, file PNG langsung diunduh.');
-        });
-      } else {
-        unduhPng(blob);
-        beriStatus('Alamat HTTP tidak mendukung salin gambar otomatis, jadi file PNG langsung diunduh.');
-      }
+      unduhPng(blob);
+      beriStatus('File PNG langsung diunduh.');
     });
   });
+
+  var btnSalinTabelJam = document.getElementById('btn-salin-tabel-jam');
+  if (btnSalinTabelJam) {
+    btnSalinTabelJam.addEventListener('click', function () {
+      var tableEl = document.getElementById('tabel-jam') || document.querySelector('table.tabel-jam');
+      if (!tableEl || !window.TMATGambar) return;
+      var namaAlat = ((document.getElementById('grafik-nama') || {}).textContent || 'Stasiun').trim();
+      var rentang = ((document.getElementById('grafik-rentang') || {}).textContent || '').trim();
+      var pagerSpan = document.querySelector('.pager .label');
+      var infoHal = pagerSpan ? pagerSpan.textContent.trim() : '';
+      var spec = window.TMATGambar.ekstrakDariTabelDom(tableEl, {
+        judul: 'Angka per jam: ' + namaAlat,
+        subjudul: [rentang, infoHal].filter(Boolean).join(' · ')
+      });
+      var blobPromise = window.TMATGambar.renderTabelKeBlob(spec);
+      window.TMATGambar.salinAtauPratinjau(blobPromise, {
+        judul: 'Angka per jam: ' + namaAlat,
+        namaFile: 'tabel-jam-' + new Date().toISOString().slice(0, 10) + '.png',
+        tombolEl: btnSalinTabelJam,
+        statusEl: document.getElementById('tabel-jam-status')
+      });
+    });
+  }
 
   // ---- Pengurutan & paginasi tabel angka per jam (progresif) ---------------
 

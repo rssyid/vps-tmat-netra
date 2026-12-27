@@ -60,7 +60,20 @@ from aturan import (
     wib,
     zona,
 )
-from ekspor import xlsx_matriks, xlsx_stasiun
+from ekspor import (
+    xlsx_analisis_kejadian,
+    xlsx_analisis_ringkasan,
+    xlsx_laporan_alat,
+    xlsx_laporan_lengkap,
+    xlsx_laporan_pt,
+    xlsx_matriks,
+    xlsx_stasiun,
+)
+from laporan import (
+    build_analisis_payload,
+    build_analisis_stasiun_payload,
+    build_laporan_payload,
+)
 
 __all__ = [
     "AREA",
@@ -266,6 +279,29 @@ IKON_RESET = (
     '<svg class="ikon" viewBox="0 0 16 16" aria-hidden="true">'
     '<path d="M3 8a5 5 0 1 0 1.5-3.5L3 6"/>'
     '<path d="M3 2.5V6h3.5"/>'
+    "</svg>"
+)
+IKON_LAPORAN = (
+    '<svg class="ikon" viewBox="0 0 24 24" aria-hidden="true">'
+    '<path d="M9 4h6a2 2 0 0 1 2 2v1H7V6a2 2 0 0 1 2-2z"/>'
+    '<rect x="5" y="6" width="14" height="15" rx="2"/>'
+    '<path d="M9 11h6M9 15h6"/>'
+    "</svg>"
+)
+IKON_ANALISIS = (
+    '<svg class="ikon" viewBox="0 0 24 24" aria-hidden="true">'
+    '<path d="M4 19h16"/>'
+    '<path d="M5 15l4-5 4 3 6-7"/>'
+    '<circle cx="9" cy="10" r="1.2"/>'
+    '<circle cx="13" cy="13" r="1.2"/>'
+    '<circle cx="19" cy="6" r="1.2"/>'
+    "</svg>"
+)
+IKON_GAMBAR = (
+    '<svg class="ikon" viewBox="0 0 16 16" aria-hidden="true">'
+    '<rect x="2" y="2.5" width="12" height="11" rx="1.5"/>'
+    '<circle cx="5.5" cy="6" r="1"/>'
+    '<path d="m2.5 11.5 3.3-3.2 2.4 2.3 2.1-2 3.2 3"/>'
     "</svg>"
 )
 
@@ -672,17 +708,25 @@ def render_sidebar(
     pt: str = "",
     hanya_masalah: bool = False,
     is_dashboard: bool = True,
+    active_page: str = "",
 ) -> str:
     total = len(stasiun)
     area_list = _daftar_area(stasiun)
     pt_list = sorted(pt_cnt)
+    halaman_aktif = active_page or ("ringkasan" if is_dashboard else "")
 
-    aktif_semua = is_dashboard and not hanya_masalah and not area and not pt
-    aktif_masalah = is_dashboard and hanya_masalah
+    aktif_semua = halaman_aktif == "ringkasan" and not hanya_masalah and not area and not pt
+    aktif_masalah = halaman_aktif == "ringkasan" and hanya_masalah
+    aktif_laporan = halaman_aktif == "laporan"
+    aktif_analisis = halaman_aktif == "analisis"
     cls_semua = " is-active" if aktif_semua else ""
     aria_semua = ' aria-current="page"' if aktif_semua else ""
     cls_masalah = " is-active" if aktif_masalah else ""
     aria_masalah = ' aria-current="page"' if aktif_masalah else ""
+    cls_laporan = " is-active" if aktif_laporan else ""
+    aria_laporan = ' aria-current="page"' if aktif_laporan else ""
+    cls_analisis = " is-active" if aktif_analisis else ""
+    aria_analisis = ' aria-current="page"' if aktif_analisis else ""
     badge_masalah_cls = " is-danger" if total_masalah > 0 else ""
 
     xlsx_href = "/unduh/matriks.xlsx" + qs(
@@ -778,6 +822,14 @@ def render_sidebar(
         f'{" data-nav-filter=\"matriks\"" if is_dashboard else ""}>'
         f'<span class="nav-ico">{IKON_MATRIKS}</span>'
         '<span class="nav-label">Matriks 24 jam</span>'
+        "</a>"
+        f'<a class="nav-link{cls_laporan}" href="/laporan"{aria_laporan}>'
+        f'<span class="nav-ico">{IKON_LAPORAN}</span>'
+        '<span class="nav-label">Laporan</span>'
+        "</a>"
+        f'<a class="nav-link{cls_analisis}" href="/analisis"{aria_analisis}>'
+        f'<span class="nav-ico">{IKON_ANALISIS}</span>'
+        '<span class="nav-label">Analisis sensor</span>'
         "</a>"
         "</div>"
         '<div class="nav-group">'
@@ -900,6 +952,40 @@ def render_dashboard_overlays() -> str:
         "</div>"
         "</div></div>"
         '<div class="matriks-tip" id="matriks-tip" role="tooltip" hidden></div>'
+    )
+
+
+def render_image_preview_modal() -> str:
+    return (
+        '<div class="modal-overlay" id="img-copy-modal-overlay" hidden>'
+        '<div class="modal img-modal" id="img-copy-modal" role="dialog" aria-modal="true" '
+        'aria-labelledby="img-copy-title" tabindex="-1">'
+        '<div class="modal-head">'
+        '<div><h2 id="img-copy-title">Pratinjau gambar</h2>'
+        '<p class="card-sub" id="img-copy-msg">Klik kanan gambar lalu pilih Salin gambar (di HP: tekan tahan gambar), atau pilih Unduh PNG.</p></div>'
+        f'<button type="button" class="btn btn-icon btn-sm" id="img-copy-close" aria-label="Tutup">{IKON_TUTUP}</button>'
+        "</div>"
+        '<div class="modal-body">'
+        '<div class="img-preview-stage">'
+        '<img id="img-copy-preview" alt="Pratinjau gambar tabel" />'
+        "</div>"
+        '<details class="img-copy-guide">'
+        '<summary>Cara aktifkan salin 1 klik di Chrome atau Edge (akses HTTP)</summary>'
+        '<p>Buka <code>chrome://flags/#unsafely-treat-insecure-origin-as-secure</code>, '
+        'lalu masukkan alamat berikut, pilih <b>Enabled</b>, dan mulai ulang browser:</p>'
+        '<div class="img-origin-row">'
+        '<code id="img-copy-origin"></code>'
+        '<button type="button" class="btn btn-sm" id="img-copy-origin-btn">Salin alamat</button>'
+        '<span class="catatan" id="img-copy-origin-status" role="status" aria-live="polite"></span>'
+        "</div>"
+        '<p class="catatan">Untuk semua pengguna sekaligus tanpa pengaturan browser, gunakan HTTPS lewat domain dan reverse proxy (Caddy atau Nginx).</p>'
+        "</details>"
+        "</div>"
+        '<div class="modal-foot">'
+        '<button type="button" class="btn" id="img-copy-close-foot">Tutup</button>'
+        f'<button type="button" class="btn btn-primary" id="img-copy-download">{IKON_UNDUH} Unduh PNG</button>'
+        "</div>"
+        "</div></div>"
     )
 
 
@@ -1456,12 +1542,17 @@ Baterai waspada dan sinyal lemah tampil sebagai informasi pada tabel di bawah.</
 <section class="seksi" id="seksi-matriks">
 <div class="kepala-bagian">
 <div class="seksi-judul"><h2>Semua alat dalam 24 jam terakhir</h2><span class="cnt" id="cnt-matriks">{len(tampil)}</span></div>
+<div class="page-head-actions">
+<button type="button" class="btn btn-sm" id="btn-salin-matriks-img">{IKON_GAMBAR} Salin gambar</button>
+<a class="btn btn-sm" id="btn-unduh-matriks-tbl" href="{tautan_xlsx}">{IKON_UNDUH} Unduh Excel</a>
+</div>
+</div>
 <div class="leg-kpn" aria-label="Keterangan zona kedalaman KPN">
 <span class="leg-item"><i class="sw sw-dry" aria-hidden="true"></i>Kering &lt; {kering_batas} cm</span>
 <span class="leg-item"><i class="sw sw-ideal" aria-hidden="true"></i>Ideal {kering_batas} sampai {dangkal_batas} cm</span>
 <span class="leg-item"><i class="sw sw-wet" aria-hidden="true"></i>Sangat dangkal &gt; {dangkal_batas} cm</span>
 </div>
-</div>
+<p class="catatan" id="matriks-img-status" role="status" aria-live="polite"></p>
 {filter_bar}
 <p class="note">Angka adalah TMAT dalam cm, nilai terakhir pada jam itu. Angka negatif berarti
 muka air berada di bawah permukaan tanah. Klik atau arahkan kursor ke sel jam untuk rincian.</p>
@@ -1821,8 +1912,12 @@ Arahkan kursor atau ketuk grafik untuk melihat angka per jam. Garis putus menand
 <section class="card seksi">
 <div class="kepala-bagian">
 <h2>Angka per jam</h2>
-<a class="btn btn-sm" href="/unduh/stasiun/{esc(imei)}.xlsx{qs(dari=dari_s, sampai=sampai_s)}">{IKON_UNDUH} Unduh Excel</a>
+<div class="page-head-actions">
+<button class="btn btn-sm" type="button" id="btn-salin-tabel-jam">{IKON_GAMBAR} Salin gambar</button>
+<a class="btn btn-sm" id="btn-unduh-stasiun-xlsx" href="/unduh/stasiun/{esc(imei)}.xlsx{qs(dari=dari_s, sampai=sampai_s)}">{IKON_UNDUH} Unduh Excel</a>
 </div>
+</div>
+<p class="catatan" id="tabel-jam-status" role="status" aria-live="polite"></p>
 {pager}
 <p class="tabel-sub">{jumlah} baris dari {esc(rentang_eyd)}, waktu WIB.</p>
 <div class="tabel-jam-wrap"><table class="tabel-jam" id="tabel-jam">
@@ -1835,6 +1930,494 @@ target="_blank">tampilan baterai dan sinyal di Netra360</a> untuk data perangkat
 </section>
 <footer class="kaki"><p>Sumber data dari datalab.netra360.id.</p></footer>"""
     return isi, dateline_alat, f"{s['name']} · Arsip TMAT"
+
+
+def _filter_laporan_alat(
+    detail_alat: list[dict[str, Any]],
+    *,
+    area: str = "",
+    pt: str = "",
+    status_f: str = "",
+    avail_f: str = "",
+    masalah: bool = False,
+    q_cari: str = "",
+    sort_f: str = "ketersediaan-asc",
+) -> list[dict[str, Any]]:
+    q_low = q_cari.lower().strip()
+    out: list[dict[str, Any]] = []
+    for d in detail_alat:
+        if area and d["region"] != area:
+            continue
+        if pt and d["pt"] != pt:
+            continue
+        if status_f and d["status"] != status_f:
+            continue
+        if masalah and not d["perlu_dicek"]:
+            continue
+        if avail_f:
+            pct = float(d["ketersediaan_pct"])
+            if avail_f == "baik" and pct < 90.0:
+                continue
+            if avail_f == "perhatian" and not (70.0 <= pct < 90.0):
+                continue
+            if avail_f == "rendah" and pct >= 70.0:
+                continue
+        if q_low:
+            hay = " ".join(
+                str(d.get(k) or "")
+                for k in ("name", "imei", "pt", "region", "uplink", "masalah_teks", "perhatian_teks")
+            ).lower()
+            if q_low not in hay:
+                continue
+        out.append(d)
+    status_rank = {"Tidak ada data": 0, "Tidak kirim": 1, "Terlambat": 2, "Aktif": 3}
+    if sort_f == "ketersediaan-desc":
+        out.sort(key=lambda x: (-x["ketersediaan_pct"], x["name"].lower()))
+    elif sort_f == "nama":
+        out.sort(key=lambda x: x["name"].lower())
+    elif sort_f == "pt":
+        out.sort(key=lambda x: (x["pt"].lower(), x["name"].lower()))
+    elif sort_f == "status":
+        out.sort(key=lambda x: (status_rank.get(x["status"], 9), x["ketersediaan_pct"], x["name"].lower()))
+    elif sort_f == "update-asc":
+        out.sort(key=lambda x: str(x["update_terakhir_iso"] or ""))
+    else:
+        out.sort(key=lambda x: (x["ketersediaan_pct"], x["name"].lower()))
+    return out
+
+
+def _filter_analisis_alat(
+    ringkasan_alat: list[dict[str, Any]],
+    *,
+    area: str = "",
+    pt: str = "",
+    resp_f: str = "",
+    q_cari: str = "",
+    sort_f: str = "prioritas",
+) -> list[dict[str, Any]]:
+    q_low = q_cari.lower().strip()
+    out: list[dict[str, Any]] = []
+    for r in ringkasan_alat:
+        if area and r["region"] != area:
+            continue
+        if pt and r["pt"] != pt:
+            continue
+        if resp_f and r["status"] != resp_f:
+            continue
+        if q_low:
+            hay = " ".join(
+                str(r.get(k) or "")
+                for k in ("name", "imei", "pt", "region", "status", "catatan_teks", "kesimpulan")
+            ).lower()
+            if q_low not in hay:
+                continue
+        out.append(r)
+    rank = {
+        "Curiga sensor": 0,
+        "Merespons jelas": 1,
+        "Respons sebagian": 2,
+        "Belum ada hujan": 3,
+        "Data belum cukup": 4,
+    }
+    if sort_f == "hujan-desc":
+        out.sort(key=lambda x: (-x["total_hujan_mm"], x["name"].lower()))
+    elif sort_f == "tmat-desc":
+        out.sort(
+            key=lambda x: (
+                -(x["maks_delta_tmat_cm"] if x["maks_delta_tmat_cm"] is not None else -999.0),
+                x["name"].lower(),
+            )
+        )
+    elif sort_f == "corr-desc":
+        out.sort(key=lambda x: (-abs(x["r_tmat_soil"] or 0.0), x["name"].lower()))
+    elif sort_f == "nama":
+        out.sort(key=lambda x: x["name"].lower())
+    else:
+        out.sort(key=lambda x: (rank.get(x["status"], 9), -x["total_hujan_mm"], x["name"].lower()))
+    return out
+
+
+def _avail_cell_html(pct: float, cls: str, lbl: str) -> str:
+    w = max(0.0, min(100.0, float(pct)))
+    return (
+        '<div class="avail-cell">'
+        f'<span class="tag {esc(cls)}">{num(pct)}%</span>'
+        f'<span class="avail-bar" aria-hidden="true"><span class="avail-fill is-{esc(cls)}" style="width:{w:.1f}%"></span></span>'
+        f'<span class="sub-val">{esc(lbl)}</span></div>'
+    )
+
+
+def halaman_laporan(
+    payload: dict[str, Any],
+    area: str = "",
+    pt: str = "",
+    hanya_masalah: bool = False,
+) -> tuple[str, str]:
+    """Render SSR halaman /laporan (Ringkasan per PT dan Detail per alat)."""
+    g = payload["ringkasan_global"]
+    pt_rows = [r for r in payload["ringkasan_pt"] if (not area or r["region"] == area)]
+    alat_rows = _filter_laporan_alat(
+        payload["detail_alat"], area=area, pt=pt, masalah=hanya_masalah
+    )
+    hari = int(payload.get("hari") or 7)
+    dari_s = payload["dari"]
+    sampai_s = payload["sampai"]
+    q_lengkap = qs(
+        hari=str(hari), area=area, pt=pt, masalah="1" if hanya_masalah else ""
+    )
+    q_pt = qs(hari=str(hari), area=area)
+
+    area_opts = "".join(
+        f'<option value="{esc(a)}"{" selected" if a == area else ""}>{esc(a)}</option>'
+        for a in payload["area_list"]
+    )
+    pt_opts = "".join(
+        f'<option value="{esc(p)}"{" selected" if p == pt else ""}>{esc(p)}</option>'
+        for p in payload["pt_list"]
+    )
+
+    baris_pt_html = "".join(
+        f'<tr class="baris-pt-klik{" is-selected" if pt == r["pt"] else ""}" '
+        f'data-pt-row="{esc(r["pt"])}" tabindex="0" aria-selected="{"true" if pt == r["pt"] else "false"}">'
+        f'<th scope="row">{esc(r["pt"])}</th>'
+        f'<td>{esc(r["region"])}</td>'
+        f'<td class="v">{r["total"]}</td>'
+        f'<td class="v">{r["aktif"]}</td>'
+        f'<td class="v">{r["terlambat"]}</td>'
+        f'<td class="v">{r["tidak_kirim"]}</td>'
+        f'<td class="v">{r["baterai_lemah"]}</td>'
+        f'<td>{_avail_cell_html(r["ketersediaan_pct"], r["ketersediaan_kelas"], r["ketersediaan_label"])}</td>'
+        f'<td class="kol-waktu">{esc(r["update_terakhir_ringkas"])}</td>'
+        f'<td class="kol-teks {"masalah-aktif" if r["perlu_dicek"] > 0 else "teks-redup"}">{esc(r["ringkasan_masalah"])}</td>'
+        f'<td class="kol-teks teks-redup">{esc(r["ringkasan_perhatian"] or "-")}</td>'
+        "</tr>"
+        for r in pt_rows
+    )
+
+    baris_alat_html = "".join(
+        "<tr>"
+        f'<th scope="row"><a class="nama-link" href="/stasiun/{esc(a["imei"])}">{esc(a["name"])}</a>'
+        f'<span class="sub-val">{esc(a["uplink"] or "Tanpa uplink")} · {esc(a["imei"])}</span></th>'
+        f'<td>{esc(a["pt"])}<span class="sub-val">{esc(a["region"])}</span></td>'
+        f'<td>{("<span class=\"st-tenang\"><i class=\"dot dot-ok\" aria-hidden=\"true\"></i>" + esc(a["status"]) + "</span>") if a["status_kelas"] == "s-aktif" else ("<span class=\"tag " + esc(a["status_kelas"]) + "\">" + esc(a["status"]) + "</span>")}'
+        f'<span class="sub-val">{esc(a["lama"])}</span></td>'
+        f'<td class="kol-waktu">{esc(a["update_terakhir_ringkas"])}</td>'
+        f'<td class="v">{a["jam_tmat"]}/{a["jam_target"]}</td>'
+        f'<td>{_avail_cell_html(a["ketersediaan_pct"], a["ketersediaan_kelas"], a["ketersediaan_label"])}</td>'
+        f'<td class="v">{num(a["tmat_cm"]) if a["tmat_cm"] is not None else "-"}</td>'
+        f'<td class="v">{num(a["batt_soc"], 0) + "%" if a["batt_soc"] is not None else "-"}</td>'
+        f'<td class="v">{num(a["rtt_ms"], 0) + " ms" if a["rtt_ms"] is not None else "-"}</td>'
+        f'<td class="kol-teks">{("<span class=\"masalah-aktif\">" + esc(a["masalah_teks"]) + "</span>") if a["masalah_teks"] else "<span class=\"teks-redup\">-</span>"}</td>'
+        f'<td class="kol-teks">{("<span class=\"tag tag-info\">" + esc(a["perhatian_teks"]) + "</span>") if a["perhatian_teks"] else "<span class=\"teks-redup\">-</span>"}</td>'
+        "</tr>"
+        for a in alat_rows
+    )
+
+    preset_btns = "".join(
+        f'<button type="button" class="chip-btn{" is-active" if hari == val else ""}" '
+        f'data-lap-hari="{val}" aria-pressed="{"true" if hari == val else "false"}">{lbl}</button>'
+        for val, lbl in ((1, "24 jam"), (7, "7 hari"), (14, "14 hari"), (30, "30 hari"))
+    )
+
+    isi = f"""<section class="page-head">
+<div class="page-head-main">
+<div class="page-title-row"><h1>Laporan ketersediaan data dan masalah</h1></div>
+<p class="page-subtitle" id="lap-subtitle">{g["total"]} alat · {esc(payload["rentang_label"])} · Target {payload["jam_target"]} jam per alat</p>
+</div>
+<div class="page-head-actions">
+<a class="btn btn-primary" id="btn-lap-xlsx-lengkap" href="/unduh/laporan-lengkap.xlsx{q_lengkap}">{IKON_UNDUH} Unduh Excel lengkap (2 sheet)</a>
+</div>
+</section>
+<form class="rentang-bar" id="form-lap-rentang" method="get" action="/laporan">
+<div class="preset-group" role="group" aria-label="Pilihan rentang cepat">{preset_btns}</div>
+<div class="date-group">
+<label>Dari <input type="date" id="lap-dari" name="dari" value="{esc(dari_s)}"></label>
+<label>Sampai <input type="date" id="lap-sampai" name="sampai" value="{esc(sampai_s)}"></label>
+<button type="submit" class="btn btn-sm">Terapkan</button>
+</div>
+</form>
+<dl class="sorot-grid" aria-label="Ringkasan laporan">
+<div class="sorot-item"><dt>Ketersediaan rata-rata</dt><dd id="lap-kpi-avail">{num(g["ketersediaan_pct"])}%</dd><span class="sorot-sub" id="lap-kpi-avail-sub">{g["jam_tmat_total"]} dari {g["jam_target_total"]} jam</span></div>
+<div class="sorot-item"><dt>Alat aktif</dt><dd id="lap-kpi-aktif">{g["aktif"]}/{g["total"]}</dd><span class="sorot-sub">sesuai ambang aturan</span></div>
+<div class="sorot-item"><dt>Perlu dicek</dt><dd id="lap-kpi-perlu">{g["perlu_dicek"]}</dd><span class="sorot-sub">kirim dan baterai lemah</span></div>
+<div class="sorot-item"><dt>Ketersediaan rendah</dt><dd id="lap-kpi-rendah">{g["alat_rendah_count"]}</dd><span class="sorot-sub">di bawah 70%</span></div>
+</dl>
+<section class="card seksi" id="seksi-lap-pt">
+<div class="kepala-bagian">
+<div class="seksi-judul"><h2>Ringkasan per PT</h2><span class="cnt">{len(pt_rows)}</span></div>
+<div class="page-head-actions">
+<button type="button" class="btn btn-sm" id="btn-salin-lap-pt">{IKON_GAMBAR} Salin gambar</button>
+<a class="btn btn-sm" id="btn-xlsx-lap-pt" href="/unduh/laporan-pt.xlsx{q_pt}">{IKON_UNDUH} Unduh Excel</a>
+</div>
+</div>
+<p class="note">Ketersediaan dihitung dari jam dengan nilai TMAT valid dibagi jam efektif pada rentang terpilih. Jam masa depan hari ini tidak dihitung sebagai data kosong. Ambang warna: Baik mulai 90%, Perhatian 70% sampai 89,9%, Rendah di bawah 70%.</p>
+<p class="catatan" id="lap-pt-status" role="status" aria-live="polite"></p>
+<div class="tabel-laporan-wrap"><table class="tabel-laporan" id="tabel-lap-pt">
+<caption class="sr-only">Ringkasan ketersediaan data dan masalah per PT</caption>
+<thead><tr>
+<th scope="col">PT</th><th scope="col">Area</th><th scope="col" class="num">Total</th>
+<th scope="col" class="num">Aktif</th><th scope="col" class="num">Terlambat</th>
+<th scope="col" class="num">Tidak kirim</th><th scope="col" class="num">Baterai lemah</th>
+<th scope="col">Ketersediaan</th><th scope="col">Update terakhir</th>
+<th scope="col">Ringkasan masalah</th><th scope="col">Catatan perhatian</th>
+</tr></thead>
+<tbody id="tbody-lap-pt">{baris_pt_html or '<tr><td colspan="11" class="kosong-panel">Belum ada data PT.</td></tr>'}</tbody>
+<tfoot id="tfoot-lap-pt"><tr class="baris-total">
+<th scope="row">Total / Rata-rata</th><td>{esc(area or "Semua area")}</td>
+<td class="v">{g["total"]}</td><td class="v">{g["aktif"]}</td><td class="v">{g["terlambat"]}</td>
+<td class="v">{g["tidak_kirim"]}</td><td class="v">{g["baterai_lemah"]}</td>
+<td>{_avail_cell_html(g["ketersediaan_pct"], g["ketersediaan_kelas"], g["ketersediaan_label"])}</td>
+<td class="kol-waktu">{esc(g["update_terakhir_ringkas"])}</td>
+<td class="kol-teks">{esc(g["ringkasan_masalah"])}</td>
+<td class="kol-teks teks-redup">{esc(g["ringkasan_perhatian"] or "-")}</td>
+</tr></tfoot>
+</table></div>
+</section>
+<section class="card seksi" id="seksi-lap-alat">
+<div class="kepala-bagian">
+<div class="seksi-judul"><h2>Detail per alat</h2><span class="cnt" id="cnt-lap-alat">{len(alat_rows)}</span></div>
+<div class="page-head-actions">
+<button type="button" class="btn btn-sm" id="btn-salin-lap-alat">{IKON_GAMBAR} Salin gambar</button>
+<a class="btn btn-sm" id="btn-xlsx-lap-alat" href="/unduh/laporan-alat.xlsx{q_lengkap}">{IKON_UNDUH} Unduh Excel</a>
+</div>
+</div>
+<p class="note" id="lap-filter-hint">Klik baris PT di tabel atas untuk menyaring detail per PT.</p>
+<div class="filter-bar" role="search" aria-label="Saring detail laporan">
+<div class="search-box">{IKON_CARI}<input type="search" id="lap-search" placeholder="Cari alat, PT, IMEI, masalah..." autocomplete="off" aria-label="Cari alat laporan"></div>
+<select class="select" id="lap-area" aria-label="Pilih area"><option value="">Semua area</option>{area_opts}</select>
+<select class="select" id="lap-pt" aria-label="Pilih PT"><option value="">Semua PT</option>{pt_opts}</select>
+<select class="select" id="lap-status" aria-label="Pilih status pengiriman">
+<option value="">Semua status</option><option value="Aktif">Aktif</option>
+<option value="Terlambat">Terlambat</option><option value="Tidak kirim">Tidak kirim</option>
+<option value="Tidak ada data">Tidak ada data</option>
+</select>
+<select class="select" id="lap-avail" aria-label="Pilih kelas ketersediaan">
+<option value="">Semua ketersediaan</option><option value="baik">Baik (mulai 90%)</option>
+<option value="perhatian">Perhatian (70% sampai 89,9%)</option><option value="rendah">Rendah (di bawah 70%)</option>
+</select>
+<select class="select" id="lap-sort" aria-label="Urutkan alat laporan">
+<option value="ketersediaan-asc">Ketersediaan terendah dulu</option>
+<option value="ketersediaan-desc">Ketersediaan tertinggi dulu</option>
+<option value="status">Status pengiriman</option>
+<option value="update-asc">Update terlama dulu</option>
+<option value="pt">Urut per PT</option>
+<option value="nama">Nama A sampai Z</option>
+</select>
+<button type="button" class="chip-btn{" is-active" if hanya_masalah else ""}" id="lap-btn-masalah" aria-pressed="{"true" if hanya_masalah else "false"}">{IKON_FILTER} Hanya perlu dicek</button>
+<button type="button" class="btn btn-ghost btn-sm" id="lap-btn-reset" disabled aria-disabled="true">{IKON_RESET} Hapus filter</button>
+</div>
+<p class="catatan" id="lap-alat-status" role="status" aria-live="polite"></p>
+<div class="tabel-laporan-wrap"><table class="tabel-laporan" id="tabel-lap-alat">
+<caption class="sr-only">Detail ketersediaan data dan status per alat</caption>
+<thead><tr>
+<th scope="col">Alat</th><th scope="col">PT</th><th scope="col">Status</th>
+<th scope="col">Update terakhir</th><th scope="col" class="num">Jam valid</th>
+<th scope="col">Ketersediaan</th><th scope="col" class="num">TMAT cm</th>
+<th scope="col" class="num">Baterai</th><th scope="col" class="num">Jaringan</th>
+<th scope="col">Masalah (perlu dicek)</th><th scope="col">Catatan perhatian</th>
+</tr></thead>
+<tbody id="tbody-lap-alat">{baris_alat_html or '<tr><td colspan="11" class="kosong-panel">Tidak ada alat yang cocok dengan filter ini.</td></tr>'}</tbody>
+</table></div>
+</section>
+<footer class="kaki"><p>Sumber data dari datalab.netra360.id. Pengelompokan masalah mengikuti aturan.py yang sama dengan beranda dan laporan WhatsApp.</p></footer>
+<script id="data-laporan" type="application/json">{json_embed(payload)}</script>"""
+    return isi, "Laporan ketersediaan data · Arsip TMAT"
+
+
+def halaman_analisis(
+    payload: dict[str, Any],
+    area: str = "",
+    pt: str = "",
+) -> tuple[str, str]:
+    """Render SSR halaman /analisis (Curah hujan, TMAT, dan kelembapan tanah)."""
+    hs = payload["hitung_status"]
+    rows = _filter_analisis_alat(payload["ringkasan_alat"], area=area, pt=pt)
+    hari = int(payload.get("hari") or 14)
+    dari_s = payload["dari"]
+    sampai_s = payload["sampai"]
+    imei_aktif = payload.get("imei_aktif") or ""
+    detail = payload.get("detail_aktif") or {}
+    rk = detail.get("ringkasan") or {}
+    kej = detail.get("kejadian") or []
+
+    area_opts = "".join(
+        f'<option value="{esc(a)}"{" selected" if a == area else ""}>{esc(a)}</option>'
+        for a in payload["area_list"]
+    )
+    pt_opts = "".join(
+        f'<option value="{esc(p)}"{" selected" if p == pt else ""}>{esc(p)}</option>'
+        for p in payload["pt_list"]
+    )
+    dev_opts = "".join(
+        f'<option value="{esc(r["imei"])}"{" selected" if r["imei"] == imei_aktif else ""}>'
+        f'{esc(r["name"])} ({esc(r["pt"])} · {esc(r["status"])})</option>'
+        for r in payload["ringkasan_alat"]
+    )
+    preset_btns = "".join(
+        f'<button type="button" class="chip-btn{" is-active" if hari == val else ""}" '
+        f'data-ana-hari="{val}" aria-pressed="{"true" if hari == val else "false"}">{lbl}</button>'
+        for val, lbl in ((7, "7 hari"), (14, "14 hari"), (30, "30 hari"))
+    )
+
+    baris_ringkasan = "".join(
+        f'<tr class="baris-pt-klik{" is-selected" if r["imei"] == imei_aktif else ""}" '
+        f'data-ana-imei="{esc(r["imei"])}" tabindex="0" aria-selected="{"true" if r["imei"] == imei_aktif else "false"}">'
+        f'<th scope="row">{esc(r["name"])}<span class="sub-val">{esc(r["pt"])} · {esc(r["region"])}</span></th>'
+        f'<td><span class="tag {esc(r["status_kelas"])}">{esc(r["status"])}</span></td>'
+        f'<td class="v">{r["jumlah_kejadian"]}</td>'
+        f'<td class="v">{num(r["total_hujan_mm"])}</td>'
+        f'<td class="v">{num(r["maks_delta_tmat_cm"]) if r["maks_delta_tmat_cm"] is not None else "-"}</td>'
+        f'<td class="v">{num(r["median_lag_tmat_jam"], 0) + " jam" if r["median_lag_tmat_jam"] is not None else "-"}</td>'
+        f'<td class="v">{num(r["maks_delta_soil_pct"]) + "%" if r["maks_delta_soil_pct"] is not None else "-"}</td>'
+        f'<td class="v">{num(r["r_tmat_soil"], 2) if r["r_tmat_soil"] is not None else "-"}</td>'
+        f'<td class="kol-teks">{esc(r["catatan_sensor"][0] if r["catatan_sensor"] else r["kesimpulan"])}</td>'
+        "</tr>"
+        for r in rows
+    )
+
+    baris_kej = "".join(
+        "<tr>"
+        f'<th scope="row">{esc(k["mulai_label"])}<span class="sub-val">{k["durasi_jam"]} jam hujan</span></th>'
+        f'<td class="v">{num(k["total_hujan_mm"])}</td>'
+        f'<td class="v">{num(k["puncak_hujan_mm"])}</td>'
+        f'<td class="v">{num(k["tmat_awal_cm"]) if k["tmat_awal_cm"] is not None else "-"} &rarr; {num(k["tmat_puncak_cm"]) if k["tmat_puncak_cm"] is not None else "-"}</td>'
+        f'<td class="v">{num(k["delta_tmat_cm"]) if k["delta_tmat_cm"] is not None else "-"}</td>'
+        f'<td class="v">{str(k["lag_tmat_jam"]) + " jam" if k["lag_tmat_jam"] is not None else "-"}</td>'
+        f'<td class="v">{num(k["soil_awal_pct"]) + "%" if k["soil_awal_pct"] is not None else "-"} &rarr; {num(k["soil_puncak_pct"]) + "%" if k["soil_puncak_pct"] is not None else "-"}</td>'
+        f'<td class="v">{num(k["delta_soil_pct"]) + "%" if k["delta_soil_pct"] is not None else "-"}</td>'
+        f'<td><span class="tag {esc(k["status_kelas"])}">{esc(k["status"])}</span></td>'
+        "</tr>"
+        for k in kej
+    )
+
+    q_ana = qs(hari=str(hari), area=area, pt=pt)
+    q_kej = qs(hari=str(hari))
+
+    isi = f"""<section class="page-head">
+<div class="page-head-main">
+<div class="page-title-row"><h1>Analisis hujan, TMAT, dan kelembapan tanah</h1></div>
+<p class="page-subtitle" id="ana-subtitle">{payload["total_alat"]} alat · {esc(payload["rentang_label"])} · Jeda respons diukur 0 sampai 24 jam setelah hujan</p>
+</div>
+</section>
+<form class="rentang-bar" id="form-ana-rentang" method="get" action="/analisis">
+<div class="preset-group" role="group" aria-label="Pilihan rentang analisis">{preset_btns}</div>
+<div class="date-group">
+<label>Dari <input type="date" id="ana-dari" name="dari" value="{esc(dari_s)}"></label>
+<label>Sampai <input type="date" id="ana-sampai" name="sampai" value="{esc(sampai_s)}"></label>
+<button type="submit" class="btn btn-sm">Terapkan</button>
+</div>
+</form>
+<dl class="sorot-grid" aria-label="Ringkasan respons sensor">
+<div class="sorot-item"><dt>Merespons jelas</dt><dd id="ana-kpi-jelas">{hs.get("Merespons jelas", 0)}</dd><span class="sorot-sub">TMAT dan tanah selaras</span></div>
+<div class="sorot-item"><dt>Respons sebagian</dt><dd id="ana-kpi-sebagian">{hs.get("Respons sebagian", 0)}</dd><span class="sorot-sub">hanya salah satu naik</span></div>
+<div class="sorot-item"><dt>Curiga sensor</dt><dd id="ana-kpi-curiga">{hs.get("Curiga sensor", 0)}</dd><span class="sorot-sub">pola datar atau selisih PT</span></div>
+<div class="sorot-item"><dt>Tanpa hujan atau kurang data</dt><dd id="ana-kpi-kering">{hs.get("Belum ada hujan", 0) + hs.get("Data belum cukup", 0)}</dd><span class="sorot-sub">menunggu episode hujan</span></div>
+</dl>
+<section class="card seksi" id="seksi-ana-ringkasan">
+<div class="kepala-bagian">
+<div class="seksi-judul"><h2>Ringkasan respons per alat</h2><span class="cnt" id="cnt-ana-alat">{len(rows)}</span></div>
+<div class="page-head-actions">
+<button type="button" class="btn btn-sm" id="btn-salin-ana-ringkasan">{IKON_GAMBAR} Salin gambar</button>
+<a class="btn btn-sm" id="btn-xlsx-ana-ringkasan" href="/unduh/analisis.xlsx{q_ana}">{IKON_UNDUH} Unduh Excel</a>
+</div>
+</div>
+<p class="note">Nilai TMAT positif menandakan kenaikan muka air ke arah permukaan tanah setelah hujan. Kelembapan tanah yang sudah jenuh alami (di atas 90%) tidak dianggap sensor macet. Klik baris alat untuk membuka grafik perbandingan 3 variabel di bawah.</p>
+<div class="filter-bar" role="search" aria-label="Saring analisis sensor">
+<div class="search-box">{IKON_CARI}<input type="search" id="ana-search" placeholder="Cari alat, PT, atau temuan sensor..." autocomplete="off" aria-label="Cari alat analisis"></div>
+<select class="select" id="ana-area" aria-label="Pilih area"><option value="">Semua area</option>{area_opts}</select>
+<select class="select" id="ana-pt" aria-label="Pilih PT"><option value="">Semua PT</option>{pt_opts}</select>
+<select class="select" id="ana-resp" aria-label="Pilih status respons">
+<option value="">Semua status respons</option>
+<option value="Curiga sensor">Curiga sensor</option>
+<option value="Merespons jelas">Merespons jelas</option>
+<option value="Respons sebagian">Respons sebagian</option>
+<option value="Belum ada hujan">Belum ada hujan</option>
+<option value="Data belum cukup">Data belum cukup</option>
+</select>
+<select class="select" id="ana-sort" aria-label="Urutkan alat analisis">
+<option value="prioritas">Prioritas temuan</option>
+<option value="hujan-desc">Total hujan tertinggi</option>
+<option value="tmat-desc">Kenaikan TMAT tertinggi</option>
+<option value="corr-desc">Korelasi TMAT dan tanah tertinggi</option>
+<option value="nama">Nama A sampai Z</option>
+</select>
+<button type="button" class="btn btn-ghost btn-sm" id="ana-btn-reset" disabled aria-disabled="true">{IKON_RESET} Hapus filter</button>
+</div>
+<p class="catatan" id="ana-ringkasan-status" role="status" aria-live="polite"></p>
+<div class="tabel-laporan-wrap"><table class="tabel-laporan" id="tabel-ana-ringkasan">
+<caption class="sr-only">Ringkasan respons curah hujan, TMAT, dan kelembapan tanah per alat</caption>
+<thead><tr>
+<th scope="col">Alat</th><th scope="col">Status respons</th><th scope="col" class="num">Kejadian</th>
+<th scope="col" class="num">Hujan mm</th><th scope="col" class="num">Maks naik TMAT</th>
+<th scope="col" class="num">Jeda median</th><th scope="col" class="num">Maks naik tanah</th>
+<th scope="col" class="num">r TMAT-Tanah</th><th scope="col">Temuan utama</th>
+</tr></thead>
+<tbody id="tbody-ana-ringkasan">{baris_ringkasan or '<tr><td colspan="9" class="kosong-panel">Belum ada data analisis.</td></tr>'}</tbody>
+</table></div>
+</section>
+<section class="card seksi" id="seksi-ana-detail">
+<div class="analisis-detail-head">
+<div>
+<div class="page-title-row">
+<h2 id="ana-detail-nama">{esc(rk.get("name") or "Pilih alat")}</h2>
+<span class="tag {esc(rk.get("status_kelas") or "resp-muted")}" id="ana-detail-badge">{esc(rk.get("status") or "-")}</span>
+</div>
+<p class="card-sub" id="ana-detail-meta">{esc((rk.get("pt") or "") + " · " + (rk.get("region") or ""))}</p>
+</div>
+<div class="page-head-actions">
+<select class="select" id="ana-device-select" aria-label="Pilih alat untuk grafik analisis">{dev_opts}</select>
+<a class="btn btn-sm" id="ana-detail-link" href="/stasiun/{esc(imei_aktif)}">Halaman stasiun</a>
+</div>
+</div>
+<div class="kesimpulan-box">
+<p id="ana-detail-kesimpulan">{esc(rk.get("kesimpulan") or "Pilih alat pada tabel di atas untuk melihat rincian respons.")}</p>
+<ul id="ana-detail-catatan" hidden></ul>
+</div>
+<dl class="sorot-grid" aria-label="Angka kunci alat terpilih">
+<div class="sorot-item"><dt>Total hujan</dt><dd id="ana-dkpi-hujan">{num(rk.get("total_hujan_mm"))} mm</dd><span class="sorot-sub" id="ana-dkpi-hujan-sub">{rk.get("jumlah_kejadian", 0)} kejadian hujan</span></div>
+<div class="sorot-item"><dt>Kenaikan TMAT maks</dt><dd id="ana-dkpi-tmat">{(num(rk["maks_delta_tmat_cm"]) + " cm") if rk.get("maks_delta_tmat_cm") is not None else "-"}</dd><span class="sorot-sub" id="ana-dkpi-tmat-sub">{"jeda median " + num(rk["median_lag_tmat_jam"], 0) + " jam" if rk.get("median_lag_tmat_jam") is not None else "tanpa episode hujan"}</span></div>
+<div class="sorot-item"><dt>Naik kelembapan maks</dt><dd id="ana-dkpi-soil">{(num(rk["maks_delta_soil_pct"]) + "%") if rk.get("maks_delta_soil_pct") is not None else "-"}</dd><span class="sorot-sub" id="ana-dkpi-soil-sub">jenuh di atas 90%: {num(rk.get("persen_jenuh_soil", 0))}% jam</span></div>
+<div class="sorot-item"><dt>Korelasi TMAT dan tanah</dt><dd id="ana-dkpi-corr">{num(rk["r_tmat_soil"], 2) if rk.get("r_tmat_soil") is not None else "-"}</dd><span class="sorot-sub" id="ana-dkpi-corr-sub">{"hujan ke TMAT: " + num(rk["r_hujan_tmat"], 2) if rk.get("r_hujan_tmat") is not None else "pasangan data belum cukup"}</span></div>
+</dl>
+<figure class="grafik">
+<figcaption class="grafik-kepala">
+<span class="legenda-series">
+<span class="leg-item"><i class="sw sw-tmat" aria-hidden="true"></i>TMAT (cm)</span>
+<span class="leg-item"><i class="sw sw-tanah" aria-hidden="true"></i>Kelembapan tanah (%)</span>
+<span class="leg-item"><i class="sw sw-hujan" aria-hidden="true"></i>Curah hujan (mm)</span>
+<span class="leg-item"><i class="sw sw-band" aria-hidden="true"></i>Episode hujan</span>
+</span>
+<span class="grafik-tombol">
+<span class="card-sub" id="ana-grafik-rentang">{esc(payload["rentang_label"])}</span>
+<button class="btn btn-primary btn-sm" type="button" id="btn-salin-ana-grafik">{IKON_GAMBAR} Salin gambar</button>
+</span>
+</figcaption>
+<svg id="grafik-analisis" class="plot" role="img" aria-label="Grafik perbandingan curah hujan, TMAT, dan kelembapan tanah"></svg>
+<div id="ana-grafik-tip" class="grafik-tip" hidden></div>
+<p class="catatan" id="ana-grafik-status" role="status" aria-live="polite"></p>
+</figure>
+<div class="kepala-bagian sub-bagian">
+<div class="seksi-judul"><h3>Rincian kejadian hujan</h3><span class="cnt" id="cnt-ana-kejadian">{len(kej)}</span></div>
+<div class="page-head-actions">
+<button type="button" class="btn btn-sm" id="btn-salin-ana-kejadian">{IKON_GAMBAR} Salin gambar</button>
+<a class="btn btn-sm" id="btn-xlsx-ana-kejadian" href="/unduh/analisis/{esc(imei_aktif)}.xlsx{q_kej}">{IKON_UNDUH} Unduh Excel</a>
+</div>
+</div>
+<p class="catatan" id="ana-kejadian-status" role="status" aria-live="polite"></p>
+<div class="tabel-laporan-wrap"><table class="tabel-laporan" id="tabel-ana-kejadian">
+<caption class="sr-only">Rincian setiap episode hujan beserta perubahan TMAT dan kelembapan tanah</caption>
+<thead><tr>
+<th scope="col">Mulai WIB</th><th scope="col" class="num">Total hujan mm</th><th scope="col" class="num">Puncak mm/jam</th>
+<th scope="col" class="num">TMAT awal ke puncak</th><th scope="col" class="num">Naik TMAT cm</th>
+<th scope="col" class="num">Jeda puncak</th><th scope="col" class="num">Tanah awal ke puncak</th>
+<th scope="col" class="num">Naik tanah %</th><th scope="col">Penilaian</th>
+</tr></thead>
+<tbody id="tbody-ana-kejadian">{baris_kej or '<tr><td colspan="9" class="kosong-panel">Belum ada kejadian hujan minimal 1 mm pada rentang ini.</td></tr>'}</tbody>
+</table></div>
+</section>
+<footer class="kaki"><p>Sumber data dari datalab.netra360.id. Episode hujan digabung bila jeda kering kurang dari 6 jam dengan total minimal 1 mm.</p></footer>
+<script id="data-analisis" type="application/json">{json_embed(payload)}</script>"""
+    return isi, "Analisis sensor · Arsip TMAT"
 
 
 class ServerTMAT(ThreadingHTTPServer):
@@ -1863,6 +2446,9 @@ class Handler(BaseHTTPRequestHandler):
         zona_f = (q.get("zona", [""])[0] or "").strip()
         uplink_f = (q.get("uplink", [""])[0] or "").strip()
         perhatian_f = (q.get("perhatian", [""])[0] or "").strip()
+        avail_f = (q.get("avail", [""])[0] or "").strip()
+        resp_f = (q.get("resp", [""])[0] or "").strip()
+        imei_q = (q.get("imei", [""])[0] or "").strip()
         sort_f = (q.get("sort", ["default"])[0] or "default").strip()
 
         dari = (q.get("dari", [""])[0] or "").strip()
@@ -1877,10 +2463,14 @@ class Handler(BaseHTTPRequestHandler):
             per = int(q.get("per", ["50"])[0])
         except ValueError:
             per = 50
+        hari_raw = (q.get("hari", [""])[0] or "").strip()
         try:
-            hari = max(1, min(60, int(q.get("hari", ["14"])[0])))
+            hari_num = max(1, min(90, int(hari_raw))) if hari_raw else 0
         except ValueError:
-            hari = 14
+            hari_num = 0
+        hari = max(1, min(60, hari_num or 14))
+        hari_lap = hari_num or 7
+        hari_ana = hari_num or 14
 
         if url.path.startswith("/assets/"):
             self.kirim_aset(url.path[len("/assets/") :], versioned=("v" in q))
@@ -1936,6 +2526,32 @@ class Handler(BaseHTTPRequestHandler):
                 )
             elif url.path == "/api/matriks.json":
                 self.kirim_json(200, build_matriks_payload(conn, sekarang, aturan))
+            elif url.path == "/api/laporan.json":
+                self.kirim_json(
+                    200,
+                    build_laporan_payload(
+                        conn, dari=dari, sampai=sampai, hari=hari_lap,
+                        sekarang=sekarang, aturan=aturan,
+                    ),
+                )
+            elif url.path == "/api/analisis.json":
+                self.kirim_json(
+                    200,
+                    build_analisis_payload(
+                        conn, dari=dari, sampai=sampai, hari=hari_ana,
+                        imei_aktif=imei_q, sekarang=sekarang, aturan=aturan,
+                    ),
+                )
+            elif url.path.startswith("/api/analisis/") and url.path.endswith(".json"):
+                imei = url.path[len("/api/analisis/") : -len(".json")].strip("/")
+                payload_a = build_analisis_stasiun_payload(
+                    conn, imei, dari=dari, sampai=sampai, hari=hari_ana,
+                    sekarang=sekarang, aturan=aturan,
+                )
+                if payload_a is None:
+                    self.kirim_json(404, {"error": "Alat tidak ditemukan", "imei": imei})
+                else:
+                    self.kirim_json(200, payload_a)
             elif url.path.startswith("/api/stasiun/") and url.path.endswith(".json"):
                 imei = url.path[len("/api/stasiun/") : -len(".json")].strip("/")
                 payload = build_stasiun_payload(
@@ -1954,6 +2570,10 @@ class Handler(BaseHTTPRequestHandler):
                 isi, _dateline, judul = halaman_matriks(
                     conn, area, pt, masalah, sekarang, aturan, payload=payload
                 )
+                scripts = (
+                    f'<script src="{asset_url("tabel_gambar.js")}"></script>'
+                    f'<script src="{asset_url("dashboard.js")}"></script>'
+                )
                 self.kirim(
                     200,
                     render(
@@ -1962,11 +2582,142 @@ class Handler(BaseHTTPRequestHandler):
                         render_topbar("Ringkasan", None, show_sync=True),
                         render_sidebar(
                             stasiun, area_cnt, pt_cnt, pt_masalah, total_masalah,
-                            area, pt, masalah, is_dashboard=True,
+                            area, pt, masalah, is_dashboard=True, active_page="ringkasan",
                         ),
-                        render_dashboard_overlays() + render_cmd_overlay(),
-                        f'<script src="{asset_url("dashboard.js")}"></script>',
+                        render_dashboard_overlays() + render_image_preview_modal() + render_cmd_overlay(),
+                        scripts,
                     ),
+                )
+            elif url.path == "/laporan":
+                stasiun, area_cnt, pt_cnt, pt_masalah, total_masalah = _sidebar_counts(
+                    conn, sekarang, aturan
+                )
+                payload_l = build_laporan_payload(
+                    conn, dari=dari, sampai=sampai, hari=hari_lap,
+                    sekarang=sekarang, aturan=aturan,
+                )
+                isi, judul = halaman_laporan(payload_l, area=area, pt=pt, hanya_masalah=masalah)
+                scripts = (
+                    f'<script src="{asset_url("tabel_gambar.js")}"></script>'
+                    f'<script src="{asset_url("laporan.js")}"></script>'
+                    f'<script src="{asset_url("dashboard.js")}"></script>'
+                )
+                self.kirim(
+                    200,
+                    render(
+                        judul,
+                        isi,
+                        render_topbar("Laporan", ("Arsip TMAT", "/"), show_sync=False),
+                        render_sidebar(
+                            stasiun, area_cnt, pt_cnt, pt_masalah, total_masalah,
+                            "", "", False, is_dashboard=False, active_page="laporan",
+                        ),
+                        render_image_preview_modal() + render_cmd_overlay(),
+                        scripts,
+                    ),
+                )
+            elif url.path == "/analisis":
+                stasiun, area_cnt, pt_cnt, pt_masalah, total_masalah = _sidebar_counts(
+                    conn, sekarang, aturan
+                )
+                payload_a = build_analisis_payload(
+                    conn, dari=dari, sampai=sampai, hari=hari_ana,
+                    imei_aktif=imei_q, sekarang=sekarang, aturan=aturan,
+                )
+                isi, judul = halaman_analisis(payload_a, area=area, pt=pt)
+                scripts = (
+                    f'<script src="{asset_url("tabel_gambar.js")}"></script>'
+                    f'<script src="{asset_url("analisis.js")}"></script>'
+                    f'<script src="{asset_url("dashboard.js")}"></script>'
+                )
+                self.kirim(
+                    200,
+                    render(
+                        judul,
+                        isi,
+                        render_topbar("Analisis sensor", ("Arsip TMAT", "/"), show_sync=False),
+                        render_sidebar(
+                            stasiun, area_cnt, pt_cnt, pt_masalah, total_masalah,
+                            "", "", False, is_dashboard=False, active_page="analisis",
+                        ),
+                        render_image_preview_modal() + render_cmd_overlay(),
+                        scripts,
+                    ),
+                )
+            elif url.path in (
+                "/unduh/laporan-pt.xlsx",
+                "/unduh/laporan-alat.xlsx",
+                "/unduh/laporan-lengkap.xlsx",
+            ):
+                payload_l = build_laporan_payload(
+                    conn, dari=dari, sampai=sampai, hari=hari_lap,
+                    sekarang=sekarang, aturan=aturan,
+                )
+                pt_rows = [r for r in payload_l["ringkasan_pt"] if (not area or r["region"] == area)]
+                alat_rows = _filter_laporan_alat(
+                    payload_l["detail_alat"],
+                    area=area, pt=pt, status_f=status_f, avail_f=avail_f,
+                    masalah=masalah, q_cari=q_cari,
+                    sort_f=sort_f if sort_f != "default" else "ketersediaan-asc",
+                )
+                g_l = dict(payload_l["ringkasan_global"])
+                if area and pt_rows:
+                    tot_j = sum(r["jam_tmat_total"] for r in pt_rows)
+                    tot_t = sum(r["jam_target_total"] for r in pt_rows)
+                    g_l["total"] = sum(r["total"] for r in pt_rows)
+                    g_l["aktif"] = sum(r["aktif"] for r in pt_rows)
+                    g_l["terlambat"] = sum(r["terlambat"] for r in pt_rows)
+                    g_l["tidak_kirim"] = sum(r["tidak_kirim"] for r in pt_rows)
+                    g_l["tidak_ada_data"] = sum(r["tidak_ada_data"] for r in pt_rows)
+                    g_l["baterai_lemah"] = sum(r["baterai_lemah"] for r in pt_rows)
+                    g_l["perlu_dicek"] = sum(r["perlu_dicek"] for r in pt_rows)
+                    g_l["ketersediaan_pct"] = round((tot_j / tot_t) * 100.0, 1) if tot_t > 0 else 0.0
+                if url.path == "/unduh/laporan-pt.xlsx":
+                    data = xlsx_laporan_pt(pt_rows, g_l)
+                    nama_xlsx = f"laporan-pt-{payload_l['sampai']}.xlsx"
+                elif url.path == "/unduh/laporan-alat.xlsx":
+                    data = xlsx_laporan_alat(alat_rows)
+                    nama_xlsx = f"laporan-alat-{payload_l['sampai']}.xlsx"
+                else:
+                    data = xlsx_laporan_lengkap(pt_rows, alat_rows, g_l)
+                    nama_xlsx = f"laporan-lengkap-{payload_l['sampai']}.xlsx"
+                self.kirim_berkas(
+                    data,
+                    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    nama_xlsx,
+                )
+            elif url.path == "/unduh/analisis.xlsx":
+                payload_a = build_analisis_payload(
+                    conn, dari=dari, sampai=sampai, hari=hari_ana,
+                    sekarang=sekarang, aturan=aturan,
+                )
+                rows_a = _filter_analisis_alat(
+                    payload_a["ringkasan_alat"],
+                    area=area, pt=pt, resp_f=resp_f, q_cari=q_cari,
+                    sort_f=sort_f if sort_f != "default" else "prioritas",
+                )
+                data = xlsx_analisis_ringkasan(rows_a)
+                self.kirim_berkas(
+                    data,
+                    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    f"analisis-sensor-{payload_a['sampai']}.xlsx",
+                )
+            elif url.path.startswith("/unduh/analisis/") and url.path.endswith(".xlsx"):
+                imei = url.path[len("/unduh/analisis/") : -len(".xlsx")].strip("/")
+                payload_a = build_analisis_stasiun_payload(
+                    conn, imei, dari=dari, sampai=sampai, hari=hari_ana,
+                    sekarang=sekarang, aturan=aturan,
+                )
+                if payload_a is None:
+                    self.kirim(404, "alat tidak ditemukan")
+                    return
+                rk_a = payload_a["ringkasan"]
+                aman = re.sub(r"[^A-Za-z0-9._-]+", "-", str(rk_a["name"])).strip("-") or imei
+                data = xlsx_analisis_kejadian(payload_a["kejadian"])
+                self.kirim_berkas(
+                    data,
+                    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    f"kejadian-hujan-{aman}-{payload_a['sampai']}.xlsx",
                 )
             elif url.path.startswith("/unduh/stasiun/") and url.path.endswith(".xlsx"):
                 imei = url.path[len("/unduh/stasiun/") : -len(".xlsx")]
@@ -2028,6 +2779,7 @@ class Handler(BaseHTTPRequestHandler):
                     nama_alat = judul.split(" · ")[0]
                     induk = ("Arsip TMAT", "/" + qs(area=area, pt=pt))
                     scripts = (
+                        f'<script src="{asset_url("tabel_gambar.js")}"></script>'
                         f'<script src="{asset_url("grafik.js")}"></script>'
                         f'<script src="{asset_url("dashboard.js")}"></script>'
                     )
@@ -2041,7 +2793,7 @@ class Handler(BaseHTTPRequestHandler):
                                 stasiun, area_cnt, pt_cnt, pt_masalah, total_masalah,
                                 area, pt, False, is_dashboard=False,
                             ),
-                            render_cmd_overlay(),
+                            render_image_preview_modal() + render_cmd_overlay(),
                             scripts,
                         ),
                     )
