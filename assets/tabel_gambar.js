@@ -192,10 +192,18 @@
       });
 
       var tableW = colWidths.reduce(function (a, b) { return a + b; }, 0);
-      var minCanvasW = Math.max(tableW, 560);
+      var minCanvasW = Math.max(tableW, spec.minWidth || 960);
       if (minCanvasW > tableW && headers.length > 0) {
-        var extra = (minCanvasW - tableW);
-        colWidths[0] += extra;
+        var extra = minCanvasW - tableW;
+        var baseSum = tableW || headers.length;
+        var distributed = 0;
+        for (var ew = 0; ew < colWidths.length; ew += 1) {
+          var add = ew === colWidths.length - 1
+            ? (extra - distributed)
+            : Math.floor(extra * (colWidths[ew] / baseSum));
+          colWidths[ew] += add;
+          distributed += add;
+        }
         tableW = minCanvasW;
       }
 
@@ -266,17 +274,20 @@
       var y = padTop;
       var stamp = stempelSekarang();
       if (spec.judul) {
-        ctx.fillStyle = PALET.ink;
-        ctx.font = '600 18px ' + FONT_SANS;
-        ctx.textAlign = 'left';
-        ctx.textBaseline = 'top';
-        ctx.fillText(String(spec.judul), padX, y);
+        var stampReserve = 0;
         if (stamp) {
           ctx.fillStyle = PALET.muted;
           ctx.font = '400 11px ' + FONT_SANS;
           ctx.textAlign = 'right';
+          ctx.textBaseline = 'top';
+          stampReserve = ctx.measureText(stamp).width + 16;
           ctx.fillText(stamp, totalW - padX, y + 4);
         }
+        ctx.fillStyle = PALET.ink;
+        ctx.font = '600 18px ' + FONT_SANS;
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'top';
+        ctx.fillText(truncateText(ctx, String(spec.judul), Math.max(120, tableW - stampReserve)), padX, y);
         y += titleH;
       }
       if (spec.subjudul) {

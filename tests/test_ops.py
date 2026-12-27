@@ -231,6 +231,28 @@ console.log('OK');
         self.assertEqual(r.returncode, 0, msg=r.stderr)
         self.assertEqual(r.stdout.strip(), "OK")
 
+    def test_png_export_uses_fixed_desktop_16_9_and_table_min_width(self):
+        grafik_src = (PROJECT_ROOT / "assets" / "grafik.js").read_text(encoding="utf-8")
+        analisis_src = (PROJECT_ROOT / "assets" / "analisis.js").read_text(encoding="utf-8")
+        tabel_src = (PROJECT_ROOT / "assets" / "tabel_gambar.js").read_text(encoding="utf-8")
+
+        # Grafik stasiun dan analisis sama-sama ekspor 16:9 desktop (1200x675 logis)
+        for nama, src in (("grafik.js", grafik_src), ("analisis.js", analisis_src)):
+            self.assertIn("var EXPORT_TOTAL_W = 1200;", src, msg=nama)
+            self.assertIn("var EXPORT_TOTAL_H = 675;", src, msg=nama)
+            self.assertEqual(1200 * 9, 675 * 16)
+
+        # buatPng di grafik.js harus merender offscreen, bukan getBoundingClientRect() layar HP
+        buat_png_idx = grafik_src.index("function buatPng(")
+        buat_png_end = grafik_src.index("function beriStatus(", buat_png_idx)
+        buat_png_body = grafik_src[buat_png_idx:buat_png_end]
+        self.assertNotIn("svg.getBoundingClientRect()", buat_png_body)
+        self.assertIn("renderGrafikKeSvg(eksporSvg, W, H)", buat_png_body)
+
+        # Tabel gambar memakai lebar minimum desktop >= 960 dan distribusi proporsional
+        self.assertIn("spec.minWidth || 960", tabel_src)
+        self.assertNotIn("Math.max(tableW, 560)", tabel_src)
+
 
 if __name__ == "__main__":
     unittest.main()

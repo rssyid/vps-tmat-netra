@@ -301,16 +301,31 @@
     return list;
   }
 
+  // Standar ekspor desktop 16:9 (1200x675 logis @2x = 2400x1350 px)
+  var EXPORT_TOTAL_W = 1200;
+  var EXPORT_TOTAL_H = 675;
+  var EXPORT_PAD_X = 28;
+  var EXPORT_PAD_TOP = 24;
+  var EXPORT_PAD_BOTTOM = 22;
+  var EXPORT_HEAD_H = 92;
+  var EXPORT_FOOT_H = 22;
+  var EXPORT_PLOT_W = EXPORT_TOTAL_W - EXPORT_PAD_X * 2; // 1144
+  var EXPORT_PLOT_H = EXPORT_TOTAL_H - EXPORT_PAD_TOP - EXPORT_HEAD_H - EXPORT_FOOT_H - EXPORT_PAD_BOTTOM; // 515
+
   function drawChart(targetSvg, forceLight) {
     if (!targetSvg) return null;
     var detail = state.detail;
     var rows = (detail && detail.rows) || [];
     var events = (detail && detail.kejadian) || [];
     var kotak = targetSvg.getBoundingClientRect();
-    var W = forceLight ? Math.max(760, Math.round(kotak.width) || 760) : Math.max(300, Math.round(kotak.width) || 760);
-    var H = forceLight ? 320 : (W < 520 ? 290 : 320);
+    var W = forceLight ? EXPORT_PLOT_W : Math.max(300, Math.round(kotak.width) || 760);
+    var H = forceLight ? EXPORT_PLOT_H : (W < 520 ? 290 : 320);
 
     targetSvg.setAttribute('viewBox', '0 0 ' + W + ' ' + H);
+    if (forceLight) {
+      targetSvg.setAttribute('width', W);
+      targetSvg.setAttribute('height', H);
+    }
     while (targetSvg.firstChild) targetSvg.removeChild(targetSvg.firstChild);
 
     if (!rows.length) {
@@ -798,17 +813,25 @@
     });
   }
 
+  function potongTeksKanvas(ctx, teks, maksLebar) {
+    var s = String(teks || '');
+    if (ctx.measureText(s).width <= maksLebar) return s;
+    while (s.length > 1 && ctx.measureText(s + '...').width > maksLebar) {
+      s = s.slice(0, -1);
+    }
+    return s + '...';
+  }
+
   if (elBtnSalinGrafik) {
     elBtnSalinGrafik.addEventListener('click', function () {
       if (!window.TMATGambar || !state.detail) return;
       var rk = state.detail.ringkasan;
       var tempSvg = svgEl('svg', { xmlns: NS });
-      var dims = drawChart(tempSvg, true) || { W: 760, H: 320 };
+      var dims = drawChart(tempSvg, true) || { W: EXPORT_PLOT_W, H: EXPORT_PLOT_H };
       var W = dims.W;
       var H = dims.H;
-      var pad = 22;
-      var headH = 84;
       var scale = 2;
+      var stamp = (window.TMATGambar && window.TMATGambar.stempelSekarang) ? window.TMATGambar.stempelSekarang() : '';
 
       var promise = ((document.fonts && document.fonts.ready) ? document.fonts.ready.catch(function () { return null; }) : Promise.resolve())
         .then(function () {
@@ -818,38 +841,54 @@
             var img = new Image();
             img.onload = function () {
               var canvas = document.createElement('canvas');
-              canvas.width = (W + pad * 2) * scale;
-              canvas.height = (H + headH + pad * 2) * scale;
+              canvas.width = EXPORT_TOTAL_W * scale;
+              canvas.height = EXPORT_TOTAL_H * scale;
               var ctx = canvas.getContext('2d');
               ctx.scale(scale, scale);
               ctx.fillStyle = '#FFFFFF';
-              ctx.fillRect(0, 0, W + pad * 2, H + headH + pad * 2);
+              ctx.fillRect(0, 0, EXPORT_TOTAL_W, EXPORT_TOTAL_H);
 
+              var stampW = 0;
+              if (stamp) {
+                ctx.fillStyle = '#5A6B70';
+                ctx.font = '400 11.5px "Mona Sans",system-ui,sans-serif';
+                ctx.textAlign = 'right';
+                stampW = ctx.measureText(stamp).width + 16;
+                ctx.fillText(stamp, EXPORT_TOTAL_W - EXPORT_PAD_X, EXPORT_PAD_TOP + 18);
+              }
+
+              ctx.textAlign = 'left';
               ctx.fillStyle = '#090B0C';
-              ctx.font = '600 18px "Mona Sans",system-ui,sans-serif';
-              ctx.fillText(rk.name + ' (' + rk.pt + ')', pad, pad + 18);
+              ctx.font = '600 20px "Mona Sans",system-ui,sans-serif';
+              ctx.fillText(potongTeksKanvas(ctx, rk.name + ' (' + rk.pt + ')', EXPORT_PLOT_W - stampW), EXPORT_PAD_X, EXPORT_PAD_TOP + 20);
               ctx.fillStyle = '#5A6B70';
-              ctx.font = '12px "Mona Sans",system-ui,sans-serif';
-              ctx.fillText(((state.data && state.data.rentang_label) || '') + ' · ' + rk.status, pad, pad + 38);
+              ctx.font = '13px "Mona Sans",system-ui,sans-serif';
+              ctx.fillText(potongTeksKanvas(ctx, ((state.data && state.data.rentang_label) || '') + ' · ' + rk.status, EXPORT_PLOT_W), EXPORT_PAD_X, EXPORT_PAD_TOP + 44);
 
               // Legenda mode terang
-              var ly = pad + 62;
+              var ly = EXPORT_PAD_TOP + 72;
+              var lx = EXPORT_PAD_X;
+              ctx.font = '12.5px "Mona Sans",system-ui,sans-serif';
               ctx.strokeStyle = '#090B0C'; ctx.lineWidth = 2; ctx.setLineDash([]);
-              ctx.beginPath(); ctx.moveTo(pad, ly - 4); ctx.lineTo(pad + 18, ly - 4); ctx.stroke();
-              ctx.fillStyle = '#374347'; ctx.fillText('TMAT (cm)', pad + 24, ly);
+              ctx.beginPath(); ctx.moveTo(lx, ly - 4); ctx.lineTo(lx + 18, ly - 4); ctx.stroke();
+              ctx.fillStyle = '#374347'; ctx.fillText('TMAT (cm)', lx + 24, ly);
 
               ctx.strokeStyle = '#B85D00'; ctx.lineWidth = 1.6; ctx.setLineDash([5, 3]);
-              ctx.beginPath(); ctx.moveTo(pad + 104, ly - 4); ctx.lineTo(pad + 122, ly - 4); ctx.stroke();
+              ctx.beginPath(); ctx.moveTo(lx + 112, ly - 4); ctx.lineTo(lx + 130, ly - 4); ctx.stroke();
               ctx.setLineDash([]);
-              ctx.fillText('Kelembapan tanah (%)', pad + 128, ly);
+              ctx.fillText('Kelembapan tanah (%)', lx + 136, ly);
 
-              ctx.fillStyle = '#0084CC'; ctx.fillRect(pad + 278, ly - 9, 12, 10);
-              ctx.fillStyle = '#374347'; ctx.fillText('Curah hujan (mm)', pad + 296, ly);
+              ctx.fillStyle = '#0084CC'; ctx.fillRect(lx + 294, ly - 9, 12, 10);
+              ctx.fillStyle = '#374347'; ctx.fillText('Curah hujan (mm)', lx + 312, ly);
 
-              ctx.fillStyle = 'rgba(0,132,204,0.18)'; ctx.fillRect(pad + 420, ly - 9, 14, 10);
-              ctx.fillStyle = '#374347'; ctx.fillText('Episode hujan', pad + 440, ly);
+              ctx.fillStyle = 'rgba(0,132,204,0.18)'; ctx.fillRect(lx + 444, ly - 9, 14, 10);
+              ctx.fillStyle = '#374347'; ctx.fillText('Episode hujan', lx + 464, ly);
 
-              ctx.drawImage(img, pad, pad + headH, W, H);
+              ctx.drawImage(img, EXPORT_PAD_X, EXPORT_PAD_TOP + EXPORT_HEAD_H, W, H);
+              ctx.fillStyle = '#5A6B70';
+              ctx.font = '400 10.5px "Mona Sans",system-ui,sans-serif';
+              ctx.textAlign = 'left';
+              ctx.fillText('Arsip TMAT Netra360 · Sumber data: datalab.netra360.id', EXPORT_PAD_X, EXPORT_TOTAL_H - EXPORT_PAD_BOTTOM + 4);
               URL.revokeObjectURL(url);
               canvas.toBlob(function (blob) {
                 if (blob) resolve(blob);
