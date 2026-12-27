@@ -11,6 +11,9 @@ HERMES="${HERMES:-$HOME/.local/bin/hermes}"
 HERMES_ENV="${HERMES_ENV:-$HOME/.hermes/.env}"
 PY="${PY:-.venv/bin/python}"
 WA_JEDA="${WA_JEDA:-2}"
+WA_JEDA_JITTER="${WA_JEDA_JITTER:-2}"
+[[ "$WA_JEDA" =~ ^[0-9]+$ ]] || WA_JEDA=2
+[[ "$WA_JEDA_JITTER" =~ ^[0-9]+$ ]] || WA_JEDA_JITTER=0
 
 catat_gagal() {
     echo "$LOG_PREFIX GAGAL: $1" >&2
@@ -118,7 +121,11 @@ for PT in "${PT_LIST[@]}"; do
             catat_gagal "Laporan PT $PT gagal dikirim ke $NOMOR setelah 3 percobaan: $(printf '%s' "$HASIL" | tr '\n' ' ' | cut -c1-300)"
         fi
         if [ "$SUDAH_KIRIM" -lt "$TOTAL_KIRIM" ] && [ "$WA_JEDA" -gt 0 ]; then
-            sleep "$WA_JEDA"
+            JEDA_AKTUAL="$WA_JEDA"
+            if [ "$WA_JEDA_JITTER" -gt 0 ]; then
+                JEDA_AKTUAL=$(( WA_JEDA + (RANDOM % (WA_JEDA_JITTER + 1)) ))
+            fi
+            sleep "$JEDA_AKTUAL"
         fi
     done
 done

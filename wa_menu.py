@@ -10,6 +10,8 @@ Pakai:
   wa_menu.py zona [PT|area]
   wa_menu.py cek [kata kunci...]
   wa_menu.py info
+  wa_menu.py rekap [PT|area]
+  wa_menu.py hujan [PT|area]
   wa_menu.py jawab [pesan pengguna...]
 """
 
@@ -25,9 +27,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from aturan import (  # noqa: E402
-    BALIK_MENU_WA,
-    _cocok_area,
-    _cocok_pt,
+    _saring_pt_atau_area,
     jawab_menu_wa,
     muat_aturan,
     muat_env,
@@ -36,11 +36,13 @@ from aturan import (  # noqa: E402
     teks_cek_alat,
     teks_daftar_area,
     teks_daftar_pt,
+    teks_hujan,
     teks_info,
     teks_laporan_area,
     teks_laporan_pt,
     teks_menu,
     teks_perlu_dicek,
+    teks_rekap,
     teks_ringkasan,
     teks_zona,
 )
@@ -54,6 +56,8 @@ SUBPERINTAH = (
     "zona",
     "cek",
     "info",
+    "rekap",
+    "hujan",
     "jawab",
 )
 
@@ -72,7 +76,7 @@ def main() -> int:
         return 2
     db = Path(os.getenv("TMAT_DB", ROOT / "data" / "tmat.db"))
     if not db.exists():
-        print("Arsip belum ada di " + str(db), file=sys.stderr)
+        print("Arsip TMAT belum tersedia.", file=sys.stderr)
         return 2
     sekarang = datetime.now(timezone.utc)
     conn = open_db(db)
@@ -97,26 +101,34 @@ def main() -> int:
                 print(teks_daftar_area(conn, stasiun, sekarang, aturan))
         elif pilihan == "zona":
             if not sisa:
-                print(teks_zona(stasiun, sekarang, "", "", aturan))
+                print(teks_zona(stasiun, sekarang, "", "", aturan, conn))
             else:
-                pt_cocok = _cocok_pt(stasiun, sisa)
-                if pt_cocok:
-                    print(teks_zona(stasiun, sekarang, "", pt_cocok, aturan))
-                else:
-                    area_cocok = _cocok_area(stasiun, sisa)
-                    if area_cocok:
-                        print(teks_zona(stasiun, sekarang, area_cocok, "", aturan))
-                    else:
-                        print(
-                            "\n".join(
-                                [
-                                    f'Filter zona "{sisa}" belum ditemukan.',
-                                    "",
-                                    "Ketik *zona* untuk semua PT, atau sertakan nama PT atau area (misalnya *zona THIP* atau *zona Riau*).",
-                                    BALIK_MENU_WA,
-                                ]
-                            )
-                        )
+                ar, pt_f, galat = _saring_pt_atau_area(stasiun, sisa, "zona")
+                print(
+                    galat
+                    if galat
+                    else teks_zona(stasiun, sekarang, ar, pt_f, aturan, conn)
+                )
+        elif pilihan == "rekap":
+            if not sisa:
+                print(teks_rekap(conn, stasiun, sekarang, "", "", aturan))
+            else:
+                ar, pt_f, galat = _saring_pt_atau_area(stasiun, sisa, "rekap")
+                print(
+                    galat
+                    if galat
+                    else teks_rekap(conn, stasiun, sekarang, ar, pt_f, aturan)
+                )
+        elif pilihan == "hujan":
+            if not sisa:
+                print(teks_hujan(conn, stasiun, sekarang, "", "", aturan))
+            else:
+                ar, pt_f, galat = _saring_pt_atau_area(stasiun, sisa, "hujan")
+                print(
+                    galat
+                    if galat
+                    else teks_hujan(conn, stasiun, sekarang, ar, pt_f, aturan)
+                )
         elif pilihan == "cek":
             print(teks_cek_alat(conn, stasiun, sisa, sekarang, aturan))
         elif pilihan == "jawab":

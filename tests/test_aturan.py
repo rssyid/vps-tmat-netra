@@ -20,6 +20,7 @@ from aturan import (  # noqa: E402
     BULAN_SINGKAT,
     KATEGORI_TIDAK_UPLOAD,
     KATEGORI_WA,
+    MAKS_PANJANG_PESAN_WA,
     NAMA_ZONA,
     PEMISAH_WA,
     WIB,
@@ -52,11 +53,13 @@ from aturan import (  # noqa: E402
     teks_cek_alat,
     teks_daftar_area,
     teks_daftar_pt,
+    teks_hujan,
     teks_info,
     teks_laporan_area,
     teks_laporan_pt,
     teks_menu,
     teks_perlu_dicek,
+    teks_rekap,
     teks_ringkasan,
     teks_whatsapp,
     teks_zona,
@@ -99,11 +102,21 @@ def _tambah_bacaan(
     batt_soc: float | None = 80.0,
     rtt_ms: float | None = 60.0,
     uplink_mode: str = "lte",
+    rain_mm: float | None = None,
 ) -> None:
     conn.execute(
-        """INSERT INTO reading (imei, hour_iso, tmat_cm, batt_soc, rtt_ms, uplink_mode, collected_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?)""",
-        (imei, hour_iso, tmat_cm, batt_soc, rtt_ms, uplink_mode, "2026-12-26T00:00:00Z"),
+        """INSERT INTO reading (imei, hour_iso, tmat_cm, rain_mm, batt_soc, rtt_ms, uplink_mode, collected_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+        (
+            imei,
+            hour_iso,
+            tmat_cm,
+            rain_mm,
+            batt_soc,
+            rtt_ms,
+            uplink_mode,
+            "2026-12-26T00:00:00Z",
+        ),
     )
 
 
@@ -714,9 +727,126 @@ class NullTmatDanMenuWhatsAppTest(unittest.TestCase):
         self.assertIn("🔎 *Cek alat*", jawab_menu_wa(self.conn, st, "6", self.sekarang))
         self.assertIn("📡 *THIP MHO - 40-09*", jawab_menu_wa(self.conn, st, "mho 40", self.sekarang))
         self.assertIn("ℹ️ *Info data TMAT*", jawab_menu_wa(self.conn, st, "7", self.sekarang))
+        self.assertIn("📈 *Rekap data 24 jam — semua PT*", jawab_menu_wa(self.conn, st, "8", self.sekarang))
+        self.assertIn("📈 *Rekap data 24 jam — PT THIP*", jawab_menu_wa(self.conn, st, "rekap THIP", self.sekarang))
+        self.assertIn("🌧️ *Hujan 24 jam — semua PT*", jawab_menu_wa(self.conn, st, "9", self.sekarang))
+        self.assertIn("🌧️ *Hujan 24 jam — Area Kalbar*", jawab_menu_wa(self.conn, st, "hujan Kalbar", self.sekarang))
         fallback = jawab_menu_wa(self.conn, st, "asal ketik", self.sekarang)
         self.assertIn('Pesan "asal ketik" belum dikenali.', fallback)
         self.assertIn(BALIK_MENU_WA, fallback)
+
+    def test_ux_pencarian_rapat_typo_bullet_dan_footer(self):
+        st = muat_stasiun(self.conn)
+        menu = teks_menu()
+        self.assertIn("8. *Rekap data*", menu)
+        self.assertIn("9. *Hujan 24 jam*", menu)
+
+        # Pencarian rapat tanpa spasi/tanda hubung: EBO75 -> 4 alat THIP EBO - 75-0x
+        c_rapat = teks_cek_alat(self.conn, st, "EBO75", self.sekarang)
+        self.assertIn('Ditemukan 4 alat untuk "EBO75"', c_rapat)
+        # Daftar pilih memakai bullet, bukan angka 1..8 agar tidak menipu balasan angka
+        self.assertIn("• ✅ *THIP EBO - 75-01*", c_rapat)
+        self.assertNotIn("1. ✅", c_rapat)
+
+        # Pencarian rapat langsung 1 alat
+        c_satu = jawab_menu_wa(self.conn, st, "GAN1D02", self.sekarang)
+        self.assertIn("📡 *GAN1 - D02*", c_satu)
+
+        # Saran typo untuk PT, area, filter zona, dan fallback
+        self.assertIn("Mungkin maksud Anda *THIP*?", teks_laporan_pt(self.conn, st, "THPI", self.sekarang))
+        self.assertIn("Mungkin maksud Anda *Kalbar*?", teks_laporan_area(self.conn, st, "Kalbarr", self.sekarang))
+        self.assertIn("Mungkin maksud Anda *zona THIP*?", jawab_menu_wa(self.conn, st, "zona THPI", self.sekarang))
+        self.assertIn("Mungkin maksud Anda *THIP*?", jawab_menu_wa(self.conn, st, "THPI", self.sekarang))
+
+        # Footer langkah berikutnya pada ringkasan, zona, info
+        self.assertIn("Lanjut:", teks_ringkasan(self.conn, st, self.sekarang))
+        self.assertIn("Lanjut:", teks_zona(st, self.sekarang))
+        self.assertIn("Lanjut:", teks_info(self.conn, self.sekarang))
+
+    def test_keamanan_panjang_input_dan_sanitasi_echo(self):
+        st = muat_stasiun(self.conn)
+        panjang = "A" * (MAKS_PANJANG_PESAN_WA + 25)
+        balasan_panjang = jawab_menu_wa(self.conn, st, panjang, self.sekarang)
+        self.assertIn("Pesan terlalu panjang.", balasan_panjang)
+        self.assertNotIn("AAAA", balasan_panjang)
+
+        kotor = "*injeksi* _miring_ ~coret~ `kode` \"kutip\"\x07"
+        balasan_kotor = jawab_menu_wa(self.conn, st, kotor, self.sekarang)
+        self.assertIn('Pesan "injeksi miring coret kode kutip" belum dikenali.', balasan_kotor)
+        self.assertNotIn("*injeksi*", balasan_kotor)
+        self.assertNotIn("\x07", balasan_kotor)
+
+    def test_banner_basi_tren_24jam_hujan_rekap_dan_tautan(self):
+        # Tambah riwayat 24 jam untuk GAN1 - K01 (naik 4,5 cm, hujan 18,4 mm dalam 2 jam)
+        _tambah_bacaan(
+            self.conn, "444", "2026-12-26T06:00:00Z", -57.5, 90.0, 45.0, "starlink", rain_mm=10.2
+        )
+        _tambah_bacaan(
+            self.conn, "444", "2026-12-26T12:00:00Z", -55.0, 89.0, 45.0, "starlink", rain_mm=8.2
+        )
+        # Update jam terakhir GAN1 - K01 dengan rain_mm=0
+        self.conn.execute(
+            "UPDATE reading SET rain_mm = 0.0 WHERE imei = '444' AND hour_iso = '2026-12-26T18:00:00Z'"
+        )
+        # Run basi (5 jam lalu)
+        self.conn.execute(
+            "INSERT INTO run (run_at, window_from, window_to, status, reading_count) VALUES (?, ?, ?, ?, ?)",
+            ("2026-12-26T13:30:00Z", "2026-12-26T11:00:00Z", "2026-12-26T13:00:00Z", "ok", 5),
+        )
+        self.conn.commit()
+        st = muat_stasiun(self.conn)
+
+        old_url = os.environ.get("PUBLIC_BASE_URL")
+        try:
+            os.environ["PUBLIC_BASE_URL"] = "https://tmat.contoh.id/"
+            detail = teks_cek_alat(self.conn, st, "GAN1 - K01", self.sekarang)
+            self.assertIn("⚠️ *Data belum terbaru:*", detail)
+            self.assertIn("• TMAT: -53,0 cm (Kering, naik 4,5 cm/24 jam)", detail)
+            self.assertIn("• Hujan 24 jam: 18,4 mm (2 jam hujan)", detail)
+            self.assertIn("• Grafik: https://tmat.contoh.id/stasiun/444", detail)
+
+            # Skema non-http harus ditolak
+            os.environ["PUBLIC_BASE_URL"] = "javascript:alert(1)"
+            detail_bad = teks_cek_alat(self.conn, st, "GAN1 - K01", self.sekarang)
+            self.assertNotIn("Grafik:", detail_bad)
+        finally:
+            if old_url is None:
+                os.environ.pop("PUBLIC_BASE_URL", None)
+            else:
+                os.environ["PUBLIC_BASE_URL"] = old_url
+
+        # Banner basi tampil di ringkasan, zona, rekap, hujan, info
+        self.assertIn("⚠️ *Data belum terbaru:*", teks_ringkasan(self.conn, st, self.sekarang))
+        self.assertIn("⚠️ *Data belum terbaru:*", teks_zona(st, self.sekarang, conn=self.conn))
+        self.assertIn("⚠️ *Data belum terbaru:*", teks_info(self.conn, self.sekarang))
+
+        rekap_all = teks_rekap(self.conn, st, self.sekarang)
+        self.assertIn("⚠️ *Data belum terbaru:*", rekap_all)
+        self.assertIn("📈 *Rekap data 24 jam — semua PT*", rekap_all)
+        self.assertIn("🏢 *Per PT (terendah dulu)*", rekap_all)
+        self.assertIn("*THIP*", rekap_all)
+        self.assertIn("*GAN*", rekap_all)
+
+        rekap_thip = teks_rekap(self.conn, st, self.sekarang, pt="THIP")
+        self.assertIn("📈 *Rekap data 24 jam — PT THIP*", rekap_thip)
+        self.assertIn("*THIP MHO - 40-09* — 0,0% (0/24 jam)", rekap_thip)
+
+        hujan_all = teks_hujan(self.conn, st, self.sekarang)
+        self.assertIn("⚠️ *Data belum terbaru:*", hujan_all)
+        self.assertIn("🌧️ *Hujan 24 jam — semua PT*", hujan_all)
+        self.assertIn("18,4 mm", hujan_all)
+        self.assertIn("*GAN1 - K01*", hujan_all)
+        self.assertIn("naik 4,5 cm", hujan_all)
+
+        hujan_thip = teks_hujan(self.conn, st, self.sekarang, pt="THIP")
+        self.assertIn("Belum ada data curah hujan di arsip dalam 24 jam terakhir.", hujan_thip)
+
+        # Jika run segar, banner basi tidak boleh muncul
+        self.conn.execute("UPDATE run SET run_at = '2026-12-26T18:10:00Z'")
+        self.conn.commit()
+        self.assertNotIn("⚠️ *Data belum terbaru:*", teks_ringkasan(self.conn, st, self.sekarang))
+        self.assertNotIn("⚠️ *Data belum terbaru:*", teks_rekap(self.conn, st, self.sekarang))
+        self.assertNotIn("⚠️ *Data belum terbaru:*", teks_hujan(self.conn, st, self.sekarang))
 
 
 class CliDanContohDbTest(unittest.TestCase):
@@ -911,6 +1041,26 @@ class CliDanContohDbTest(unittest.TestCase):
             )
             self.assertEqual(r_menu_cek.returncode, 0)
             self.assertIn("📡 *LOWBAT*", r_menu_cek.stdout)
+
+            r_menu_rekap = subprocess.run(
+                [sys.executable, "wa_menu.py", "rekap", "THIP"],
+                cwd=PROJECT_ROOT,
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r_menu_rekap.returncode, 0)
+            self.assertIn("Rekap data 24 jam — PT THIP", r_menu_rekap.stdout)
+
+            r_menu_hujan = subprocess.run(
+                [sys.executable, "wa_menu.py", "hujan"],
+                cwd=PROJECT_ROOT,
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r_menu_hujan.returncode, 0)
+            self.assertIn("Hujan 24 jam — semua PT", r_menu_hujan.stdout)
 
             for kat_telanjang in ("semua", "baterai", "tidak-upload"):
                 r_telanjang = subprocess.run(

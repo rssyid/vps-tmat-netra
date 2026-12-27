@@ -7,6 +7,7 @@ dan menu bot WhatsApp (wa_menu.py).
 
 from __future__ import annotations
 
+import difflib
 import math
 import os
 import re
@@ -805,11 +806,105 @@ def status_kesegaran_arsip(
 
 
 BALIK_MENU_WA = "Balas *menu* untuk kembali ke daftar menu."
+MAKS_PANJANG_PESAN_WA = 120
+_RE_KONTROL_WA = re.compile(r"[\x00-\x1f\x7f]+")
+_RE_FORMAT_WA = re.compile(r'[*_~`"]+')
 
 
 def _normal_kata(teks: str) -> str:
     """Normalisasi teks pencarian: huruf kecil, tanpa tanda baca berulang."""
     return re.sub(r"[^a-z0-9]+", " ", (teks or "").lower()).strip()
+
+
+def _rapat_kata(teks: str) -> str:
+    """Normalisasi teks tanpa spasi/tanda baca (mis. 'EBO-75' -> 'ebo75')."""
+    return re.sub(r"[^a-z0-9]+", "", (teks or "").lower())
+
+
+def _bersihkan_cuplikan_wa(teks: str, maks: int = 40) -> str:
+    """Sanitasi teks masukan pengguna sebelum dipantulkan ke balasan WhatsApp."""
+    tanpa_kontrol = _RE_KONTROL_WA.sub(" ", teks or "")
+    tanpa_format = _RE_FORMAT_WA.sub("", tanpa_kontrol)
+    bersih = " ".join(tanpa_format.split())
+    if len(bersih) > maks:
+        return bersih[: maks - 1].rstrip() + "…"
+    return bersih
+
+
+def _public_base_url(env: Mapping[str, str] | None = None) -> str:
+    """Baca PUBLIC_BASE_URL (opsional) untuk tautan detail stasiun di WhatsApp."""
+    sumber = env if env is not None else os.environ
+    mentah = str(sumber.get("PUBLIC_BASE_URL", "") or "").strip()
+    if not mentah or any(ch.isspace() or ord(ch) < 32 for ch in mentah):
+        return ""
+    if not mentah.startswith(("http://", "https://")):
+        return ""
+    return mentah.rstrip("/")
+
+
+def _jendela_24jam_iso(sekarang: datetime) -> tuple[str, str]:
+    """Kembalikan rentang 24 jam UTC [awal, akhir) konsisten dengan laporan.py."""
+    sekarang_utc = (
+        sekarang.replace(tzinfo=timezone.utc)
+        if sekarang.tzinfo is None
+        else sekarang.astimezone(timezone.utc)
+    )
+    batas_akhir = sekarang_utc.replace(minute=0, second=0, microsecond=0) + timedelta(
+        hours=1
+    )
+    batas_awal = batas_akhir - timedelta(hours=24)
+    return (
+        batas_awal.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        batas_akhir.strftime("%Y-%m-%dT%H:%M:%SZ"),
+    )
+
+
+def _banner_data_basi(conn: sqlite3.Connection | None, sekarang: datetime) -> str:
+    """Kembalikan banner peringatan singkat bila pengarsipan terakhir gagal atau basi."""
+    if conn is None:
+        return ""
+    info = status_kesegaran_arsip(conn, sekarang, baca_batas_basi())
+    if info["segar"] or info["run_at"] is None:
+        return ""
+    return f"⚠️ *Data belum terbaru:* {info['alasan']}"
+
+
+def _sisip_banner_basi(
+    teks: str, conn: sqlite3.Connection | None, sekarang: datetime
+) -> str:
+    banner = _banner_data_basi(conn, sekarang)
+    if not banner:
+        return teks
+    return f"{banner}\n\n{teks}"
+
+
+def _saran_typo(
+    kueri: str, kandidat: Sequence[str], maks: int = 1, cutoff: float = 0.6
+) -> list[str]:
+    """Cari kandidat terdekat untuk saran salah ketik."""
+    kunci = _normal_kata(kueri)
+    if not kunci:
+        return []
+    peta_norm: dict[str, str] = {}
+    peta_rapat: dict[str, str] = {}
+    for item in kandidat:
+        n = _normal_kata(item)
+        r = _rapat_kata(item)
+        if n and n not in peta_norm:
+            peta_norm[n] = item
+        if r and r not in peta_rapat:
+            peta_rapat[r] = item
+    cocok = difflib.get_close_matches(kunci, list(peta_norm.keys()), n=maks, cutoff=cutoff)
+    if cocok:
+        return [peta_norm[c] for c in cocok]
+    kunci_rapat = _rapat_kata(kueri)
+    if len(kunci_rapat) >= 3:
+        cocok_r = difflib.get_close_matches(
+            kunci_rapat, list(peta_rapat.keys()), n=maks, cutoff=cutoff
+        )
+        if cocok_r:
+            return [peta_rapat[c] for c in cocok_r]
+    return []
 
 
 def _cocok_pt(stasiun: Sequence[sqlite3.Row], teks: str) -> str | None:
@@ -845,7 +940,7 @@ def _cocok_area(stasiun: Sequence[sqlite3.Row], teks: str) -> str | None:
 
 
 def _cari_alat(stasiun: Sequence[sqlite3.Row], kueri: str) -> list[sqlite3.Row]:
-    """Cari alat berdasarkan IMEI atau kata kunci nama (abaikan huruf besar dan tanda hubung)."""
+    """Cari alat berdasarkan IMEI atau kata kunci nama (termasuk tanpa spasi/tanda hubung)."""
     mentah = (kueri or "").strip()
     if not mentah:
         return []
@@ -858,6 +953,11 @@ def _cari_alat(stasiun: Sequence[sqlite3.Row], kueri: str) -> list[sqlite3.Row]:
     sama_persis = [s for s in stasiun if _normal_kata(s["name"]) == kunci]
     if sama_persis:
         return sama_persis
+    rapat_kueri = _rapat_kata(mentah)
+    if rapat_kueri:
+        sama_rapat = [s for s in stasiun if _rapat_kata(s["name"]) == rapat_kueri]
+        if sama_rapat:
+            return sama_rapat
     if mentah.isdigit() and len(mentah) >= 6:
         cocok_imei = [s for s in stasiun if mentah in s["imei"]]
         if cocok_imei:
@@ -868,6 +968,14 @@ def _cari_alat(stasiun: Sequence[sqlite3.Row], kueri: str) -> list[sqlite3.Row]:
         gabung = _normal_kata(f"{s['pt']} {s['name']}")
         if all(t in gabung for t in token):
             hasil.append(s)
+    if hasil:
+        return hasil
+    # Pencocokan rapat agar "EBO75" menemukan "THIP EBO - 75-01" (tidak menyentuh IMEI)
+    if len(rapat_kueri) >= 3:
+        for s in stasiun:
+            gabung_rapat = _rapat_kata(f"{s['pt']} {s['name']}")
+            if rapat_kueri in gabung_rapat:
+                hasil.append(s)
     return hasil
 
 
@@ -910,8 +1018,10 @@ def teks_menu() -> str:
             "5. *Zona TMAT* — alat di zona kering atau sangat dangkal",
             "6. *Cek alat* — cari 1 alat (contoh: *cek EBO 75*)",
             "7. *Info data* — kapan data terakhir diperbarui",
+            "8. *Rekap data* — ketersediaan data 24 jam per PT",
+            "9. *Hujan 24 jam* — curah hujan dan respons TMAT",
             "",
-            "Tip: langsung ketik nama PT (misalnya *THIP* atau *GAN*), area (*Riau*), atau nama alat (*EBO 75*) tanpa perlu pilih angka dulu.",
+            "Tip: langsung ketik nama PT (misalnya *THIP* atau *GAN*), area (*Riau*), *rekap*, *hujan*, atau nama alat (*EBO 75* / *EBO75*).",
         ]
     )
 
@@ -940,7 +1050,8 @@ def teks_ringkasan(
             for area in area_unik:
                 jumlah = sum(1 for s in stasiun if s["region"] == area)
                 baris.append(f"• *{area}*: {jumlah} alat")
-        return "\n".join(baris)
+        baris += ["", "Lanjut: ketik *rekap*, *hujan*, *zona*, atau *menu*."]
+        return _sisip_banner_basi("\n".join(baris), conn, sekarang)
 
     aman = total - len(perlu)
     n_tidak, n_bat = _hitung_penyebab_perlu(perlu)
@@ -961,6 +1072,7 @@ def teks_ringkasan(
             f"Dari {total} alat, {n_bat} perlu dicek (baterai lemah {batas_bat}% ke bawah) dan {aman} aman."
         )
 
+    contoh_pt = ""
     if area_unik:
         baris += ["", PEMISAH_WA, "📍 *Sebaran per area*", ""]
         info_area: list[tuple[int, str, int]] = []
@@ -993,12 +1105,22 @@ def teks_ringkasan(
                         rincian_pt.append((kena_pt, nama_pt, total_pt))
                 rincian_pt.sort(key=lambda item: (-item[0], item[1]))
                 for kena_pt, nama_pt, total_pt in rincian_pt:
+                    if not contoh_pt:
+                        contoh_pt = nama_pt
                     baris.append(
                         f"  - {_nama_pt(nama_pt)}: {kena_pt} dari {total_pt} alat"
                     )
             else:
                 baris.append(f"• *{area}*: {jumlah_area} alat, semua aman")
-    return "\n".join(baris)
+
+    if contoh_pt:
+        baris += [
+            "",
+            f"Lanjut: balas *2* untuk rincian semua PT, nama PT (misalnya *{contoh_pt}*), atau *menu*.",
+        ]
+    else:
+        baris += ["", "Lanjut: balas *2* untuk rincian, *rekap*, atau *menu*."]
+    return _sisip_banner_basi("\n".join(baris), conn, sekarang)
 
 
 def teks_perlu_dicek(
@@ -1012,8 +1134,12 @@ def teks_perlu_dicek(
     perlu = daftar_perlu_dicek(conn, stasiun, sekarang, "", "", a)
     isi = teks_whatsapp(perlu, len(stasiun), "", "", sekarang, "semua", a)
     if isi:
-        return isi
-    return _pesan_semua_aman("Laporan TMAT — semua PT", len(stasiun), "", sekarang)
+        return _sisip_banner_basi(isi, conn, sekarang)
+    return _sisip_banner_basi(
+        _pesan_semua_aman("Laporan TMAT — semua PT", len(stasiun), "", sekarang),
+        conn,
+        sekarang,
+    )
 
 
 def teks_daftar_pt(
@@ -1072,7 +1198,7 @@ def teks_daftar_pt(
         f"Ketik nama PT untuk melihat laporannya, misalnya *{contoh}*.",
         BALIK_MENU_WA,
     ]
-    return "\n".join(baris)
+    return _sisip_banner_basi("\n".join(baris), conn, sekarang)
 
 
 def teks_laporan_pt(
@@ -1082,29 +1208,36 @@ def teks_laporan_pt(
     sekarang: datetime,
     aturan: AturanAmbang | None = None,
 ) -> str:
-    """Laporan TMAT khusus satu PT, atau daftar PT bila nama belum cocok."""
+    """Laporan TMAT khusus satu PT, atau saran/daftar PT bila nama belum cocok."""
     a = aturan if aturan is not None else muat_aturan()
     pt = _cocok_pt(stasiun, nama_pt)
     if not pt:
-        daftar_pt = ", ".join(
-            f"*{p}*" for p in sorted({s["pt"] for s in stasiun if s["pt"]})
+        semua_pt = sorted({s["pt"] for s in stasiun if s["pt"]})
+        daftar_pt = ", ".join(f"*{p}*" for p in semua_pt)
+        cuplikan = _bersihkan_cuplikan_wa(nama_pt)
+        saran = _saran_typo(nama_pt, semua_pt, maks=1, cutoff=0.6)
+        baris = [f'PT "{cuplikan}" belum ditemukan.', ""]
+        if saran:
+            baris.append(f"Mungkin maksud Anda *{saran[0]}*?")
+        baris.append(
+            f"Pilihan yang tersedia: {daftar_pt}."
+            if daftar_pt
+            else "Belum ada PT terdaftar."
         )
-        return "\n".join(
-            [
-                f"PT \"{nama_pt.strip()}\" belum ditemukan.",
-                "",
-                f"Pilihan yang tersedia: {daftar_pt}." if daftar_pt else "Belum ada PT terdaftar.",
-                BALIK_MENU_WA,
-            ]
-        )
+        baris.append(BALIK_MENU_WA)
+        return "\n".join(baris)
     perlu_pt = daftar_perlu_dicek(conn, stasiun, sekarang, "", pt, a)
     total_pt = sum(1 for s in stasiun if s["pt"] == pt)
     isi = teks_whatsapp(perlu_pt, total_pt, "", pt, sekarang, "semua", a)
     if isi:
-        return isi
+        return _sisip_banner_basi(isi, conn, sekarang)
     label_pt = _nama_pt(pt)
-    return _pesan_semua_aman(
-        f"Laporan TMAT — {label_pt}", total_pt, f" di {label_pt}", sekarang
+    return _sisip_banner_basi(
+        _pesan_semua_aman(
+            f"Laporan TMAT — {label_pt}", total_pt, f" di {label_pt}", sekarang
+        ),
+        conn,
+        sekarang,
     )
 
 
@@ -1142,7 +1275,7 @@ def teks_daftar_area(
         f"Ketik {pilihan} untuk melihat laporannya.",
         BALIK_MENU_WA,
     ]
-    return "\n".join(baris)
+    return _sisip_banner_basi("\n".join(baris), conn, sekarang)
 
 
 def teks_laporan_area(
@@ -1152,28 +1285,35 @@ def teks_laporan_area(
     sekarang: datetime,
     aturan: AturanAmbang | None = None,
 ) -> str:
-    """Laporan TMAT khusus satu area, atau daftar area bila belum cocok."""
+    """Laporan TMAT khusus satu area, atau saran/daftar area bila belum cocok."""
     a = aturan if aturan is not None else muat_aturan()
     area = _cocok_area(stasiun, nama_area)
     if not area:
-        pilihan = ", ".join(
-            f"*{ar}*" for ar in sorted({s["region"] for s in stasiun if s["region"]})
+        semua_area = sorted({s["region"] for s in stasiun if s["region"]})
+        pilihan = ", ".join(f"*{ar}*" for ar in semua_area)
+        cuplikan = _bersihkan_cuplikan_wa(nama_area)
+        saran = _saran_typo(nama_area, semua_area, maks=1, cutoff=0.6)
+        baris = [f'Area "{cuplikan}" belum ditemukan.', ""]
+        if saran:
+            baris.append(f"Mungkin maksud Anda *{saran[0]}*?")
+        baris.append(
+            f"Pilihan yang tersedia: {pilihan}."
+            if pilihan
+            else "Belum ada area terdaftar."
         )
-        return "\n".join(
-            [
-                f"Area \"{nama_area.strip()}\" belum ditemukan.",
-                "",
-                f"Pilihan yang tersedia: {pilihan}." if pilihan else "Belum ada area terdaftar.",
-                BALIK_MENU_WA,
-            ]
-        )
+        baris.append(BALIK_MENU_WA)
+        return "\n".join(baris)
     perlu_area = daftar_perlu_dicek(conn, stasiun, sekarang, area, "", a)
     total_area = sum(1 for s in stasiun if s["region"] == area)
     isi = teks_whatsapp(perlu_area, total_area, area, "", sekarang, "semua", a)
     if isi:
-        return isi
-    return _pesan_semua_aman(
-        f"Laporan TMAT — Area {area}", total_area, f" di Area {area}", sekarang
+        return _sisip_banner_basi(isi, conn, sekarang)
+    return _sisip_banner_basi(
+        _pesan_semua_aman(
+            f"Laporan TMAT — Area {area}", total_area, f" di Area {area}", sekarang
+        ),
+        conn,
+        sekarang,
     )
 
 
@@ -1183,6 +1323,7 @@ def teks_zona(
     area: str = "",
     pt: str = "",
     aturan: AturanAmbang | None = None,
+    conn: sqlite3.Connection | None = None,
 ) -> str:
     """Ringkasan zona gambut KPN dan daftar alat di zona kering atau sangat dangkal."""
     a = aturan if aturan is not None else muat_aturan()
@@ -1238,49 +1379,66 @@ def teks_zona(
             baris.append("Semua alat yang mengirim angka berada di zona Ideal.")
         else:
             baris.append("Belum ada angka TMAT di arsip.")
-        return "\n".join(baris)
-
-    if kering:
-        baris += ["", PEMISAH_WA, f"🏜️ *Kering ({len(kering)} alat)*", ""]
-        for i, s in enumerate(kering, 1):
-            st_lbl = status_pengiriman(s["terakhir"], sekarang, a)[0]
-            lokasi = " · ".join(
-                x
-                for x in (
-                    "" if pt else s["pt"],
-                    "" if area else s["region"],
-                    waktu_ringkas(s["terakhir"]) if s["terakhir"] else "",
-                    st_lbl if st_lbl != "Aktif" else "",
+    else:
+        if kering:
+            baris += ["", PEMISAH_WA, f"🏜️ *Kering ({len(kering)} alat)*", ""]
+            for i, s in enumerate(kering, 1):
+                st_lbl = status_pengiriman(s["terakhir"], sekarang, a)[0]
+                lokasi = " · ".join(
+                    x
+                    for x in (
+                        "" if pt else s["pt"],
+                        "" if area else s["region"],
+                        waktu_ringkas(s["terakhir"]) if s["terakhir"] else "",
+                        st_lbl if st_lbl != "Aktif" else "",
+                    )
+                    if x
                 )
-                if x
-            )
-            baris.append(f"{i}. *{s['name']}* — {num(s['nilai_terakhir'])} cm")
-            if lokasi:
-                baris.append(f"   {lokasi}")
-            if i < len(kering):
-                baris.append("")
+                baris.append(f"{i}. *{s['name']}* — {num(s['nilai_terakhir'])} cm")
+                if lokasi:
+                    baris.append(f"   {lokasi}")
+                if i < len(kering):
+                    baris.append("")
 
-    if dangkal:
-        baris += ["", PEMISAH_WA, f"🌊 *Sangat dangkal ({len(dangkal)} alat)*", ""]
-        for i, s in enumerate(dangkal, 1):
-            st_lbl = status_pengiriman(s["terakhir"], sekarang, a)[0]
-            lokasi = " · ".join(
-                x
-                for x in (
-                    "" if pt else s["pt"],
-                    "" if area else s["region"],
-                    waktu_ringkas(s["terakhir"]) if s["terakhir"] else "",
-                    st_lbl if st_lbl != "Aktif" else "",
+        if dangkal:
+            baris += ["", PEMISAH_WA, f"🌊 *Sangat dangkal ({len(dangkal)} alat)*", ""]
+            for i, s in enumerate(dangkal, 1):
+                st_lbl = status_pengiriman(s["terakhir"], sekarang, a)[0]
+                lokasi = " · ".join(
+                    x
+                    for x in (
+                        "" if pt else s["pt"],
+                        "" if area else s["region"],
+                        waktu_ringkas(s["terakhir"]) if s["terakhir"] else "",
+                        st_lbl if st_lbl != "Aktif" else "",
+                    )
+                    if x
                 )
-                if x
-            )
-            baris.append(f"{i}. *{s['name']}* — {num(s['nilai_terakhir'])} cm")
-            if lokasi:
-                baris.append(f"   {lokasi}")
-            if i < len(dangkal):
-                baris.append("")
+                baris.append(f"{i}. *{s['name']}* — {num(s['nilai_terakhir'])} cm")
+                if lokasi:
+                    baris.append(f"   {lokasi}")
+                if i < len(dangkal):
+                    baris.append("")
 
-    return "\n".join(baris).rstrip()
+    if not pt and not area:
+        contoh_pt = sorted({s["pt"] for s in stasiun if s["pt"]})
+        contoh_ar = sorted({s["region"] for s in stasiun if s["region"]})
+        saran_filter = " atau ".join(
+            x
+            for x in (
+                f"*zona {contoh_pt[0]}*" if contoh_pt else "",
+                f"*zona {contoh_ar[0]}*" if contoh_ar else "",
+            )
+            if x
+        )
+        if saran_filter:
+            baris += ["", f"Lanjut: ketik {saran_filter}, *hujan*, atau *menu*."]
+        else:
+            baris += ["", "Lanjut: ketik *hujan*, *rekap*, atau *menu*."]
+    else:
+        baris += ["", "Lanjut: ketik *cek <nama alat>*, *zona* untuk semua PT, atau *menu*."]
+
+    return _sisip_banner_basi("\n".join(baris).rstrip(), conn, sekarang)
 
 
 def _label_ringkas_status_alat(
@@ -1303,6 +1461,47 @@ def _label_ringkas_status_alat(
     return "⚠️ Perlu dicek (" + ", ".join(rincian) + ")"
 
 
+def _ringkasan_24jam_alat(
+    conn: sqlite3.Connection,
+    imei: str,
+    terakhir_iso: str | None,
+    nilai_terakhir: float | None,
+    sekarang: datetime,
+) -> tuple[str, str]:
+    """Hitung tren TMAT 24 jam dan total curah hujan 24 jam untuk 1 stasiun."""
+    awal_iso, akhir_iso = _jendela_24jam_iso(sekarang)
+    rows = conn.execute(
+        """SELECT hour_iso, tmat_cm, rain_mm
+           FROM reading
+           WHERE imei = ? AND hour_iso >= ? AND hour_iso < ?
+           ORDER BY hour_iso ASC""",
+        (imei, awal_iso, akhir_iso),
+    ).fetchall()
+
+    tren_teks = ""
+    if terakhir_iso and nilai_terakhir is not None and awal_iso <= terakhir_iso < akhir_iso:
+        tmat_valid = [r for r in rows if r["tmat_cm"] is not None]
+        if len(tmat_valid) >= 2 and tmat_valid[0]["hour_iso"] < terakhir_iso:
+            delta = float(nilai_terakhir) - float(tmat_valid[0]["tmat_cm"])
+            if abs(delta) < 0.05:
+                tren_teks = "stabil 24 jam"
+            elif delta > 0:
+                tren_teks = f"naik {num(delta)} cm/24 jam"
+            else:
+                tren_teks = f"turun {num(abs(delta))} cm/24 jam"
+
+    hujan_vals = [float(r["rain_mm"]) for r in rows if r["rain_mm"] is not None]
+    hujan_teks = ""
+    if hujan_vals:
+        total_hujan = sum(v for v in hujan_vals if v > 0)
+        jam_hujan = sum(1 for v in hujan_vals if v > 0)
+        if total_hujan > 0:
+            hujan_teks = f"{num(total_hujan)} mm ({jam_hujan} jam hujan)"
+        else:
+            hujan_teks = "0 mm (tidak hujan)"
+    return tren_teks, hujan_teks
+
+
 def _kartu_detail_alat(
     conn: sqlite3.Connection,
     s: sqlite3.Row,
@@ -1312,6 +1511,9 @@ def _kartu_detail_alat(
     status, lama, _kelas = status_pengiriman(s["terakhir"], sekarang, aturan)
     masalah = masalah_alat(conn, s, sekarang, aturan)
     perhatian = indikator_perhatian(conn, s, aturan)
+    tren_24j, hujan_24j = _ringkasan_24jam_alat(
+        conn, s["imei"], s["terakhir"], s["nilai_terakhir"], sekarang
+    )
     lokasi = " · ".join(
         x for x in (s["pt"], s["region"], (s["uplink_mode"] or "").upper()) if x
     )
@@ -1329,9 +1531,13 @@ def _kartu_detail_alat(
 
     z = zona(s["nilai_terakhir"], aturan)
     if s["nilai_terakhir"] is not None:
-        baris.append(f"• TMAT: {num(s['nilai_terakhir'])} cm ({NAMA_ZONA[z]})")
+        ket_zona = f"{NAMA_ZONA[z]}, {tren_24j}" if tren_24j else NAMA_ZONA[z]
+        baris.append(f"• TMAT: {num(s['nilai_terakhir'])} cm ({ket_zona})")
     else:
         baris.append("• TMAT: belum ada angka")
+
+    if hujan_24j:
+        baris.append(f"• Hujan 24 jam: {hujan_24j}")
 
     label_b, kelas_b = status_baterai(s["batt_soc"], aturan)
     if s["batt_soc"] is not None:
@@ -1367,7 +1573,11 @@ def _kartu_detail_alat(
     else:
         baris.append("• Sinyal: belum ada data")
 
-    return "\n".join(baris)
+    base_url = _public_base_url()
+    if base_url:
+        baris.append(f"• Grafik: {base_url}/stasiun/{s['imei']}")
+
+    return _sisip_banner_basi("\n".join(baris), conn, sekarang)
 
 
 def teks_cek_alat(
@@ -1385,25 +1595,29 @@ def teks_cek_alat(
             [
                 "🔎 *Cek alat*",
                 "",
-                "Ketik sebagian nama alat atau nomor IMEI, misalnya *cek EBO 75* atau *EBO 75*.",
+                "Ketik sebagian nama alat atau nomor IMEI, misalnya *cek EBO 75* atau *EBO75*.",
                 BALIK_MENU_WA,
             ]
         )
+    cuplikan = _bersihkan_cuplikan_wa(bersih)
     hasil = _cari_alat(stasiun, bersih)
     if not hasil:
-        return "\n".join(
-            [
-                f"Alat \"{bersih}\" belum ditemukan.",
-                "",
-                "Coba potongan nama yang lebih pendek, misalnya *EBO 75* atau *TAY 28*.",
-                BALIK_MENU_WA,
-            ]
-        )
+        saran = _saran_typo(bersih, [s["name"] for s in stasiun], maks=3, cutoff=0.55)
+        baris = [f'Alat "{cuplikan}" belum ditemukan.', ""]
+        if saran:
+            daftar_saran = ", ".join(f"*{nm}*" for nm in saran)
+            baris.append(f"Mungkin maksud Anda: {daftar_saran}?")
+        else:
+            baris.append(
+                "Coba potongan nama yang lebih pendek, misalnya *EBO 75* atau *TAY 28*."
+            )
+        baris.append(BALIK_MENU_WA)
+        return "\n".join(baris)
     if len(hasil) == 1:
         return _kartu_detail_alat(conn, hasil[0], sekarang, a)
 
     if len(hasil) <= 3:
-        blok: list[str] = [f"🔎 Ditemukan {len(hasil)} alat untuk \"{bersih}\":", ""]
+        blok: list[str] = [f'🔎 Ditemukan {len(hasil)} alat untuk "{cuplikan}":', ""]
         for i, s in enumerate(hasil, 1):
             masalah = masalah_alat(conn, s, sekarang, a)
             lokasi = " · ".join(
@@ -1422,16 +1636,16 @@ def teks_cek_alat(
             terakhir_ket = (
                 waktu_ringkas(s["terakhir"]) if s["terakhir"] else "belum ada data"
             )
-            blok.append(f"{i}. *{s['name']}*")
+            blok.append(f"• *{s['name']}*")
             if lokasi:
-                blok.append(f"   {lokasi}")
+                blok.append(f"  {lokasi}")
             blok.append(
-                f"   {_label_ringkas_status_alat(masalah)} · {tmat_ket} · {bat_ket}"
+                f"  {_label_ringkas_status_alat(masalah)} · {tmat_ket} · {bat_ket}"
             )
-            blok.append(f"   Terakhir: {terakhir_ket}")
+            blok.append(f"  Terakhir: {terakhir_ket}")
             if i < len(hasil):
                 blok.append("")
-        return "\n".join(blok)
+        return _sisip_banner_basi("\n".join(blok), conn, sekarang)
 
     terurut = sorted(
         hasil,
@@ -1439,13 +1653,13 @@ def teks_cek_alat(
     )
     tampil = terurut[:8]
     baris = [
-        f"🔎 Ditemukan {len(hasil)} alat untuk \"{bersih}\". Menampilkan {len(tampil)} alat teratas:",
+        f'🔎 Ditemukan {len(hasil)} alat untuk "{cuplikan}". Menampilkan {len(tampil)} alat teratas:',
         "",
     ]
-    for i, s in enumerate(tampil, 1):
+    for s in tampil:
         masalah = masalah_alat(conn, s, sekarang, a)
         tanda = "⚠️" if masalah else "✅"
-        baris.append(f"{i}. {tanda} *{s['name']}* ({s['pt']} · {s['region']})")
+        baris.append(f"• {tanda} *{s['name']}* ({s['pt']} · {s['region']})")
     if len(hasil) > len(tampil):
         baris.append(f"…dan {len(hasil) - len(tampil)} alat lainnya.")
     baris += [
@@ -1455,7 +1669,246 @@ def teks_cek_alat(
         + "*.",
         BALIK_MENU_WA,
     ]
-    return "\n".join(baris)
+    return _sisip_banner_basi("\n".join(baris), conn, sekarang)
+
+
+def teks_rekap(
+    conn: sqlite3.Connection,
+    stasiun: list[sqlite3.Row],
+    sekarang: datetime,
+    area: str = "",
+    pt: str = "",
+    aturan: AturanAmbang | None = None,
+) -> str:
+    """Rekap ketersediaan data TMAT 24 jam terakhir per PT atau daftar alat terendah."""
+    _ = aturan
+    lingkup = [
+        s
+        for s in stasiun
+        if (not area or s["region"] == area) and (not pt or s["pt"] == pt)
+    ]
+    label_pt = _nama_pt(pt)
+    if label_pt and area:
+        cakupan = f"{label_pt} (Area {area})"
+    elif label_pt:
+        cakupan = label_pt
+    elif area:
+        cakupan = f"Area {area}"
+    else:
+        cakupan = "semua PT"
+
+    if not lingkup:
+        return "\n".join(
+            [
+                f"📈 *Rekap data 24 jam — {cakupan}*",
+                label_waktu(sekarang),
+                "",
+                "Belum ada alat terdaftar pada cakupan ini.",
+                "",
+                BALIK_MENU_WA,
+            ]
+        )
+
+    awal_iso, akhir_iso = _jendela_24jam_iso(sekarang)
+    jam_target = 24
+    rows = conn.execute(
+        """SELECT imei,
+                  COUNT(DISTINCT CASE WHEN tmat_cm IS NOT NULL THEN hour_iso END) AS jam_tmat
+           FROM reading
+           WHERE hour_iso >= ? AND hour_iso < ?
+           GROUP BY imei""",
+        (awal_iso, akhir_iso),
+    ).fetchall()
+    jam_per_imei = {str(r["imei"]): min(jam_target, int(r["jam_tmat"] or 0)) for r in rows}
+
+    total_jam = sum(jam_per_imei.get(str(s["imei"]), 0) for s in lingkup)
+    target_total = len(lingkup) * jam_target
+    pct_total = round((total_jam / target_total) * 100.0, 1) if target_total else 0.0
+    n_penuh = sum(1 for s in lingkup if jam_per_imei.get(str(s["imei"]), 0) >= jam_target)
+    n_kosong = sum(1 for s in lingkup if jam_per_imei.get(str(s["imei"]), 0) == 0)
+    n_sebagian = len(lingkup) - n_penuh - n_kosong
+
+    baris = [
+        f"📈 *Rekap data 24 jam — {cakupan}*",
+        label_waktu(sekarang),
+        "",
+        f"Ketersediaan TMAT: *{num(pct_total)}%* ({total_jam} dari {target_total} jam)",
+        f"• Penuh (24/24 jam): {n_penuh} alat",
+        f"• Sebagian: {n_sebagian} alat · Kosong (0 jam): {n_kosong} alat",
+    ]
+
+    if not pt and not area:
+        semua_pt = sorted({s["pt"] for s in lingkup if s["pt"]})
+        ringkas_pt: list[tuple[float, str, str, int, int]] = []
+        for nama_pt in semua_pt:
+            st_pt = [s for s in lingkup if s["pt"] == nama_pt]
+            jam_pt = sum(jam_per_imei.get(str(s["imei"]), 0) for s in st_pt)
+            pct_pt = round((jam_pt / (len(st_pt) * jam_target)) * 100.0, 1)
+            kosong_pt = sum(
+                1 for s in st_pt if jam_per_imei.get(str(s["imei"]), 0) == 0
+            )
+            area_pt = ", ".join(sorted({s["region"] for s in st_pt if s["region"]}))
+            ringkas_pt.append((pct_pt, nama_pt, area_pt, len(st_pt), kosong_pt))
+        ringkas_pt.sort(key=lambda item: (item[0], item[1]))
+        baris += ["", PEMISAH_WA, "🏢 *Per PT (terendah dulu)*", ""]
+        for pct_pt, nama_pt, area_pt, n_alat, kosong_pt in ringkas_pt:
+            ket_area = f" ({area_pt})" if area_pt else ""
+            ket_kosong = f", {kosong_pt} kosong" if kosong_pt else ""
+            baris.append(
+                f"• *{nama_pt}*{ket_area}: *{num(pct_pt)}%* ({n_alat} alat{ket_kosong})"
+            )
+        contoh = ringkas_pt[0][1] if ringkas_pt else "THIP"
+        baris += [
+            "",
+            f"Lanjut: ketik *rekap {contoh}* untuk rincian alat, *2* untuk bermasalah, atau *menu*.",
+        ]
+    else:
+        kurang = [
+            (jam_per_imei.get(str(s["imei"]), 0), s)
+            for s in lingkup
+            if jam_per_imei.get(str(s["imei"]), 0) < jam_target
+        ]
+        kurang.sort(key=lambda item: (item[0], item[1]["name"]))
+        if not kurang:
+            baris += ["", f"Semua {len(lingkup)} alat mengirim data penuh 24/24 jam."]
+        else:
+            tampil = kurang[:10]
+            baris += ["", PEMISAH_WA, f"📋 *Belum penuh ({len(kurang)} alat)*", ""]
+            for j_valid, s in tampil:
+                pct_s = round((j_valid / jam_target) * 100.0, 1)
+                ket_pt = f" ({s['pt']})" if not pt and s["pt"] else ""
+                baris.append(
+                    f"• *{s['name']}*{ket_pt} — {num(pct_s)}% ({j_valid}/{jam_target} jam)"
+                )
+            if len(kurang) > len(tampil):
+                baris.append(f"…dan {len(kurang) - len(tampil)} alat lainnya.")
+        baris += [
+            "",
+            "Lanjut: ketik *cek <nama alat>*, *rekap* untuk semua PT, atau *menu*.",
+        ]
+
+    return _sisip_banner_basi("\n".join(baris), conn, sekarang)
+
+
+def teks_hujan(
+    conn: sqlite3.Connection,
+    stasiun: list[sqlite3.Row],
+    sekarang: datetime,
+    area: str = "",
+    pt: str = "",
+    aturan: AturanAmbang | None = None,
+) -> str:
+    """Ringkasan curah hujan 24 jam terakhir dan respons TMAT per alat."""
+    _ = aturan
+    lingkup = [
+        s
+        for s in stasiun
+        if (not area or s["region"] == area) and (not pt or s["pt"] == pt)
+    ]
+    label_pt = _nama_pt(pt)
+    if label_pt and area:
+        cakupan = f"{label_pt} (Area {area})"
+    elif label_pt:
+        cakupan = label_pt
+    elif area:
+        cakupan = f"Area {area}"
+    else:
+        cakupan = "semua PT"
+
+    if not lingkup:
+        return "\n".join(
+            [
+                f"🌧️ *Hujan 24 jam — {cakupan}*",
+                label_waktu(sekarang),
+                "",
+                "Belum ada alat terdaftar pada cakupan ini.",
+                "",
+                BALIK_MENU_WA,
+            ]
+        )
+
+    awal_iso, akhir_iso = _jendela_24jam_iso(sekarang)
+    rows = conn.execute(
+        """SELECT imei, hour_iso, rain_mm, tmat_cm
+           FROM reading
+           WHERE hour_iso >= ? AND hour_iso < ?
+           ORDER BY imei ASC, hour_iso ASC""",
+        (awal_iso, akhir_iso),
+    ).fetchall()
+
+    oleh_imei: dict[str, list[sqlite3.Row]] = {}
+    for r in rows:
+        oleh_imei.setdefault(str(r["imei"]), []).append(r)
+
+    ada_hujan: list[tuple[float, int, sqlite3.Row, float | None]] = []
+    n_sensor_aktif = 0
+    for s in lingkup:
+        daftar_r = oleh_imei.get(str(s["imei"]), [])
+        rain_vals = [float(r["rain_mm"]) for r in daftar_r if r["rain_mm"] is not None]
+        if not rain_vals:
+            continue
+        n_sensor_aktif += 1
+        total_mm = sum(v for v in rain_vals if v > 0)
+        jam_mm = sum(1 for v in rain_vals if v > 0)
+        if total_mm > 0:
+            tmat_vals = [float(r["tmat_cm"]) for r in daftar_r if r["tmat_cm"] is not None]
+            delta_tmat = (
+                tmat_vals[-1] - tmat_vals[0] if len(tmat_vals) >= 2 else None
+            )
+            ada_hujan.append((total_mm, jam_mm, s, delta_tmat))
+
+    ada_hujan.sort(key=lambda item: (-item[0], item[2]["name"]))
+
+    baris = [f"🌧️ *Hujan 24 jam — {cakupan}*", label_waktu(sekarang), ""]
+    if n_sensor_aktif == 0:
+        baris.append("Belum ada data curah hujan di arsip dalam 24 jam terakhir.")
+    elif not ada_hujan:
+        baris.append(
+            f"Tidak ada hujan tercatat di {n_sensor_aktif} alat berdata hujan dalam 24 jam terakhir."
+        )
+    else:
+        maks_mm, _jam_m, s_maks, _d_m = ada_hujan[0]
+        baris.append(
+            f"Dari {len(lingkup)} alat, {len(ada_hujan)} alat mencatat hujan "
+            f"(tertinggi {num(maks_mm)} mm di *{s_maks['name']}*)."
+        )
+        tampil = ada_hujan[:10]
+        baris += ["", PEMISAH_WA, f"💧 *Curah hujan tertinggi ({len(tampil)} alat)*", ""]
+        for i, (total_mm, jam_mm, s, delta_tmat) in enumerate(tampil):
+            baris.append(f"• *{s['name']}* — {num(total_mm)} mm ({jam_mm} jam)")
+            info_bagian: list[str] = []
+            if not pt and s["pt"]:
+                info_bagian.append(s["pt"])
+            if not area and s["region"]:
+                info_bagian.append(s["region"])
+            if s["nilai_terakhir"] is not None:
+                ket_tmat = f"TMAT {num(s['nilai_terakhir'])} cm"
+                if delta_tmat is not None:
+                    if abs(delta_tmat) < 0.05:
+                        ket_tmat += " (stabil)"
+                    elif delta_tmat > 0:
+                        ket_tmat += f" (naik {num(delta_tmat)} cm)"
+                    else:
+                        ket_tmat += f" (turun {num(abs(delta_tmat))} cm)"
+                info_bagian.append(ket_tmat)
+            if info_bagian:
+                baris.append("  " + " · ".join(info_bagian))
+            if i + 1 < len(tampil):
+                baris.append("")
+        if len(ada_hujan) > len(tampil):
+            baris.append(f"…dan {len(ada_hujan) - len(tampil)} alat lainnya.")
+
+    if not pt and not area:
+        baris += [
+            "",
+            "Lanjut: ketik *hujan <PT|area>* untuk saring, *cek <nama alat>*, atau *menu*.",
+        ]
+    else:
+        baris += [
+            "",
+            "Lanjut: ketik *cek <nama alat>*, *hujan* untuk semua PT, atau *menu*.",
+        ]
+    return _sisip_banner_basi("\n".join(baris), conn, sekarang)
 
 
 def teks_info(conn: sqlite3.Connection, sekarang: datetime | None = None) -> str:
@@ -1489,7 +1942,39 @@ def teks_info(conn: sqlite3.Connection, sekarang: datetime | None = None) -> str
         baris.append(
             f"• Jumlah alat terdaftar: {stat['n_alat']} alat di {stat['n_pt']} PT"
         )
-    return "\n".join(baris)
+    baris += ["", "Lanjut: ketik *1* untuk ringkasan, *8* untuk rekap data, atau *menu*."]
+    hasil = "\n".join(baris)
+    if sekarang is not None:
+        return _sisip_banner_basi(hasil, conn, sekarang)
+    return hasil
+
+
+def _saring_pt_atau_area(
+    stasiun: Sequence[sqlite3.Row],
+    sisa: str,
+    nama_perintah: str,
+) -> tuple[str, str, str]:
+    """Cocokkan sisa argumen ke PT atau area; kembalikan (area, pt, pesan_galat)."""
+    pt_cocok = _cocok_pt(stasiun, sisa)
+    if pt_cocok:
+        return "", pt_cocok, ""
+    area_cocok = _cocok_area(stasiun, sisa)
+    if area_cocok:
+        return area_cocok, "", ""
+    cuplikan = _bersihkan_cuplikan_wa(sisa)
+    kandidat = sorted({s["pt"] for s in stasiun if s["pt"]}) + sorted(
+        {s["region"] for s in stasiun if s["region"]}
+    )
+    saran = _saran_typo(sisa, kandidat, maks=1, cutoff=0.6)
+    baris = [f'Filter {nama_perintah} "{cuplikan}" belum ditemukan.', ""]
+    if saran:
+        baris.append(f"Mungkin maksud Anda *{nama_perintah} {saran[0]}*?")
+    baris.append(
+        f"Ketik *{nama_perintah}* untuk semua PT, atau sertakan nama PT atau area "
+        f"(misalnya *{nama_perintah} THIP* atau *{nama_perintah} Riau*)."
+    )
+    baris.append(BALIK_MENU_WA)
+    return "", "", "\n".join(baris)
 
 
 def jawab_menu_wa(
@@ -1499,13 +1984,22 @@ def jawab_menu_wa(
     sekarang: datetime,
     aturan: AturanAmbang | None = None,
 ) -> str:
-    """Router satu pintu untuk balasan menu bot WhatsApp (angka 1–7 dan kata kunci)."""
+    """Router satu pintu untuk balasan menu bot WhatsApp (angka 1–9 dan kata kunci)."""
     a = aturan if aturan is not None else muat_aturan()
-    mentah = (pesan or "").strip()
+    mentah = " ".join(_RE_KONTROL_WA.sub(" ", pesan or "").split())
     while mentah.startswith(("/", "!")):
         mentah = mentah[1:].strip()
     if not mentah:
         return teks_menu()
+    if len(mentah) > MAKS_PANJANG_PESAN_WA:
+        return "\n".join(
+            [
+                "Pesan terlalu panjang.",
+                "",
+                "Ketik angka *1* sampai *9*, nama PT (misalnya *THIP*), area (*Riau*), atau nama alat (*EBO 75*).",
+                BALIK_MENU_WA,
+            ]
+        )
 
     kecil = " ".join(mentah.lower().split())
     if kecil in (
@@ -1521,7 +2015,7 @@ def jawab_menu_wa(
         "?",
     ):
         return teks_menu()
-    if kecil in ("1", "ringkasan", "rekap", "status"):
+    if kecil in ("1", "ringkasan", "status"):
         return teks_ringkasan(conn, stasiun, sekarang, a)
     if kecil in ("2", "perlu-dicek", "perlu dicek", "laporan", "masalah", "dicek"):
         return teks_perlu_dicek(conn, stasiun, sekarang, a)
@@ -1530,11 +2024,15 @@ def jawab_menu_wa(
     if kecil in ("4", "area", "wilayah"):
         return teks_daftar_area(conn, stasiun, sekarang, a)
     if kecil in ("5", "zona", "tmat", "gambut"):
-        return teks_zona(stasiun, sekarang, "", "", a)
+        return teks_zona(stasiun, sekarang, "", "", a, conn)
     if kecil in ("6", "cek", "alat", "cari"):
         return teks_cek_alat(conn, stasiun, "", sekarang, a)
     if kecil in ("7", "info", "arsip", "update"):
         return teks_info(conn, sekarang)
+    if kecil in ("8", "rekap", "ketersediaan", "kelengkapan"):
+        return teks_rekap(conn, stasiun, sekarang, "", "", a)
+    if kecil in ("9", "hujan", "curah hujan", "rain"):
+        return teks_hujan(conn, stasiun, sekarang, "", "", a)
 
     bagian = mentah.split(None, 1)
     kepala = bagian[0].lower()
@@ -1545,20 +2043,20 @@ def jawab_menu_wa(
     if kepala in ("area", "wilayah") and sisa:
         return teks_laporan_area(conn, stasiun, sisa, sekarang, a)
     if kepala in ("zona", "gambut") and sisa:
-        pt_cocok = _cocok_pt(stasiun, sisa)
-        if pt_cocok:
-            return teks_zona(stasiun, sekarang, "", pt_cocok, a)
-        area_cocok = _cocok_area(stasiun, sisa)
-        if area_cocok:
-            return teks_zona(stasiun, sekarang, area_cocok, "", a)
-        return "\n".join(
-            [
-                f"Filter zona \"{sisa}\" belum ditemukan.",
-                "",
-                "Ketik *zona* untuk semua PT, atau sertakan nama PT atau area (misalnya *zona THIP* atau *zona Riau*).",
-                BALIK_MENU_WA,
-            ]
-        )
+        ar, pt_f, galat = _saring_pt_atau_area(stasiun, sisa, "zona")
+        if galat:
+            return galat
+        return teks_zona(stasiun, sekarang, ar, pt_f, a, conn)
+    if kepala in ("rekap", "ketersediaan", "kelengkapan") and sisa:
+        ar, pt_f, galat = _saring_pt_atau_area(stasiun, sisa, "rekap")
+        if galat:
+            return galat
+        return teks_rekap(conn, stasiun, sekarang, ar, pt_f, a)
+    if kepala in ("hujan", "rain") and sisa:
+        ar, pt_f, galat = _saring_pt_atau_area(stasiun, sisa, "hujan")
+        if galat:
+            return galat
+        return teks_hujan(conn, stasiun, sekarang, ar, pt_f, a)
     if kepala in ("cek", "alat", "cari") and sisa:
         return teks_cek_alat(conn, stasiun, sisa, sekarang, a)
 
@@ -1571,11 +2069,16 @@ def jawab_menu_wa(
     if _cari_alat(stasiun, mentah):
         return teks_cek_alat(conn, stasiun, mentah, sekarang, a)
 
-    return "\n".join(
-        [
-            f"Pesan \"{mentah}\" belum dikenali.",
-            "",
-            "Coba balas angka *1* sampai *7*, nama PT (misalnya *THIP*), area (*Kalbar* atau *Riau*), atau nama alat (*EBO 75*).",
-            BALIK_MENU_WA,
-        ]
+    cuplikan = _bersihkan_cuplikan_wa(mentah)
+    kandidat_cepat = sorted({s["pt"] for s in stasiun if s["pt"]}) + sorted(
+        {s["region"] for s in stasiun if s["region"]}
     )
+    saran = _saran_typo(mentah, kandidat_cepat, maks=1, cutoff=0.7)
+    baris = [f'Pesan "{cuplikan}" belum dikenali.', ""]
+    if saran:
+        baris.append(f"Mungkin maksud Anda *{saran[0]}*?")
+    baris.append(
+        "Coba balas angka *1* sampai *9*, nama PT (misalnya *THIP*), area (*Kalbar* atau *Riau*), *rekap*, *hujan*, atau nama alat (*EBO 75*)."
+    )
+    baris.append(BALIK_MENU_WA)
+    return "\n".join(baris)

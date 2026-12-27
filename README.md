@@ -9,7 +9,7 @@ Dashboard arsip tinggi muka air tanah (TMAT) per jam untuk 57 alat di perkebunan
 - `archive_hourly.py` - ambil data per jam dari Grafana, simpan ke `data/tmat.db`, termasuk backfill otomatis saat alat kembali mengirim.
 - `ekspor.py` - unduh data Excel dari dashboard.
 - `wa_harian.py` - cetak teks WhatsApp 1 pesan (bubble) per PT (`daftar`, `<PT>`, atau `<kategori> <PT>` untuk kompatibilitas mundur) memakai `aturan.py`.
-- `wa_menu.py` - teks menu bot WhatsApp (`menu`, `ringkasan`, `perlu-dicek`, `pt`, `area`, `zona`, `cek`, `info`, dan router teks bebas `jawab`) memakai `aturan.py`.
+- `wa_menu.py` - teks menu bot WhatsApp (`menu`, `ringkasan`, `perlu-dicek`, `pt`, `area`, `zona`, `cek`, `info`, `rekap`, `hujan`, dan router teks bebas `jawab`) memakai `aturan.py`.
 - `kirim_wa.sh` - kirim 1 pesan WhatsApp per PT lewat Hermes, dipanggil cron 07.15 dan 16.15 WIB.
 - `src/netra_client.py`, `src/parser.py` - klien Grafana (termasuk reuse sesi untuk backfill) dan parser data.
 - `assets/app.css` - sistem desain CargoRix (mode terang default dan mode gelap `[data-theme="dark"]`).
@@ -50,6 +50,8 @@ TMAT_DB=contoh/tmat.db .venv/bin/python wa_menu.py area
 TMAT_DB=contoh/tmat.db .venv/bin/python wa_menu.py zona
 TMAT_DB=contoh/tmat.db .venv/bin/python wa_menu.py cek "EBO 75"
 TMAT_DB=contoh/tmat.db .venv/bin/python wa_menu.py info
+TMAT_DB=contoh/tmat.db .venv/bin/python wa_menu.py rekap
+TMAT_DB=contoh/tmat.db .venv/bin/python wa_menu.py hujan
 TMAT_DB=contoh/tmat.db .venv/bin/python wa_menu.py jawab "THIP"
 ```
 
@@ -105,7 +107,7 @@ Contoh cron:
 15 7,16 * * * /path/ke/tmat-monitor/kirim_wa.sh >> logs/wa.log 2>&1
 ```
 
-`kirim_wa.sh` memakai kunci `flock`, mengecek kesegaran data lewat `wa_harian.py cek-segar` (lewati dengan `WA_ABAIKAN_BASI=1`), membaca daftar nomor dari `WHATSAPP_ALLOWED_USERS` di `~/.hermes/.env`, mengambil daftar PT lewat `wa_harian.py daftar`, lalu mengirim 1 pesan per PT memakai `hermes send` dengan jeda antar kiriman (`WA_JEDA`, default `2` detik). Uji tanpa mengirim:
+`kirim_wa.sh` memakai kunci `flock`, mengecek kesegaran data lewat `wa_harian.py cek-segar` (lewati dengan `WA_ABAIKAN_BASI=1`), membaca daftar nomor dari `WHATSAPP_ALLOWED_USERS` di `~/.hermes/.env`, mengambil daftar PT lewat `wa_harian.py daftar`, lalu mengirim 1 pesan per PT memakai `hermes send` dengan jeda acak antar kiriman (`WA_JEDA`, default `2` detik, ditambah jitter `0..WA_JEDA_JITTER`, default `2` detik). Uji tanpa mengirim:
 
 ```bash
 WA_DRY=1 bash kirim_wa.sh
@@ -126,9 +128,10 @@ Seluruh ambang batas dikelola di `aturan.py` dan dapat disesuaikan lewat `.env`:
 | `TMAT_DRY_MAX` | `-40` | Zona `Kering` jika TMAT `<` nilai ini (cm) |
 | `TMAT_SHALLOW_MIN` | `-10` | Zona `Sangat dangkal` jika TMAT `>` nilai ini (cm) |
 | `ARCHIVE_BACKFILL_MAX_DAYS` | `14` | Batas mundur backfill otomatis dalam hari (`0` untuk menonaktifkan) |
-| `ARCHIVE_STALE_MAX_HOURS` | `2.5` | Batas umur pengarsipan terakhir sebelum dianggap basi oleh `cek-segar` dan `/healthz` |
+| `ARCHIVE_STALE_MAX_HOURS` | `2.5` | Batas umur pengarsipan terakhir sebelum dianggap basi oleh `cek-segar`, `/healthz`, dan banner bot WA |
 | `RETRY_BACKOFF_SECONDS` | `15,30,60` | Jeda coba ulang (detik) saat Grafana gagal diakses |
 | `ARCHIVE_ALERT_TELEGRAM` | `0` | Isi `1` agar kegagalan `archive_hourly.py` mengirim notifikasi ke Telegram |
+| `PUBLIC_BASE_URL` | kosong | URL publik dashboard (opsional) untuk menampilkan tautan grafik di balasan `Cek alat` WhatsApp |
 
 Catatan: `Perlu dicek` di web, ringkasan bot, dan pesan WhatsApp hanya memuat gangguan pengiriman dan `Baterai lemah`. `Baterai waspada` serta `Sinyal lemah` tetap terlihat sebagai indikator perhatian dan filter di web.
 
