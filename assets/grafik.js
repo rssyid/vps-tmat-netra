@@ -174,12 +174,23 @@
   }
 
   function batasHujan(max) {
-    var m = Math.max(0, max) * 1.1;
-    var langkah = [5, 10, 20, 25, 50, 100, 200, 250, 500];
-    for (var i = 0; i < langkah.length; i += 1) {
-      if (m <= langkah[i]) return langkah[i];
+    var m = Math.max(0, max);
+    if (m <= 0) return 5;
+    var target = m * 1.05;
+    if (target <= 5) return 5;
+    if (target <= 50) return Math.ceil(target / 5) * 5;
+    if (target <= 100) return Math.ceil(target / 10) * 10;
+    if (target <= 250) return Math.ceil(target / 25) * 25;
+    return Math.ceil(target / 50) * 50;
+  }
+
+  function ticksHujan(hujanHi) {
+    if (hujanHi <= 15 && hujanHi % 5 === 0) {
+      var out = [];
+      for (var v = 0; v <= hujanHi; v += 5) out.push(v);
+      return out;
     }
-    return Math.ceil(m / 100) * 100;
+    return [0, hujanHi / 2, hujanHi];
   }
 
   function segmen(points, xOf, yOf, gapMs) {
@@ -213,7 +224,7 @@
 
   // ---- Penggambaran per tab ------------------------------------------------
 
-  var FRAKSI_HUJAN = 0.20;
+  var FRAKSI_HUJAN = 0.30;
   var FRAKSI_CELAH_HUJAN = 0.05;
 
   function hitungRentangTmat(tmatVals, adaHujanAktif, batasKering) {
@@ -234,7 +245,7 @@
 
   function ticksTmat(lo, hi) {
     var span = hi - lo;
-    if (span <= 80) {
+    if (span <= 90) {
       var out = [];
       for (var v = lo; v <= hi; v += 10) out.push(v);
       return out;
@@ -328,9 +339,9 @@
       }, sempit ? 'Tanah (%)' : 'Kelembapan tanah (%)'));
     }
 
-    // Sumbu kanan luar: curah hujan (mm) pada pita 20% terbawah
+    // Sumbu kanan luar: curah hujan (mm) pada pita 30% terbawah
     if (series.rain) {
-      ticks(0, hujanHi, 2).forEach(function (v) {
+      ticksHujan(hujanHi).forEach(function (v) {
         var y = yHujan(v);
         tSvg.appendChild(el('line', {
           x1: kiriPlot, x2: kananPlot, y1: y.toFixed(1), y2: y.toFixed(1), class: 'g-hujan-grid'
@@ -355,14 +366,15 @@
     var gapMs = 90 * 60000;
     if (series.rain) {
       var stepW = plotW / Math.max(1, (t1 - t0) / 3600000);
-      var bw = Math.max(2, Math.min(16, stepW * 0.7));
+      var bw = Math.max(3, Math.min(16, stepW * 0.78));
       dalam.forEach(function (r) {
         if (typeof r[2] !== 'number' || r[2] <= 0) return;
         var x = xOf(r[0]);
-        var y = yHujan(r[2]);
+        var bh = Math.max(3, hujanBawah - yHujan(r[2]));
+        var by = hujanBawah - bh;
         tSvg.appendChild(el('rect', {
-          x: (x - bw / 2).toFixed(1), y: y.toFixed(1), width: bw.toFixed(1),
-          height: Math.max(1, hujanBawah - y).toFixed(1), class: 'g-batang'
+          x: (x - bw / 2).toFixed(1), y: by.toFixed(1), width: bw.toFixed(1),
+          height: bh.toFixed(1), rx: 1, class: 'g-batang'
         }));
       });
     }

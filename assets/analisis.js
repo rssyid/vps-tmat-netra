@@ -312,8 +312,19 @@
   var EXPORT_PLOT_W = EXPORT_TOTAL_W - EXPORT_PAD_X * 2; // 1144
   var EXPORT_PLOT_H = EXPORT_TOTAL_H - EXPORT_PAD_TOP - EXPORT_HEAD_H - EXPORT_FOOT_H - EXPORT_PAD_BOTTOM; // 515
 
-  var FRAKSI_HUJAN = 0.20;
+  var FRAKSI_HUJAN = 0.30;
   var FRAKSI_CELAH_HUJAN = 0.05;
+
+  function batasHujan(max) {
+    var m = Math.max(0, max);
+    if (m <= 0) return 5;
+    var target = m * 1.05;
+    if (target <= 5) return 5;
+    if (target <= 50) return Math.ceil(target / 5) * 5;
+    if (target <= 100) return Math.ceil(target / 10) * 10;
+    if (target <= 250) return Math.ceil(target / 25) * 25;
+    return Math.ceil(target / 50) * 50;
+  }
 
   function hitungRentangTmat(tmatVals, adaHujanAktif) {
     var lantai = -40;
@@ -333,7 +344,7 @@
 
   function ticksTmat(lo, hi) {
     var span = hi - lo;
-    if (span <= 80) {
+    if (span <= 90) {
       var out = [];
       for (var v = lo; v <= hi; v += 10) out.push(v);
       return out;
@@ -412,10 +423,10 @@
       }));
     });
 
-    // Skala curah hujan (pita 20% terbawah)
+    // Skala curah hujan (pita 30% terbawah)
     var rainVals = rows.map(function (r) { return r[2]; }).filter(function (v) { return typeof v === 'number'; });
     var maxRain = rainVals.length ? Math.max.apply(null, rainVals) : 0;
-    var rMax = maxRain > 0 ? Math.max(5, Math.ceil(maxRain * 1.15)) : 5;
+    var rMax = batasHujan(maxRain);
     var yRain = function (v) { return plotBawah - (Math.max(0, Math.min(rMax, v)) / rMax) * rainH; };
 
     // Skala TMAT (sumbu kiri penuh dari atas sampai dasar, dengan bantalan anti-overlap hujan)
@@ -492,12 +503,12 @@
     }
 
     // Batang curah hujan
-    var barW = Math.max(3, Math.min(18, (plotW / Math.max(1, rows.length)) * 0.72));
+    var barW = Math.max(3, Math.min(18, (plotW / Math.max(1, rows.length)) * 0.78));
     rows.forEach(function (r) {
       if (typeof r[2] !== 'number' || r[2] <= 0) return;
       var bx = xOf(r[0]) - barW / 2;
-      var by = yRain(r[2]);
-      var bh = Math.max(2, plotBawah - by);
+      var bh = Math.max(3, plotBawah - yRain(r[2]));
+      var by = plotBawah - bh;
       targetSvg.appendChild(svgEl('rect', {
         x: bx.toFixed(1), y: by.toFixed(1), width: barW.toFixed(1), height: bh.toFixed(1),
         fill: cRain, rx: 1.5

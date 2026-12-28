@@ -258,40 +258,55 @@ console.log('OK');
 const fs = require('fs');
 function loadHelpers(filePath) {
   const src = fs.readFileSync(filePath, 'utf8');
-  const m = src.match(/var FRAKSI_HUJAN = 0\.20;[\s\S]*?function ticksTmat\(lo, hi\) \{[\s\S]*?\n  \}/);
-  if (!m) throw new Error('Helper sumbu TMAT tidak ditemukan di ' + filePath);
-  const fn = new Function('ticks', m[0] + '\nreturn { hitungRentangTmat, ticksTmat };');
+  const mRain = src.match(/function batasHujan\(max\) \{[\s\S]*?\n  \}/);
+  const mTmat = src.match(/var FRAKSI_HUJAN = 0\.30;[\s\S]*?function ticksTmat\(lo, hi\) \{[\s\S]*?\n  \}/);
+  if (!mRain || !mTmat) throw new Error('Helper hujan/TMAT tidak ditemukan di ' + filePath);
+  const mTickH = src.match(/function ticksHujan\(hujanHi\) \{[\s\S]*?\n  \}/);
+  const code = mRain[0] + '\n' + (mTickH ? mTickH[0] + '\n' : '') + mTmat[0]
+    + '\nreturn { batasHujan, hitungRentangTmat, ticksTmat, ticksHujan: typeof ticksHujan === "function" ? ticksHujan : null };';
+  const fn = new Function('ticks', code);
   return fn((lo, hi) => [lo, hi]);
 }
 
 for (const rel of ['assets/grafik.js', 'assets/analisis.js']) {
   const api = loadHelpers(rel);
-  // 1. THIP PUL - 31-16 (-23.1..9.2, hujan aktif) -> tepat -40..10 & 0% overlap
-  const r1 = api.hitungRentangTmat([-23.1, 9.2], true, -40);
-  if (r1.lo !== -40 || r1.hi !== 10) throw new Error(rel + ' r1 salah: ' + JSON.stringify(r1));
-  if ((-23.1 - r1.lo) / (r1.hi - r1.lo) < 0.25) throw new Error(rel + ' r1 overlap');
-  const t1 = api.ticksTmat(r1.lo, r1.hi);
-  if (JSON.stringify(t1) !== JSON.stringify([-40, -30, -20, -10, 0, 10])) {
-    throw new Error(rel + ' t1 salah: ' + JSON.stringify(t1));
+
+  // Skala atas hujan rapat kelipatan 5 mm (<=50) dan 10 mm (<=100)
+  for (const [inp, exp] of [[0, 5], [3.2, 5], [14, 15], [26, 30], [38, 40], [46, 50], [62, 70]]) {
+    const got = api.batasHujan(inp);
+    if (got !== exp) throw new Error(rel + ' batasHujan(' + inp + ')=' + got + ', harus ' + exp);
+  }
+  if (api.ticksHujan) {
+    if (JSON.stringify(api.ticksHujan(40)) !== JSON.stringify([0, 20, 40])) throw new Error('ticksHujan(40) salah');
+    if (JSON.stringify(api.ticksHujan(15)) !== JSON.stringify([0, 5, 10, 15])) throw new Error('ticksHujan(15) salah');
   }
 
-  // 2. Alat agak kering + hujan (-36..-12) -> turun ke -60..10 agar >=25% di atas dasar
-  const r2 = api.hitungRentangTmat([-36, -12], true, -40);
-  if (r2.lo !== -60 || r2.hi !== 10) throw new Error(rel + ' r2 salah: ' + JSON.stringify(r2));
-  if ((-36 - r2.lo) / (r2.hi - r2.lo) < 0.25) throw new Error(rel + ' r2 overlap');
+  // 1. THIP PUL - 31-16 (-23.1..9.2, hujan aktif) -> -50..10 agar >=35% di atas dasar
+  const r1 = api.hitungRentangTmat([-23.1, 9.2], true, -40);
+  if (r1.lo !== -50 || r1.hi !== 10) throw new Error(rel + ' r1 salah: ' + JSON.stringify(r1));
+  if ((-23.1 - r1.lo) / (r1.hi - r1.lo) < 0.35) throw new Error(rel + ' r1 overlap');
+
+  // 2. GAN1 - M127 (-46..-14, hujan aktif) -> -80..10 & tick kelipatan 10 cm sampai 10
+  const r2 = api.hitungRentangTmat([-46, -14], true, -40);
+  if (r2.lo !== -80 || r2.hi !== 10) throw new Error(rel + ' r2 salah: ' + JSON.stringify(r2));
+  if ((-46 - r2.lo) / (r2.hi - r2.lo) < 0.35) throw new Error(rel + ' r2 overlap');
+  const t2 = api.ticksTmat(r2.lo, r2.hi);
+  if (JSON.stringify(t2) !== JSON.stringify([-80, -70, -60, -50, -40, -30, -20, -10, 0, 10])) {
+    throw new Error(rel + ' t2 salah: ' + JSON.stringify(t2));
+  }
 
   // 3. Alat kering TANPA hujan (-38..-15) -> tetap -40..10
   const r3 = api.hitungRentangTmat([-38, -15], false, -40);
   if (r3.lo !== -40 || r3.hi !== 10) throw new Error(rel + ' r3 salah: ' + JSON.stringify(r3));
-
-  // 4. Alat kering ekstrem + hujan (-55..-20) -> turun ke -80..10, tick kelipatan 20 cm
-  const r4 = api.hitungRentangTmat([-55, -20], true, -40);
-  if (r4.lo !== -80 || r4.hi !== 10) throw new Error(rel + ' r4 salah: ' + JSON.stringify(r4));
-  if ((-55 - r4.lo) / (r4.hi - r4.lo) < 0.25) throw new Error(rel + ' r4 overlap');
-  const t4 = api.ticksTmat(r4.lo, r4.hi);
-  if (JSON.stringify(t4) !== JSON.stringify([-80, -60, -40, -20, 0])) {
-    throw new Error(rel + ' t4 salah: ' + JSON.stringify(t4));
+  const t3 = api.ticksTmat(r3.lo, r3.hi);
+  if (JSON.stringify(t3) !== JSON.stringify([-40, -30, -20, -10, 0, 10])) {
+    throw new Error(rel + ' t3 salah: ' + JSON.stringify(t3));
   }
+
+  // 4. Alat kering ekstrem + hujan (-55..-20) -> -90..10 (span 100 -> tick kelipatan 20)
+  const r4 = api.hitungRentangTmat([-55, -20], true, -40);
+  if (r4.lo !== -90 || r4.hi !== 10) throw new Error(rel + ' r4 salah: ' + JSON.stringify(r4));
+  if ((-55 - r4.lo) / (r4.hi - r4.lo) < 0.35) throw new Error(rel + ' r4 overlap');
 
   // 5. Alat banjir (-15..14.5, hujan aktif) -> meluas ke -40..20
   const r5 = api.hitungRentangTmat([-15, 14.5], true, -40);
@@ -299,8 +314,8 @@ for (const rel of ['assets/grafik.js', 'assets/analisis.js']) {
 }
 
 const dashSrc = fs.readFileSync('assets/dashboard.js', 'utf8');
-if (!dashSrc.includes('var rainH = Math.round(plotH * 0.20);') || !dashSrc.includes('var tmatH = plotH;')) {
-  throw new Error('dashboard.js mini-chart belum memakai satu kanvas penuh');
+if (!dashSrc.includes('var rainH = Math.round(plotH * 0.30);') || !dashSrc.includes('var tmatH = plotH;')) {
+  throw new Error('dashboard.js mini-chart belum memakai pita hujan 30% satu kanvas penuh');
 }
 console.log('OK');
 """

@@ -1671,7 +1671,7 @@
     var pad = { kiri: 42, kanan: 16, atas: 16, bawah: 26 };
     var plotW = W - pad.kiri - pad.kanan;
     var plotH = H - pad.atas - pad.bawah;
-    var rainH = Math.round(plotH * 0.20);
+    var rainH = Math.round(plotH * 0.30);
     var tmatTop = pad.atas;
     var tmatH = plotH;
     var rainBot = pad.atas + plotH;
@@ -1682,7 +1682,8 @@
 
     var rainVals = rows.map(function (r) { return r[2]; }).filter(function (v) { return typeof v === 'number'; });
     var maxRain = rainVals.length ? Math.max.apply(null, rainVals) : 0;
-    var rainHi = Math.max(5, Math.ceil(maxRain * 1.15));
+    var rainTarget = maxRain * 1.05;
+    var rainHi = rainTarget <= 5 ? 5 : (rainTarget <= 50 ? Math.ceil(rainTarget / 5) * 5 : Math.ceil(rainTarget / 10) * 10);
 
     var tmatVals = rows.map(function (r) { return r[1]; }).filter(function (v) { return typeof v === 'number'; });
     var lantai = Math.min(-40, Math.floor(batasKering / 10) * 10);
@@ -1691,7 +1692,7 @@
     var tmatHi = Math.max(10, Math.ceil(maxData / 10) * 10);
     var tmatLo = Math.min(lantai, Math.floor(minData / 10) * 10);
     if (maxRain > 0 && tmatVals.length) {
-      var fraksiBawah = 0.25;
+      var fraksiBawah = 0.35;
       var needLo = (minData - fraksiBawah * tmatHi) / (1 - fraksiBawah);
       var loAman = Math.floor(needLo / 10) * 10;
       if (loAman < tmatLo) tmatLo = loAman;
@@ -1762,15 +1763,16 @@
 
     // Batang hujan
     var stepW = plotW / Math.max(1, (t1 - t0) / 3600000);
-    var bw = Math.max(2, Math.min(8, stepW * 0.7));
+    var bw = Math.max(2.5, Math.min(8, stepW * 0.78));
     rows.forEach(function (r) {
       if (typeof r[2] !== 'number' || r[2] <= 0) return;
       var x = xOf(r[0]);
-      var y = yRain(r[2]);
+      var bh = Math.max(2.5, rainBot - yRain(r[2]));
+      var by = rainBot - bh;
       svg.appendChild(svgEl('rect', {
-        x: (x - bw / 2).toFixed(1), y: y.toFixed(1),
-        width: bw.toFixed(1), height: Math.max(1, rainBot - y).toFixed(1),
-        fill: cHujan, rx: 1, opacity: 0.85
+        x: (x - bw / 2).toFixed(1), y: by.toFixed(1),
+        width: bw.toFixed(1), height: bh.toFixed(1),
+        fill: cHujan, rx: 1, opacity: 0.88
       }));
     });
 
