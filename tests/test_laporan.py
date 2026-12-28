@@ -15,10 +15,14 @@ from ekspor import (
     xlsx_laporan_pt,
 )
 from laporan import (
+    bersihkan_seri_sensor,
     build_analisis_payload,
     build_laporan_payload,
     deteksi_kejadian_hujan,
+    hitung_profil_diurnal,
     kelas_ketersediaan,
+    korelasi_terbaik,
+    pilih_tetangga_hujan,
     rentang_efektif,
 )
 
@@ -187,7 +191,8 @@ class AnalisisSensorTest(unittest.TestCase):
         p = build_analisis_payload(conn, dari="2026-12-25", sampai="2026-12-26", sekarang=end + timedelta(minutes=30))
         by_id = {r["imei"]: r for r in p["ringkasan_alat"]}
         self.assertEqual(by_id["A"]["status"], "Merespons jelas")
-        self.assertEqual(by_id["A"]["maks_delta_tmat_cm"], 8.0)
+        # Baseline median 3 jam pra-hujan (-30.4, -30.5, -30.6) = -30.5; puncak -22.6 -> +7.9 cm
+        self.assertEqual(by_id["A"]["maks_delta_tmat_cm"], 7.9)
         self.assertEqual(by_id["B"]["status"], "Merespons jelas")
         self.assertIn("jenuh alami", by_id["B"]["catatan_teks"].lower())
         conn.close()
@@ -211,11 +216,189 @@ class AnalisisSensorTest(unittest.TestCase):
         p = build_analisis_payload(conn, dari="2026-12-25", sampai="2026-12-26", sekarang=end + timedelta(minutes=30))
         by_id = {r["imei"]: r for r in p["ringkasan_alat"]}
         self.assertEqual(by_id["C1"]["status"], "Curiga sensor")
-        self.assertIn("sensor hujan", by_id["C1"]["catatan_teks"].lower())
+        self.assertEqual(by_id["C1"]["sensor"]["hujan"]["status"], "Bermasalah")
+        self.assertIn("hujan", by_id["C1"]["catatan_teks"].lower())
         self.assertEqual(by_id["C2"]["status"], "Curiga sensor")
+        self.assertEqual(by_id["C2"]["sensor"]["tmat"]["status"], "Bermasalah")
         self.assertIn("datar", by_id["C2"]["catatan_teks"].lower())
-        self.assertEqual(by_id["K1"]["status"], "Belum ada hujan")
+        self.assertEqual(by_id["K1"]["status_respons"], "Belum ada hujan")
         conn.close()
+
+    def test_outlier_fisik_spike_dan_glitch_soil_disaring(self):
+        conn = _buat_db()
+        start = datetime(2026, 12, 24, 0, 0, tzinfo=timezone.utc)
+        n = 48
+        end = start + timedelta(hours=n - 1)
+        conn.execute("INSERT INTO station VALUES (?,?,?,?,?,?,?)", ("O1", "THIP CEN - TEST", "Riau", "THIP", "CEN", "01", _iso(end)))
+        rows = []
+        for h in range(n):
+            t_iso = _iso(start + timedelta(hours=h))
+            tmat = -30.0
+            rain = 10.0 if h == 20 else 0.0
+            soil = 80.0
+            if h == 5:
+                tmat = 355.0  # outlier fisik
+            elif h == 12:
+                tmat = -15.0  # V-spike (+15 cm lalu -15 cm)
+            if h in (2, 3, 4, 6, 7, 8, 9, 10, 11, 13, 14):
+                soil = 0.0  # 11 jam glitch 0%
+            rows.append(("O1", t_iso, tmat, rain, soil, 12.8, 80.0, 50.0, "gsm", t_iso))
+        conn.executemany(
+            """INSERT INTO reading (imei, hour_iso, tmat_cm, rain_mm, soil_pct,
+               batt_v, batt_soc, rtt_ms, uplink_mode, collected_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?)""",
+            rows,
+        )
+        p = build_analisis_payload(conn, dari="2026-12-24", sampai="2026-12-25", imei_aktif="O1", sekarang=end + timedelta(minutes=30))
+        rk = p["detail_aktif"]["ringkasan"]
+        self.assertEqual(rk["outlier"]["tmat_fisik"], 1)
+        self.assertEqual(rk["outlier"]["tmat_spike"], 1)
+        self.assertEqual(rk["outlier"]["soil_glitch"], 11)
+        self.assertEqual(rk["sensor"]["soil"]["status"], "Bermasalah")
+        self.assertEqual(rk["sensor"]["tmat"]["status"], "Bermasalah")
+        # Nilai +355 dan -15 tidak boleh muncul di rows bersih grafik
+        clean_tmats = [r[1] for r in p["detail_aktif"]["rows"] if r[1] is not None]
+        self.assertLess(max(clean_tmats), 0.0)
+        self.assertGreaterEqual(len(p["detail_aktif"]["outliers"]), 13)
+        conn.close()
+
+    def test_diurnal_termal_terdeteksi_dan_tidak_salah_tuduh_hujan(self):
+        import math
+        conn = _buat_db()
+        start = datetime(2026, 12, 20, 0, 0, tzinfo=timezone.utc)
+        n = 120
+        end = start + timedelta(hours=n - 1)
+        conn.execute("INSERT INTO station VALUES (?,?,?,?,?,?,?)", ("D1", "THIP PUL - DIU", "Riau", "THIP", "PUL", "01", _iso(end)))
+        rows = []
+        for h in range(n):
+            dt = start + timedelta(hours=h)
+            wib_h = (dt.hour + 7) % 24
+            # Pola siang turun -4 cm, malam naik +4 cm (amplitudo 8 cm) berkorelasi negatif kuat dengan suhu
+            wave = math.cos((wib_h - 1.0) * 2.0 * math.pi / 24.0)
+            tmat = round(-22.0 + 4.0 * wave, 1)
+            temp = round(34.0 - 8.0 * wave, 1)
+            rows.append(("D1", _iso(dt), tmat, 0.0, 88.5, 12.8, 80.0, temp, 50.0, "gsm", _iso(dt)))
+        conn.executemany(
+            """INSERT INTO reading (imei, hour_iso, tmat_cm, rain_mm, soil_pct,
+               batt_v, batt_soc, batt_temp, rtt_ms, uplink_mode, collected_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+            rows,
+        )
+        p = build_analisis_payload(conn, dari="2026-12-20", sampai="2026-12-24", imei_aktif="D1", sekarang=end + timedelta(minutes=30))
+        rk = p["detail_aktif"]["ringkasan"]
+        self.assertTrue(rk["diurnal"]["koreksi_aktif"])
+        self.assertTrue(rk["diurnal"]["peringatan"])
+        self.assertGreaterEqual(rk["diurnal"]["amplitudo_cm"], 6.0)
+        self.assertLessEqual(rk["diurnal"]["r_suhu"], -0.8)
+        self.assertEqual(rk["sensor"]["tmat"]["status"], "Perhatian")
+        # Tanpa pembanding hujan, tidak boleh menuduh sensor hujan bermasalah hanya karena osilasi diurnal
+        self.assertEqual(rk["sensor"]["hujan"]["status"], "Normal")
+        self.assertEqual(rk["status_respons"], "Belum ada hujan")
+        self.assertGreater(len(p["detail_aktif"]["rows_adj"]), 0)
+        conn.close()
+
+    def test_tetangga_gps_estate_pt_dan_abaikan_nol(self):
+        peer_map = {
+            "TARGET": {"lat": 0.0, "lon": 0.0, "pt": "THIP", "estate": "PUL", "total_hujan": 0.0, "jam_rain": 100},
+            "EST_PEER": {"lat": 0.0, "lon": 0.0, "pt": "THIP", "estate": "PUL", "total_hujan": 90.0, "jam_rain": 100},
+            "PT_PEER": {"lat": 0.5, "lon": 102.5, "pt": "THIP", "estate": "LAIN", "total_hujan": 40.0, "jam_rain": 100},
+        }
+        # Target (0,0) harus mengabaikan GPS dan jatuh ke Estate PUL
+        info_est = pilih_tetangga_hujan("TARGET", "THIP", "PUL", peer_map)
+        self.assertEqual(info_est["tingkat"], "estate")
+        self.assertEqual(info_est["median_hujan_mm"], 90.0)
+
+        # Jika target & tetangga punya GPS valid <= 15 km, pakai GPS
+        peer_map["TARGET"]["lat"], peer_map["TARGET"]["lon"] = 0.51, 102.51
+        info_gps = pilih_tetangga_hujan("TARGET", "THIP", "PUL", peer_map)
+        self.assertEqual(info_gps["tingkat"], "gps")
+        self.assertEqual(info_gps["median_hujan_mm"], 40.0)
+
+        # Jika estate berbeda & tidak ada GPS dekat, jatuh ke PT
+        peer_map["TARGET"]["lat"], peer_map["TARGET"]["lon"] = None, None
+        info_pt = pilih_tetangga_hujan("TARGET", "THIP", "KOSONG", peer_map)
+        self.assertEqual(info_pt["tingkat"], "pt")
+        self.assertEqual(info_pt["jumlah"], 2)
+
+        # Tetangga dengan jam_rain=0 (NULL penuh) tidak boleh dipakai sebagai pembanding 0 mm
+        peer_map["PT_PEER"]["jam_rain"] = 0
+        peer_map["EST_PEER"]["jam_rain"] = 0
+        info_none = pilih_tetangga_hujan("TARGET", "THIP", "PUL", peer_map)
+        self.assertEqual(info_none["tingkat"], "none")
+
+    def test_cakupan_rendah_gerimis_tanah_datar_dan_lag_none(self):
+        conn = _buat_db()
+        start = datetime(2026, 12, 24, 0, 0, tzinfo=timezone.utc)
+        n = 48
+        end = start + timedelta(hours=n - 1)
+        for im, nama, pt, est in (
+            ("LOW", "THIP MHO - LOW", "THIP", "MHO"),
+            ("DRZ", "PTW2 - DRZ", "PTW", "PTW2"),
+            ("FLT", "THIP PUL - FLT", "THIP", "PUL"),
+            ("NEG", "THIP MAG - NEG", "THIP", "MAG"),
+        ):
+            conn.execute("INSERT INTO station VALUES (?,?,?,?,?,?,?)", (im, nama, "Riau", pt, est, "01", _iso(end)))
+
+        rows = []
+        for h in range(n):
+            t_iso = _iso(start + timedelta(hours=h))
+            # LOW: hanya 6 jam TMAT valid (12.5%) walau hujan 12 mm
+            rows.append(("LOW", t_iso, -20.0 if h < 6 else None, 6.0 if h in (20, 21) else 0.0, 94.0, 12.8, 80.0, 50.0, "gsm", t_iso))
+            # DRZ: gerimis tersebar total 1.4 mm (tidak ada episode >= 2.0 mm)
+            rows.append(("DRZ", t_iso, -30.0, 0.2 if h in (2, 12, 20, 28, 34, 40, 46) else 0.0, 70.0, 12.8, 80.0, 50.0, "gsm", t_iso))
+            # FLT: hujan 20 mm, TMAT naik, tapi tanah datar 80.4-80.9 (< 90%, rentang < 1%)
+            tmat_flt = -25.0 if h < 20 else -15.0
+            soil_flt = 80.4 if h % 2 == 0 else 80.9
+            rows.append(("FLT", t_iso, tmat_flt, 10.0 if h in (20, 21) else 0.0, soil_flt, 12.8, 80.0, 50.0, "gsm", t_iso))
+            # NEG: hujan 12 mm, TMAT tetap -30 (tidak naik -> lag None), tanah justru turun (korelasi negatif)
+            rows.append(("NEG", t_iso, -30.0, 6.0 if h in (20, 21) else 0.0, 80.0 - 0.1 * h, 12.8, 80.0, 50.0, "gsm", t_iso))
+
+        conn.executemany(
+            """INSERT INTO reading (imei, hour_iso, tmat_cm, rain_mm, soil_pct,
+               batt_v, batt_soc, rtt_ms, uplink_mode, collected_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?)""",
+            rows,
+        )
+        p = build_analisis_payload(conn, dari="2026-12-24", sampai="2026-12-25", sekarang=end + timedelta(minutes=30))
+        by_id = {r["imei"]: r for r in p["ringkasan_alat"]}
+
+        self.assertEqual(by_id["LOW"]["status_respons"], "Data belum cukup")
+        self.assertEqual(by_id["LOW"]["sensor"]["tmat"]["status"], "Bermasalah")
+
+        self.assertEqual(by_id["DRZ"]["status_respons"], "Belum ada hujan")
+        self.assertIn("gerimis", by_id["DRZ"]["kesimpulan"].lower())
+
+        self.assertEqual(by_id["FLT"]["sensor"]["soil"]["status"], "Bermasalah")
+        self.assertEqual(by_id["FLT"]["status_respons"], "Respons sebagian")
+
+        self.assertIsNone(by_id["NEG"]["median_lag_tmat_jam"])
+        self.assertEqual(by_id["NEG"]["status_respons"], "Tidak merespons")
+
+        # Pastikan korelasi negatif tidak pernah dipilih di korelasi_terbaik default
+        sx = {i: float(i) for i in range(12)}
+        sy = {i: float(20 - i) for i in range(12)}
+        r_best, _, _ = korelasi_terbaik(sx, sy, 0, 2, pilih_abs=False)
+        self.assertIsNotNone(r_best)
+        self.assertLess(r_best, 0.0)
+        conn.close()
+
+    def test_jendela_eksklusif_dan_lag_none_episode_datar(self):
+        start_ms = int(datetime(2026, 12, 25, 0, 0, tzinfo=timezone.utc).timestamp() * 1000)
+        rows = []
+        for h in range(24):
+            ts_ms = start_ms + h * 3600000
+            iso = _iso(datetime.fromtimestamp(ts_ms / 1000, tz=timezone.utc))
+            # Ep1 di jam 2 (4 mm), Ep2 di jam 12 (5 mm) yang menaikkan TMAT di jam 12
+            rain = 4.0 if h == 2 else (5.0 if h == 12 else 0.0)
+            tmat = -30.0 if h < 12 else -20.0
+            rows.append({"hour_iso": iso, "ts_ms": ts_ms, "tmat_cm": tmat, "rain_mm": rain, "soil_pct": 70.0})
+        kej = deteksi_kejadian_hujan(rows)
+        self.assertEqual(len(kej), 2)
+        # Ep1 tidak boleh menyerempet lonjakan di jam 12 milik Ep2
+        self.assertEqual(kej[0]["delta_tmat_bersih_cm"], 0.0)
+        self.assertIsNone(kej[0]["lag_tmat_jam"])
+        self.assertEqual(kej[1]["delta_tmat_bersih_cm"], 10.0)
+        self.assertIsNotNone(kej[1]["lag_tmat_jam"])
 
     def test_ekspor_excel_semua_varian_valid(self):
         conn = _buat_db()
@@ -246,9 +429,11 @@ class AnalisisSensorTest(unittest.TestCase):
 
         wb_ana = load_workbook(BytesIO(xlsx_analisis_ringkasan(ap["ringkasan_alat"])))
         self.assertEqual(wb_ana.sheetnames, ["Analisis sensor"])
+        self.assertIn("Kesehatan sensor", [c.value for c in wb_ana.active[1]])
 
         wb_kej = load_workbook(BytesIO(xlsx_analisis_kejadian(ap["detail_aktif"]["kejadian"])))
         self.assertEqual(wb_kej.sheetnames, ["Kejadian hujan"])
+        self.assertIn("Naik TMAT bersih cm", [c.value for c in wb_kej.active[1]])
         self.assertGreaterEqual(wb_kej.active.max_row, 2)
         conn.close()
 

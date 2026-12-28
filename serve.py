@@ -41,6 +41,7 @@ from aturan import (
     label_waktu,
     masalah_alat,
     muat_aturan,
+    muat_aturan_analisis,
     muat_env,
     muat_satu_stasiun,
     muat_stasiun,
@@ -1992,6 +1993,7 @@ def _filter_analisis_alat(
     area: str = "",
     pt: str = "",
     resp_f: str = "",
+    health_f: str = "",
     q_cari: str = "",
     sort_f: str = "prioritas",
 ) -> list[dict[str, Any]]:
@@ -2002,19 +2004,38 @@ def _filter_analisis_alat(
             continue
         if pt and r["pt"] != pt:
             continue
-        if resp_f and r["status"] != resp_f:
+        if resp_f and resp_f not in (r.get("status_respons"), r.get("status")):
+            continue
+        if health_f and r.get("kesehatan_sensor") != health_f:
             continue
         if q_low:
             hay = " ".join(
                 str(r.get(k) or "")
-                for k in ("name", "imei", "pt", "region", "status", "catatan_teks", "kesimpulan")
+                for k in (
+                    "name",
+                    "imei",
+                    "pt",
+                    "region",
+                    "status",
+                    "status_respons",
+                    "kesehatan_sensor",
+                    "catatan_teks",
+                    "kesimpulan",
+                )
             ).lower()
             if q_low not in hay:
                 continue
         out.append(r)
-    rank = {
-        "Curiga sensor": 0,
-        "Merespons jelas": 1,
+
+    rank_h = {
+        "Bermasalah": 0,
+        "Perhatian": 1,
+        "Normal": 2,
+        "Data belum cukup": 3,
+    }
+    rank_r = {
+        "Tidak merespons": 0,
+        "Respons jelas": 1,
         "Respons sebagian": 2,
         "Belum ada hujan": 3,
         "Data belum cukup": 4,
@@ -2024,16 +2045,40 @@ def _filter_analisis_alat(
     elif sort_f == "tmat-desc":
         out.sort(
             key=lambda x: (
-                -(x["maks_delta_tmat_cm"] if x["maks_delta_tmat_cm"] is not None else -999.0),
+                -(
+                    x.get("median_delta_tmat_bersih_cm")
+                    if x.get("median_delta_tmat_bersih_cm") is not None
+                    else (x["maks_delta_tmat_cm"] if x["maks_delta_tmat_cm"] is not None else -999.0)
+                ),
+                x["name"].lower(),
+            )
+        )
+    elif sort_f == "rasio-desc":
+        out.sort(
+            key=lambda x: (
+                -(x.get("rasio_tmat_per_10mm") if x.get("rasio_tmat_per_10mm") is not None else -999.0),
                 x["name"].lower(),
             )
         )
     elif sort_f == "corr-desc":
-        out.sort(key=lambda x: (-abs(x["r_tmat_soil"] or 0.0), x["name"].lower()))
+        out.sort(
+            key=lambda x: (
+                -(x["r_hujan_tmat"] if x.get("r_hujan_tmat") is not None else -999.0),
+                -(x["r_tmat_soil"] if x.get("r_tmat_soil") is not None else -999.0),
+                x["name"].lower(),
+            )
+        )
     elif sort_f == "nama":
         out.sort(key=lambda x: x["name"].lower())
     else:
-        out.sort(key=lambda x: (rank.get(x["status"], 9), -x["total_hujan_mm"], x["name"].lower()))
+        out.sort(
+            key=lambda x: (
+                rank_h.get(x.get("kesehatan_sensor", ""), 9),
+                rank_r.get(x.get("status_respons", ""), 9),
+                -x["total_hujan_mm"],
+                x["name"].lower(),
+            )
+        )
     return out
 
 
@@ -2224,14 +2269,91 @@ def halaman_laporan(
     return isi, "Laporan ketersediaan data · Arsip TMAT"
 
 
+def _sensor_pill_html(huruf: str, nama: str, info: dict[str, Any] | None) -> str:
+    st = (info or {}).get("status") or "Tanpa data"
+    ringkas = (info or {}).get("ringkas") or st
+    if st == "Normal":
+        cls = "is-ok"
+    elif st == "Perhatian":
+        cls = "is-warn"
+    elif st == "Bermasalah":
+        cls = "is-danger"
+    else:
+        cls = "is-muted"
+    tip = f"{nama}: {st} - {ringkas}"
+    return (
+        f'<span class="sensor-pill {cls}" title="{esc(tip)}" '
+        f'aria-label="{esc(nama)} {esc(st)}">{esc(huruf)}</span>'
+    )
+
+
+def _sensor_audit_cards_html(rk: dict[str, Any]) -> str:
+    sens = rk.get("sensor") or {}
+    diu = rk.get("diurnal") or {}
+    out = rk.get("outlier") or {}
+    peer = rk.get("peer") or {}
+
+    h_info = sens.get("hujan") or {}
+    t_info = sens.get("tmat") or {}
+    s_info = sens.get("soil") or {}
+
+    p_meta = (
+        f"Pembanding {peer.get('sumber', '-')} ({peer.get('jumlah', 0)} alat, median {num(peer.get('median_hujan_mm'))} mm)"
+        if peer.get("jumlah")
+        else "Belum ada pembanding hujan aktif"
+    )
+    t_meta_parts = [f"Cakupan {num(rk.get('cakupan_tmat_pct', 0))}% ({rk.get('jam_tmat', 0)} jam)"]
+    if diu.get("amplitudo_cm") is not None:
+        t_meta_parts.append(f"Diurnal {num(diu['amplitudo_cm'])} cm")
+    if diu.get("r_suhu") is not None:
+        t_meta_parts.append(f"r suhu {num(diu['r_suhu'], 2)}")
+    t_out = int(out.get("tmat_fisik", 0)) + int(out.get("tmat_spike", 0))
+    if t_out:
+        t_meta_parts.append(f"{t_out} outlier disaring")
+    t_meta = " · ".join(t_meta_parts)
+
+    s_meta_parts = [f"Jenuh >90%: {num(rk.get('persen_jenuh_soil', 0))}% jam"]
+    s_out = int(out.get("soil_glitch", 0)) + int(out.get("soil_fisik", 0))
+    if s_out:
+        s_meta_parts.append(f"{s_out} glitch disaring")
+    s_meta = " · ".join(s_meta_parts)
+
+    def _card(judul: str, info: dict[str, Any], meta: str) -> str:
+        st = info.get("status") or "-"
+        cls = info.get("kelas") or "resp-muted"
+        ringkas = info.get("ringkas") or "-"
+        return (
+            f'<div class="sensor-audit-card">'
+            f'<div class="sensor-audit-head">'
+            f'<span class="sensor-audit-title">{esc(judul)}</span>'
+            f'<span class="tag {esc(cls)}">{esc(st)}</span>'
+            f"</div>"
+            f'<p class="sensor-audit-desc">{esc(ringkas)}</p>'
+            f'<p class="sensor-audit-meta">{esc(meta)}</p>'
+            f"</div>"
+        )
+
+    return (
+        _card("Sensor hujan", h_info, p_meta)
+        + _card("Sensor TMAT", t_info, t_meta)
+        + _card("Sensor kelembapan tanah", s_info, s_meta)
+    )
+
+
 def halaman_analisis(
     payload: dict[str, Any],
     area: str = "",
     pt: str = "",
+    resp_f: str = "",
+    health_f: str = "",
 ) -> tuple[str, str]:
-    """Render SSR halaman /analisis (Curah hujan, TMAT, dan kelembapan tanah)."""
-    hs = payload["hitung_status"]
-    rows = _filter_analisis_alat(payload["ringkasan_alat"], area=area, pt=pt)
+    """Render SSR halaman /analisis (dua dimensi: respons hidrologi dan kesehatan 3 sensor)."""
+    hr = payload.get("hitung_respons") or {}
+    hk = payload.get("hitung_kesehatan") or {}
+    hsb = payload.get("hitung_sensor_bermasalah") or {}
+    rows = _filter_analisis_alat(
+        payload["ringkasan_alat"], area=area, pt=pt, resp_f=resp_f, health_f=health_f
+    )
     hari = int(payload.get("hari") or 14)
     dari_s = payload["dari"]
     sampai_s = payload["sampai"]
@@ -2239,6 +2361,9 @@ def halaman_analisis(
     detail = payload.get("detail_aktif") or {}
     rk = detail.get("ringkasan") or {}
     kej = detail.get("kejadian") or []
+    aa = payload.get("aturan_analisis") or {}
+    ep_min_lbl = num(aa.get("hujan_episode_min_mm", 2.0))
+    koreksi_aktif = bool((rk.get("diurnal") or {}).get("koreksi_aktif"))
 
     area_opts = "".join(
         f'<option value="{esc(a)}"{" selected" if a == area else ""}>{esc(a)}</option>'
@@ -2250,7 +2375,7 @@ def halaman_analisis(
     )
     dev_opts = "".join(
         f'<option value="{esc(r["imei"])}"{" selected" if r["imei"] == imei_aktif else ""}>'
-        f'{esc(r["name"])} ({esc(r["pt"])} · {esc(r["status"])})</option>'
+        f'{esc(r["name"])} ({esc(r["pt"])} · {esc(r.get("kesehatan_sensor", r["status"]))})</option>'
         for r in payload["ringkasan_alat"]
     )
     preset_btns = "".join(
@@ -2259,44 +2384,121 @@ def halaman_analisis(
         for val, lbl in ((7, "7 hari"), (14, "14 hari"), (30, "30 hari"))
     )
 
-    baris_ringkasan = "".join(
-        f'<tr class="baris-pt-klik{" is-selected" if r["imei"] == imei_aktif else ""}" '
-        f'data-ana-imei="{esc(r["imei"])}" tabindex="0" aria-selected="{"true" if r["imei"] == imei_aktif else "false"}">'
-        f'<th scope="row">{esc(r["name"])}<span class="sub-val">{esc(r["pt"])} · {esc(r["region"])}</span></th>'
-        f'<td><span class="tag {esc(r["status_kelas"])}">{esc(r["status"])}</span></td>'
-        f'<td class="v">{r["jumlah_kejadian"]}</td>'
-        f'<td class="v">{num(r["total_hujan_mm"])}</td>'
-        f'<td class="v">{num(r["maks_delta_tmat_cm"]) if r["maks_delta_tmat_cm"] is not None else "-"}</td>'
-        f'<td class="v">{num(r["median_lag_tmat_jam"], 0) + " jam" if r["median_lag_tmat_jam"] is not None else "-"}</td>'
-        f'<td class="v">{num(r["maks_delta_soil_pct"]) + "%" if r["maks_delta_soil_pct"] is not None else "-"}</td>'
-        f'<td class="v">{num(r["r_tmat_soil"], 2) if r["r_tmat_soil"] is not None else "-"}</td>'
-        f'<td class="kol-teks">{esc(r["catatan_sensor"][0] if r["catatan_sensor"] else r["kesimpulan"])}</td>'
-        "</tr>"
-        for r in rows
-    )
+    def _baris_alat(r: dict[str, Any]) -> str:
+        sens = r.get("sensor") or {}
+        pills = (
+            '<div class="sensor-pills" aria-label="Status sensor hujan, TMAT, dan tanah">'
+            + _sensor_pill_html("H", "Sensor hujan", sens.get("hujan"))
+            + _sensor_pill_html("T", "Sensor TMAT", sens.get("tmat"))
+            + _sensor_pill_html("K", "Sensor tanah", sens.get("soil"))
+            + "</div>"
+        )
+        med_b = r.get("median_delta_tmat_bersih_cm")
+        rasio = r.get("rasio_tmat_per_10mm")
+        tmat_cell = (
+            f"{num(med_b)}"
+            + (f'<span class="sub-val">{num(rasio)} cm/10 mm</span>' if rasio is not None else "")
+            if med_b is not None
+            else "-"
+        )
+        med_s = r.get("median_delta_soil_pct")
+        soil_cell = f"{num(med_s)}%" if med_s is not None else "-"
+        lag = r.get("median_lag_tmat_jam")
+        lag_cell = f"{num(lag, 0)} jam" if lag is not None else "-"
+        r_ht = r.get("r_hujan_tmat")
+        corr_cell = num(r_ht, 2) if r_ht is not None else "-"
+        sr = r.get("status_respons") or r.get("status") or "-"
+        sr_cls = r.get("status_respons_kelas") or r.get("status_kelas") or "resp-muted"
+        ks = r.get("kesehatan_sensor") or "-"
+        ks_cls = r.get("kesehatan_kelas") or "resp-muted"
+        temuan = r["catatan_sensor"][0] if r.get("catatan_sensor") else r.get("kesimpulan", "")
+        sel = r["imei"] == imei_aktif
+        return (
+            f'<tr class="baris-pt-klik{" is-selected" if sel else ""}" '
+            f'data-ana-imei="{esc(r["imei"])}" tabindex="0" aria-selected="{"true" if sel else "false"}">'
+            f'<th scope="row">{esc(r["name"])}<span class="sub-val">{esc(r["pt"])} · {esc(r["region"])}</span></th>'
+            f'<td><span class="tag {esc(sr_cls)}">{esc(sr)}</span></td>'
+            f'<td><div class="health-cell"><span class="tag {esc(ks_cls)}">{esc(ks)}</span>{pills}</div></td>'
+            f'<td class="v">{r["jumlah_kejadian"]}</td>'
+            f'<td class="v">{num(r["total_hujan_mm"])}</td>'
+            f'<td class="v">{tmat_cell}</td>'
+            f'<td class="v">{lag_cell}</td>'
+            f'<td class="v">{soil_cell}</td>'
+            f'<td class="v">{corr_cell}</td>'
+            f'<td class="kol-teks">{esc(temuan)}</td>'
+            "</tr>"
+        )
 
-    baris_kej = "".join(
-        "<tr>"
-        f'<th scope="row">{esc(k["mulai_label"])}<span class="sub-val">{k["durasi_jam"]} jam hujan</span></th>'
-        f'<td class="v">{num(k["total_hujan_mm"])}</td>'
-        f'<td class="v">{num(k["puncak_hujan_mm"])}</td>'
-        f'<td class="v">{num(k["tmat_awal_cm"]) if k["tmat_awal_cm"] is not None else "-"} &rarr; {num(k["tmat_puncak_cm"]) if k["tmat_puncak_cm"] is not None else "-"}</td>'
-        f'<td class="v">{num(k["delta_tmat_cm"]) if k["delta_tmat_cm"] is not None else "-"}</td>'
-        f'<td class="v">{str(k["lag_tmat_jam"]) + " jam" if k["lag_tmat_jam"] is not None else "-"}</td>'
-        f'<td class="v">{num(k["soil_awal_pct"]) + "%" if k["soil_awal_pct"] is not None else "-"} &rarr; {num(k["soil_puncak_pct"]) + "%" if k["soil_puncak_pct"] is not None else "-"}</td>'
-        f'<td class="v">{num(k["delta_soil_pct"]) + "%" if k["delta_soil_pct"] is not None else "-"}</td>'
-        f'<td><span class="tag {esc(k["status_kelas"])}">{esc(k["status"])}</span></td>'
-        "</tr>"
-        for k in kej
-    )
+    baris_ringkasan = "".join(_baris_alat(r) for r in rows)
 
-    q_ana = qs(hari=str(hari), area=area, pt=pt)
+    def _baris_kej(k: dict[str, Any]) -> str:
+        d_b = k.get("delta_tmat_bersih_cm")
+        d_a = k.get("delta_tmat_cm")
+        tmat_delta_cell = (
+            f"{num(d_b)}"
+            + (
+                f'<span class="sub-val">aktual {num(d_a)}</span>'
+                if (d_a is not None and d_b is not None and abs(d_a - d_b) >= 0.2)
+                else ""
+            )
+            if d_b is not None
+            else (num(d_a) if d_a is not None else "-")
+        )
+        rasio_k = k.get("rasio_tmat_per_10mm")
+        return (
+            "<tr>"
+            f'<th scope="row">{esc(k["mulai_label"])}<span class="sub-val">{k["durasi_jam"]} jam hujan</span></th>'
+            f'<td class="v">{num(k["total_hujan_mm"])}</td>'
+            f'<td class="v">{num(k["puncak_hujan_mm"])}</td>'
+            f'<td class="v">{num(k["tmat_awal_cm"]) if k["tmat_awal_cm"] is not None else "-"} &rarr; {num(k["tmat_puncak_cm"]) if k["tmat_puncak_cm"] is not None else "-"}</td>'
+            f'<td class="v">{tmat_delta_cell}</td>'
+            f'<td class="v">{num(rasio_k) if rasio_k is not None else "-"}</td>'
+            f'<td class="v">{str(k["lag_tmat_jam"]) + " jam" if k["lag_tmat_jam"] is not None else "-"}</td>'
+            f'<td class="v">{num(k["soil_awal_pct"]) + "%" if k["soil_awal_pct"] is not None else "-"} &rarr; {num(k["soil_puncak_pct"]) + "%" if k["soil_puncak_pct"] is not None else "-"}</td>'
+            f'<td class="v">{num(k["delta_soil_pct"]) + "%" if k["delta_soil_pct"] is not None else "-"}</td>'
+            f'<td><span class="tag {esc(k["status_kelas"])}">{esc(k["status"])}</span></td>'
+            "</tr>"
+        )
+
+    baris_kej = "".join(_baris_kej(k) for k in kej)
+
+    q_ana = qs(hari=str(hari), area=area, pt=pt, resp=resp_f, health=health_f)
     q_kej = qs(hari=str(hari))
+
+    sub_curiga = (
+        f"{hsb.get('hujan', 0)} hujan, {hsb.get('tmat', 0)} TMAT, {hsb.get('soil', 0)} tanah"
+        + (f" · {hk.get('Perhatian', 0)} perhatian" if hk.get("Perhatian", 0) else "")
+    )
+    dkpi_tmat = rk.get("median_delta_tmat_bersih_cm")
+    dkpi_tmat_sub = (
+        (f"rasio {num(rk['rasio_tmat_per_10mm'])} cm/10 mm" if rk.get("rasio_tmat_per_10mm") is not None else "")
+        + (
+            (" · " if rk.get("rasio_tmat_per_10mm") is not None else "")
+            + f"jeda {num(rk['median_lag_tmat_jam'], 0)} jam"
+            if rk.get("median_lag_tmat_jam") is not None
+            else ""
+        )
+    ) or "tanpa episode hujan bermakna"
+    peer_d = rk.get("peer") or {}
+    dkpi_hujan_sub = f"{rk.get('jumlah_kejadian', 0)} episode" + (
+        f" · {peer_d.get('sumber')} med {num(peer_d.get('median_hujan_mm'))} mm"
+        if peer_d.get("jumlah")
+        else ""
+    )
+    dkpi_corr = rk.get("r_hujan_tmat")
+    dkpi_corr_sub = (
+        f"TMAT-tanah: {num(rk['r_tmat_soil'], 2)}"
+        if rk.get("r_tmat_soil") is not None
+        else "pasangan data belum cukup"
+    )
+    diu_d = rk.get("diurnal") or {}
+    if diu_d.get("r_suhu") is not None:
+        dkpi_corr_sub += f" · suhu: {num(diu_d['r_suhu'], 2)}"
 
     isi = f"""<section class="page-head">
 <div class="page-head-main">
 <div class="page-title-row"><h1>Analisis hujan, TMAT, dan kelembapan tanah</h1></div>
-<p class="page-subtitle" id="ana-subtitle">{payload["total_alat"]} alat · {esc(payload["rentang_label"])} · Jeda respons diukur 0 sampai 24 jam setelah hujan</p>
+<p class="page-subtitle" id="ana-subtitle">{payload["total_alat"]} alat · {esc(payload["rentang_label"])} · Episode hujan minimal {ep_min_lbl} mm, jeda respons 24 jam pasca-hujan</p>
 </div>
 </section>
 <form class="rentang-bar" id="form-ana-rentang" method="get" action="/analisis">
@@ -2307,52 +2509,61 @@ def halaman_analisis(
 <button type="submit" class="btn btn-sm">Terapkan</button>
 </div>
 </form>
-<dl class="sorot-grid" aria-label="Ringkasan respons sensor">
-<div class="sorot-item"><dt>Merespons jelas</dt><dd id="ana-kpi-jelas">{hs.get("Merespons jelas", 0)}</dd><span class="sorot-sub">TMAT dan tanah selaras</span></div>
-<div class="sorot-item"><dt>Respons sebagian</dt><dd id="ana-kpi-sebagian">{hs.get("Respons sebagian", 0)}</dd><span class="sorot-sub">hanya salah satu naik</span></div>
-<div class="sorot-item"><dt>Curiga sensor</dt><dd id="ana-kpi-curiga">{hs.get("Curiga sensor", 0)}</dd><span class="sorot-sub">pola datar atau selisih PT</span></div>
-<div class="sorot-item"><dt>Tanpa hujan atau kurang data</dt><dd id="ana-kpi-kering">{hs.get("Belum ada hujan", 0) + hs.get("Data belum cukup", 0)}</dd><span class="sorot-sub">menunggu episode hujan</span></div>
+<dl class="sorot-grid" aria-label="Ringkasan respons hidrologi dan kesehatan sensor">
+<div class="sorot-item"><dt>Respons jelas</dt><dd id="ana-kpi-jelas">{hr.get("Respons jelas", 0)}</dd><span class="sorot-sub">TMAT dan tanah naik konsisten</span></div>
+<div class="sorot-item"><dt>Respons sebagian / lemah</dt><dd id="ana-kpi-sebagian">{hr.get("Respons sebagian", 0) + hr.get("Tidak merespons", 0)}</dd><span class="sorot-sub" id="ana-kpi-sebagian-sub">{hr.get("Respons sebagian", 0)} sebagian · {hr.get("Tidak merespons", 0)} tidak merespons</span></div>
+<div class="sorot-item"><dt>Sensor bermasalah</dt><dd id="ana-kpi-curiga">{hk.get("Bermasalah", 0)}</dd><span class="sorot-sub" id="ana-kpi-curiga-sub">{esc(sub_curiga)}</span></div>
+<div class="sorot-item"><dt>Tanpa hujan / kurang data</dt><dd id="ana-kpi-kering">{hr.get("Belum ada hujan", 0) + hr.get("Data belum cukup", 0)}</dd><span class="sorot-sub" id="ana-kpi-kering-sub">{hr.get("Belum ada hujan", 0)} tanpa hujan · {hr.get("Data belum cukup", 0)} kurang data</span></div>
 </dl>
 <section class="card seksi" id="seksi-ana-ringkasan">
 <div class="kepala-bagian">
-<div class="seksi-judul"><h2>Ringkasan respons per alat</h2><span class="cnt" id="cnt-ana-alat">{len(rows)}</span></div>
+<div class="seksi-judul"><h2>Ringkasan respons dan kesehatan sensor</h2><span class="cnt" id="cnt-ana-alat">{len(rows)}</span></div>
 <div class="page-head-actions">
 <button type="button" class="btn btn-sm" id="btn-salin-ana-ringkasan">{IKON_GAMBAR} Salin gambar</button>
 <a class="btn btn-sm" id="btn-xlsx-ana-ringkasan" href="/unduh/analisis.xlsx{q_ana}">{IKON_UNDUH} Unduh Excel</a>
 </div>
 </div>
-<p class="note">Nilai TMAT positif menandakan kenaikan muka air ke arah permukaan tanah setelah hujan. Kelembapan tanah yang sudah jenuh alami (di atas 90%) tidak dianggap sensor macet. Klik baris alat untuk membuka grafik perbandingan 3 variabel di bawah.</p>
+<p class="note">Penilaian dipisah menjadi <b>Respons hidrologi</b> (berbasis median dan konsistensi episode hujan) serta <b>Kesehatan sensor</b> (indikator <b>H</b> hujan, <b>T</b> TMAT, <b>K</b> kelembapan tanah). Outlier fisik, spike sesaat, dan glitch 0% disaring otomatis sebelum perhitungan; klik baris alat untuk membuka rincian dan grafik di bawah.</p>
 <div class="filter-bar" role="search" aria-label="Saring analisis sensor">
 <div class="search-box">{IKON_CARI}<input type="search" id="ana-search" placeholder="Cari alat, PT, atau temuan sensor..." autocomplete="off" aria-label="Cari alat analisis"></div>
 <select class="select" id="ana-area" aria-label="Pilih area"><option value="">Semua area</option>{area_opts}</select>
 <select class="select" id="ana-pt" aria-label="Pilih PT"><option value="">Semua PT</option>{pt_opts}</select>
-<select class="select" id="ana-resp" aria-label="Pilih status respons">
-<option value="">Semua status respons</option>
-<option value="Curiga sensor">Curiga sensor</option>
-<option value="Merespons jelas">Merespons jelas</option>
-<option value="Respons sebagian">Respons sebagian</option>
-<option value="Belum ada hujan">Belum ada hujan</option>
-<option value="Data belum cukup">Data belum cukup</option>
+<select class="select" id="ana-health" aria-label="Pilih kesehatan sensor">
+<option value="">Semua kesehatan sensor</option>
+<option value="Bermasalah"{" selected" if health_f == "Bermasalah" else ""}>Bermasalah</option>
+<option value="Perhatian"{" selected" if health_f == "Perhatian" else ""}>Perhatian</option>
+<option value="Normal"{" selected" if health_f == "Normal" else ""}>Normal</option>
+<option value="Data belum cukup"{" selected" if health_f == "Data belum cukup" else ""}>Data belum cukup</option>
+</select>
+<select class="select" id="ana-resp" aria-label="Pilih respons hidrologi">
+<option value="">Semua respons hidrologi</option>
+<option value="Respons jelas"{" selected" if resp_f == "Respons jelas" else ""}>Respons jelas</option>
+<option value="Respons sebagian"{" selected" if resp_f == "Respons sebagian" else ""}>Respons sebagian</option>
+<option value="Tidak merespons"{" selected" if resp_f == "Tidak merespons" else ""}>Tidak merespons</option>
+<option value="Belum ada hujan"{" selected" if resp_f == "Belum ada hujan" else ""}>Belum ada hujan</option>
+<option value="Data belum cukup"{" selected" if resp_f == "Data belum cukup" else ""}>Data belum cukup</option>
 </select>
 <select class="select" id="ana-sort" aria-label="Urutkan alat analisis">
 <option value="prioritas">Prioritas temuan</option>
 <option value="hujan-desc">Total hujan tertinggi</option>
-<option value="tmat-desc">Kenaikan TMAT tertinggi</option>
-<option value="corr-desc">Korelasi TMAT dan tanah tertinggi</option>
+<option value="tmat-desc">Median naik TMAT tertinggi</option>
+<option value="rasio-desc">Rasio cm/10 mm tertinggi</option>
+<option value="corr-desc">Korelasi hujan-TMAT tertinggi</option>
 <option value="nama">Nama A sampai Z</option>
 </select>
 <button type="button" class="btn btn-ghost btn-sm" id="ana-btn-reset" disabled aria-disabled="true">{IKON_RESET} Hapus filter</button>
 </div>
 <p class="catatan" id="ana-ringkasan-status" role="status" aria-live="polite"></p>
 <div class="tabel-laporan-wrap"><table class="tabel-laporan" id="tabel-ana-ringkasan">
-<caption class="sr-only">Ringkasan respons curah hujan, TMAT, dan kelembapan tanah per alat</caption>
+<caption class="sr-only">Ringkasan respons hidrologi dan kesehatan sensor hujan, TMAT, dan kelembapan tanah per alat</caption>
 <thead><tr>
-<th scope="col">Alat</th><th scope="col">Status respons</th><th scope="col" class="num">Kejadian</th>
-<th scope="col" class="num">Hujan mm</th><th scope="col" class="num">Maks naik TMAT</th>
-<th scope="col" class="num">Jeda median</th><th scope="col" class="num">Maks naik tanah</th>
-<th scope="col" class="num">r TMAT-Tanah</th><th scope="col">Temuan utama</th>
+<th scope="col">Alat</th><th scope="col">Respons hidrologi</th><th scope="col">Kesehatan sensor</th>
+<th scope="col" class="num">Kejadian</th><th scope="col" class="num">Hujan mm</th>
+<th scope="col" class="num">Median naik TMAT</th><th scope="col" class="num">Jeda median</th>
+<th scope="col" class="num">Naik tanah</th><th scope="col" class="num">r Hujan-TMAT</th>
+<th scope="col">Temuan utama</th>
 </tr></thead>
-<tbody id="tbody-ana-ringkasan">{baris_ringkasan or '<tr><td colspan="9" class="kosong-panel">Belum ada data analisis.</td></tr>'}</tbody>
+<tbody id="tbody-ana-ringkasan">{baris_ringkasan or '<tr><td colspan="10" class="kosong-panel">Belum ada data analisis.</td></tr>'}</tbody>
 </table></div>
 </section>
 <section class="card seksi" id="seksi-ana-detail">
@@ -2360,9 +2571,10 @@ def halaman_analisis(
 <div>
 <div class="page-title-row">
 <h2 id="ana-detail-nama">{esc(rk.get("name") or "Pilih alat")}</h2>
-<span class="tag {esc(rk.get("status_kelas") or "resp-muted")}" id="ana-detail-badge">{esc(rk.get("status") or "-")}</span>
+<span class="tag {esc(rk.get("status_respons_kelas") or rk.get("status_kelas") or "resp-muted")}" id="ana-detail-badge">{esc(rk.get("status_respons") or rk.get("status") or "-")}</span>
+<span class="tag {esc(rk.get("kesehatan_kelas") or "resp-muted")}" id="ana-detail-health-badge">Sensor: {esc(rk.get("kesehatan_sensor") or "-")}</span>
 </div>
-<p class="card-sub" id="ana-detail-meta">{esc((rk.get("pt") or "") + " · " + (rk.get("region") or ""))}</p>
+<p class="card-sub" id="ana-detail-meta">{esc((rk.get("pt") or "") + " · " + (rk.get("region") or "") + ((" · " + rk["estate"]) if rk.get("estate") else ""))}</p>
 </div>
 <div class="page-head-actions">
 <select class="select" id="ana-device-select" aria-label="Pilih alat untuk grafik analisis">{dev_opts}</select>
@@ -2373,21 +2585,25 @@ def halaman_analisis(
 <p id="ana-detail-kesimpulan">{esc(rk.get("kesimpulan") or "Pilih alat pada tabel di atas untuk melihat rincian respons.")}</p>
 <ul id="ana-detail-catatan" hidden></ul>
 </div>
+<div class="sensor-audit-grid" id="ana-sensor-grid" aria-label="Audit kesehatan tiga sensor">{_sensor_audit_cards_html(rk)}</div>
 <dl class="sorot-grid" aria-label="Angka kunci alat terpilih">
-<div class="sorot-item"><dt>Total hujan</dt><dd id="ana-dkpi-hujan">{num(rk.get("total_hujan_mm"))} mm</dd><span class="sorot-sub" id="ana-dkpi-hujan-sub">{rk.get("jumlah_kejadian", 0)} kejadian hujan</span></div>
-<div class="sorot-item"><dt>Kenaikan TMAT maks</dt><dd id="ana-dkpi-tmat">{(num(rk["maks_delta_tmat_cm"]) + " cm") if rk.get("maks_delta_tmat_cm") is not None else "-"}</dd><span class="sorot-sub" id="ana-dkpi-tmat-sub">{"jeda median " + num(rk["median_lag_tmat_jam"], 0) + " jam" if rk.get("median_lag_tmat_jam") is not None else "tanpa episode hujan"}</span></div>
-<div class="sorot-item"><dt>Naik kelembapan maks</dt><dd id="ana-dkpi-soil">{(num(rk["maks_delta_soil_pct"]) + "%") if rk.get("maks_delta_soil_pct") is not None else "-"}</dd><span class="sorot-sub" id="ana-dkpi-soil-sub">jenuh di atas 90%: {num(rk.get("persen_jenuh_soil", 0))}% jam</span></div>
-<div class="sorot-item"><dt>Korelasi TMAT dan tanah</dt><dd id="ana-dkpi-corr">{num(rk["r_tmat_soil"], 2) if rk.get("r_tmat_soil") is not None else "-"}</dd><span class="sorot-sub" id="ana-dkpi-corr-sub">{"hujan ke TMAT: " + num(rk["r_hujan_tmat"], 2) if rk.get("r_hujan_tmat") is not None else "pasangan data belum cukup"}</span></div>
+<div class="sorot-item"><dt>Total hujan</dt><dd id="ana-dkpi-hujan">{num(rk.get("total_hujan_mm"))} mm</dd><span class="sorot-sub" id="ana-dkpi-hujan-sub">{esc(dkpi_hujan_sub)}</span></div>
+<div class="sorot-item"><dt>Median naik TMAT bersih</dt><dd id="ana-dkpi-tmat">{(num(dkpi_tmat) + " cm") if dkpi_tmat is not None else "-"}</dd><span class="sorot-sub" id="ana-dkpi-tmat-sub">{esc(dkpi_tmat_sub)}</span></div>
+<div class="sorot-item"><dt>Median naik tanah</dt><dd id="ana-dkpi-soil">{(num(rk["median_delta_soil_pct"]) + "%") if rk.get("median_delta_soil_pct") is not None else "-"}</dd><span class="sorot-sub" id="ana-dkpi-soil-sub">jenuh di atas 90%: {num(rk.get("persen_jenuh_soil", 0))}% jam</span></div>
+<div class="sorot-item"><dt>Korelasi hujan-TMAT (Spearman)</dt><dd id="ana-dkpi-corr">{num(dkpi_corr, 2) if dkpi_corr is not None else "-"}</dd><span class="sorot-sub" id="ana-dkpi-corr-sub">{esc(dkpi_corr_sub)}</span></div>
 </dl>
 <figure class="grafik">
 <figcaption class="grafik-kepala">
 <span class="legenda-series">
-<span class="leg-item"><i class="sw sw-tmat" aria-hidden="true"></i>TMAT (cm)</span>
+<span class="leg-item"><i class="sw sw-tmat" aria-hidden="true"></i>TMAT bersih (cm)</span>
+<span class="leg-item" id="ana-leg-diurnal"{" hidden" if not koreksi_aktif else ""}><i class="sw sw-diurnal" aria-hidden="true"></i>TMAT koreksi diurnal</span>
 <span class="leg-item"><i class="sw sw-tanah" aria-hidden="true"></i>Kelembapan tanah (%)</span>
 <span class="leg-item"><i class="sw sw-hujan" aria-hidden="true"></i>Curah hujan (mm)</span>
 <span class="leg-item"><i class="sw sw-band" aria-hidden="true"></i>Episode hujan</span>
+<span class="leg-item"><i class="sw sw-outlier" aria-hidden="true"></i>Outlier disaring</span>
 </span>
 <span class="grafik-tombol">
+<label class="ana-toggle-btn" id="ana-toggle-diurnal-wrap"{" hidden" if not koreksi_aktif else ""}><input type="checkbox" id="ana-toggle-diurnal"> Kurva koreksi diurnal</label>
 <span class="card-sub" id="ana-grafik-rentang">{esc(payload["rentang_label"])}</span>
 <button class="btn btn-primary btn-sm" type="button" id="btn-salin-ana-grafik">{IKON_GAMBAR} Salin gambar</button>
 </span>
@@ -2405,17 +2621,18 @@ def halaman_analisis(
 </div>
 <p class="catatan" id="ana-kejadian-status" role="status" aria-live="polite"></p>
 <div class="tabel-laporan-wrap"><table class="tabel-laporan" id="tabel-ana-kejadian">
-<caption class="sr-only">Rincian setiap episode hujan beserta perubahan TMAT dan kelembapan tanah</caption>
+<caption class="sr-only">Rincian setiap episode hujan beserta perubahan TMAT aktual, bersih, rasio per 10 mm, dan kelembapan tanah</caption>
 <thead><tr>
 <th scope="col">Mulai WIB</th><th scope="col" class="num">Total hujan mm</th><th scope="col" class="num">Puncak mm/jam</th>
-<th scope="col" class="num">TMAT awal ke puncak</th><th scope="col" class="num">Naik TMAT cm</th>
-<th scope="col" class="num">Jeda puncak</th><th scope="col" class="num">Tanah awal ke puncak</th>
-<th scope="col" class="num">Naik tanah %</th><th scope="col">Penilaian</th>
+<th scope="col" class="num">TMAT awal ke puncak</th><th scope="col" class="num">Naik TMAT bersih</th>
+<th scope="col" class="num">cm/10 mm</th><th scope="col" class="num">Jeda puncak</th>
+<th scope="col" class="num">Tanah awal ke puncak</th><th scope="col" class="num">Naik tanah %</th>
+<th scope="col">Penilaian</th>
 </tr></thead>
-<tbody id="tbody-ana-kejadian">{baris_kej or '<tr><td colspan="9" class="kosong-panel">Belum ada kejadian hujan minimal 1 mm pada rentang ini.</td></tr>'}</tbody>
+<tbody id="tbody-ana-kejadian">{baris_kej or f'<tr><td colspan="10" class="kosong-panel">Belum ada kejadian hujan minimal {ep_min_lbl} mm pada rentang ini.</td></tr>'}</tbody>
 </table></div>
 </section>
-<footer class="kaki"><p>Sumber data dari datalab.netra360.id. Episode hujan digabung bila jeda kering kurang dari 6 jam dengan total minimal 1 mm.</p></footer>
+<footer class="kaki"><p>Sumber data dari datalab.netra360.id. Episode hujan digabung bila jeda kering kurang dari 6 jam dengan total minimal {ep_min_lbl} mm; jendela respons dihitung hingga 24 jam setelah hujan berhenti.</p></footer>
 <script id="data-analisis" type="application/json">{json_embed(payload)}</script>"""
     return isi, "Analisis sensor · Arsip TMAT"
 
@@ -2448,6 +2665,7 @@ class Handler(BaseHTTPRequestHandler):
         perhatian_f = (q.get("perhatian", [""])[0] or "").strip()
         avail_f = (q.get("avail", [""])[0] or "").strip()
         resp_f = (q.get("resp", [""])[0] or "").strip()
+        health_f = (q.get("health", [""])[0] or "").strip()
         imei_q = (q.get("imei", [""])[0] or "").strip()
         sort_f = (q.get("sort", ["default"])[0] or "default").strip()
 
@@ -2477,6 +2695,7 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         aturan = muat_aturan()
+        aturan_analisis = muat_aturan_analisis()
         sekarang = datetime.now(timezone.utc)
 
         try:
@@ -2540,6 +2759,7 @@ class Handler(BaseHTTPRequestHandler):
                     build_analisis_payload(
                         conn, dari=dari, sampai=sampai, hari=hari_ana,
                         imei_aktif=imei_q, sekarang=sekarang, aturan=aturan,
+                        aturan_analisis=aturan_analisis,
                     ),
                 )
             elif url.path.startswith("/api/analisis/") and url.path.endswith(".json"):
@@ -2547,6 +2767,7 @@ class Handler(BaseHTTPRequestHandler):
                 payload_a = build_analisis_stasiun_payload(
                     conn, imei, dari=dari, sampai=sampai, hari=hari_ana,
                     sekarang=sekarang, aturan=aturan,
+                    aturan_analisis=aturan_analisis,
                 )
                 if payload_a is None:
                     self.kirim_json(404, {"error": "Alat tidak ditemukan", "imei": imei})
@@ -2623,8 +2844,11 @@ class Handler(BaseHTTPRequestHandler):
                 payload_a = build_analisis_payload(
                     conn, dari=dari, sampai=sampai, hari=hari_ana,
                     imei_aktif=imei_q, sekarang=sekarang, aturan=aturan,
+                    aturan_analisis=aturan_analisis,
                 )
-                isi, judul = halaman_analisis(payload_a, area=area, pt=pt)
+                isi, judul = halaman_analisis(
+                    payload_a, area=area, pt=pt, resp_f=resp_f, health_f=health_f
+                )
                 scripts = (
                     f'<script src="{asset_url("tabel_gambar.js")}"></script>'
                     f'<script src="{asset_url("analisis.js")}"></script>'
@@ -2690,10 +2914,11 @@ class Handler(BaseHTTPRequestHandler):
                 payload_a = build_analisis_payload(
                     conn, dari=dari, sampai=sampai, hari=hari_ana,
                     sekarang=sekarang, aturan=aturan,
+                    aturan_analisis=aturan_analisis,
                 )
                 rows_a = _filter_analisis_alat(
                     payload_a["ringkasan_alat"],
-                    area=area, pt=pt, resp_f=resp_f, q_cari=q_cari,
+                    area=area, pt=pt, resp_f=resp_f, health_f=health_f, q_cari=q_cari,
                     sort_f=sort_f if sort_f != "default" else "prioritas",
                 )
                 data = xlsx_analisis_ringkasan(rows_a)
@@ -2707,6 +2932,7 @@ class Handler(BaseHTTPRequestHandler):
                 payload_a = build_analisis_stasiun_payload(
                     conn, imei, dari=dari, sampai=sampai, hari=hari_ana,
                     sekarang=sekarang, aturan=aturan,
+                    aturan_analisis=aturan_analisis,
                 )
                 if payload_a is None:
                     self.kirim(404, "alat tidak ditemukan")

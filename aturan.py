@@ -145,6 +145,86 @@ def baca_batas_basi(env: Mapping[str, str] | None = None) -> float:
     return nilai if nilai > 0 else 2.5
 
 
+@dataclass(frozen=True)
+class AturanAnalisis:
+    """Ambang perhitungan analisis hidrologi dan audit 3 sensor (/analisis)."""
+
+    tmat_min_cm: float = -200.0
+    tmat_maks_cm: float = 50.0
+    tmat_spike_cm: float = 8.0
+    soil_drop_batas_pct: float = 1.0
+    soil_jenuh_pct: float = 90.0
+    soil_datar_rentang_pct: float = 1.0
+    hujan_jam_min_mm: float = 0.2
+    hujan_jeda_maks_jam: float = 6.0
+    hujan_episode_min_mm: float = 2.0
+    hujan_bermakna_mm: float = 3.0
+    jendela_respons_jam: float = 24.0
+    tmat_naik_min_cm: float = 1.0
+    soil_naik_min_pct: float = 1.0
+    cakupan_tmat_min_pct: float = 50.0
+    jam_tmat_min: int = 24
+    proporsi_respons_min: float = 0.5
+    diurnal_amp_kuat_cm: float = 4.0
+    diurnal_r_suhu_kuat: float = 0.60
+    peer_radius_km: float = 15.0
+    peer_hujan_median_mm: float = 10.0
+
+    def ke_dict(self) -> dict[str, float]:
+        """Kembalikan seluruh ambang analisis sebagai dictionary bernilai float."""
+        return {
+            "tmat_min_cm": float(self.tmat_min_cm),
+            "tmat_maks_cm": float(self.tmat_maks_cm),
+            "tmat_spike_cm": float(self.tmat_spike_cm),
+            "soil_drop_batas_pct": float(self.soil_drop_batas_pct),
+            "soil_jenuh_pct": float(self.soil_jenuh_pct),
+            "soil_datar_rentang_pct": float(self.soil_datar_rentang_pct),
+            "hujan_jam_min_mm": float(self.hujan_jam_min_mm),
+            "hujan_jeda_maks_jam": float(self.hujan_jeda_maks_jam),
+            "hujan_episode_min_mm": float(self.hujan_episode_min_mm),
+            "hujan_bermakna_mm": float(self.hujan_bermakna_mm),
+            "jendela_respons_jam": float(self.jendela_respons_jam),
+            "tmat_naik_min_cm": float(self.tmat_naik_min_cm),
+            "soil_naik_min_pct": float(self.soil_naik_min_pct),
+            "cakupan_tmat_min_pct": float(self.cakupan_tmat_min_pct),
+            "jam_tmat_min": float(self.jam_tmat_min),
+            "proporsi_respons_min": float(self.proporsi_respons_min),
+            "diurnal_amp_kuat_cm": float(self.diurnal_amp_kuat_cm),
+            "diurnal_r_suhu_kuat": float(self.diurnal_r_suhu_kuat),
+            "peer_radius_km": float(self.peer_radius_km),
+            "peer_hujan_median_mm": float(self.peer_hujan_median_mm),
+        }
+
+
+def muat_aturan_analisis(env: Mapping[str, str] | None = None) -> AturanAnalisis:
+    """Baca ambang halaman /analisis dari environment; fallback ke nilai bawaan."""
+    sumber = env if env is not None else os.environ
+    b = AturanAnalisis()
+    jam_min = max(1, int(round(_baca_float(sumber, "ANALISIS_MIN_TMAT_HOURS", float(b.jam_tmat_min)))))
+    return AturanAnalisis(
+        tmat_min_cm=_baca_float(sumber, "ANALISIS_TMAT_MIN_CM", b.tmat_min_cm),
+        tmat_maks_cm=_baca_float(sumber, "ANALISIS_TMAT_MAX_CM", b.tmat_maks_cm),
+        tmat_spike_cm=max(0.5, _baca_float(sumber, "ANALISIS_TMAT_SPIKE_CM", b.tmat_spike_cm)),
+        soil_drop_batas_pct=_baca_float(sumber, "ANALISIS_SOIL_DROP_MIN_PCT", b.soil_drop_batas_pct),
+        soil_jenuh_pct=_baca_float(sumber, "ANALISIS_SOIL_SATURATED_PCT", b.soil_jenuh_pct),
+        soil_datar_rentang_pct=max(0.1, _baca_float(sumber, "ANALISIS_SOIL_FLAT_RANGE_PCT", b.soil_datar_rentang_pct)),
+        hujan_jam_min_mm=max(0.1, _baca_float(sumber, "ANALISIS_RAIN_HOUR_MIN_MM", b.hujan_jam_min_mm)),
+        hujan_jeda_maks_jam=max(1.0, _baca_float(sumber, "ANALISIS_RAIN_GAP_HOURS", b.hujan_jeda_maks_jam)),
+        hujan_episode_min_mm=max(0.2, _baca_float(sumber, "ANALISIS_RAIN_EVENT_MIN_MM", b.hujan_episode_min_mm)),
+        hujan_bermakna_mm=max(0.5, _baca_float(sumber, "ANALISIS_RAIN_SIGNIFICANT_MM", b.hujan_bermakna_mm)),
+        jendela_respons_jam=max(1.0, _baca_float(sumber, "ANALISIS_RESPONSE_WINDOW_HOURS", b.jendela_respons_jam)),
+        tmat_naik_min_cm=max(0.1, _baca_float(sumber, "ANALISIS_TMAT_RISE_MIN_CM", b.tmat_naik_min_cm)),
+        soil_naik_min_pct=max(0.1, _baca_float(sumber, "ANALISIS_SOIL_RISE_MIN_PCT", b.soil_naik_min_pct)),
+        cakupan_tmat_min_pct=max(1.0, min(100.0, _baca_float(sumber, "ANALISIS_MIN_TMAT_COVERAGE_PCT", b.cakupan_tmat_min_pct))),
+        jam_tmat_min=jam_min,
+        proporsi_respons_min=max(0.1, min(1.0, _baca_float(sumber, "ANALISIS_MIN_RESPONSE_RATIO", b.proporsi_respons_min))),
+        diurnal_amp_kuat_cm=max(0.5, _baca_float(sumber, "ANALISIS_DIURNAL_AMP_CM", b.diurnal_amp_kuat_cm)),
+        diurnal_r_suhu_kuat=max(0.1, min(1.0, _baca_float(sumber, "ANALISIS_DIURNAL_TEMP_R", b.diurnal_r_suhu_kuat))),
+        peer_radius_km=max(1.0, _baca_float(sumber, "ANALISIS_PEER_RADIUS_KM", b.peer_radius_km)),
+        peer_hujan_median_mm=max(1.0, _baca_float(sumber, "ANALISIS_PEER_RAIN_MEDIAN_MM", b.peer_hujan_median_mm)),
+    )
+
+
 def num(value: float | None, decimals: int = 1) -> str:
     """Format angka dengan koma desimal, atau tanda pisah untuk None."""
     if value is None:

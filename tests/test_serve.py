@@ -841,6 +841,8 @@ class ServerHttpTest(unittest.TestCase):
         self.assertEqual(status_ana, 200)
         self.assertIn('id="tabel-ana-ringkasan"', body_ana)
         self.assertIn('id="tabel-ana-kejadian"', body_ana)
+        self.assertIn('id="ana-health"', body_ana)
+        self.assertIn('id="ana-sensor-grid"', body_ana)
         self.assertIn('id="btn-salin-ana-ringkasan"', body_ana)
         self.assertIn('id="btn-salin-ana-grafik"', body_ana)
         self.assertIn('id="btn-salin-ana-kejadian"', body_ana)
@@ -852,10 +854,19 @@ class ServerHttpTest(unittest.TestCase):
         a_json = json.loads(body_aapi)
         imei_aktif = a_json["imei_aktif"]
         self.assertTrue(imei_aktif)
+        self.assertIn("hitung_respons", a_json)
+        self.assertIn("hitung_kesehatan", a_json)
+        self.assertIn("hitung_sensor_bermasalah", a_json)
+        rk0 = a_json["detail_aktif"]["ringkasan"]
+        for kunci in ("status_respons", "kesehatan_sensor", "sensor", "diurnal", "outlier", "peer"):
+            self.assertIn(kunci, rk0)
 
         status_det, _, body_det = self._get(f"/api/analisis/{imei_aktif}.json?hari=14")
         self.assertEqual(status_det, 200)
-        self.assertEqual(json.loads(body_det)["ringkasan"]["imei"], imei_aktif)
+        det_json = json.loads(body_det)
+        self.assertEqual(det_json["ringkasan"]["imei"], imei_aktif)
+        self.assertIn("outliers", det_json)
+        self.assertIn("rows_adj", det_json)
 
         from urllib.error import HTTPError
         with self.assertRaises(HTTPError) as ctx:
@@ -863,6 +874,11 @@ class ServerHttpTest(unittest.TestCase):
         self.assertEqual(ctx.exception.code, 404)
 
         with urlopen(f"http://127.0.0.1:{self.port}/unduh/analisis.xlsx?hari=14", timeout=10) as resp:
+            self.assertEqual(resp.status, 200)
+            wb = load_workbook(BytesIO(resp.read()))
+            self.assertEqual(wb.sheetnames, ["Analisis sensor"])
+
+        with urlopen(f"http://127.0.0.1:{self.port}/unduh/analisis.xlsx?hari=14&health=Bermasalah", timeout=10) as resp:
             self.assertEqual(resp.status, 200)
             wb = load_workbook(BytesIO(resp.read()))
             self.assertEqual(wb.sheetnames, ["Analisis sensor"])

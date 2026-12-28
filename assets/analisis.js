@@ -23,8 +23,10 @@
     q: params.get('q') || '',
     area: params.get('area') || '',
     pt: params.get('pt') || '',
+    health: params.get('health') || '',
     resp: params.get('resp') || '',
     sort: params.get('sort') || 'prioritas',
+    showDiurnal: false,
     loading: false,
     loadingDetail: false
   };
@@ -82,12 +84,16 @@
 
   var elKpiJelas = document.getElementById('ana-kpi-jelas');
   var elKpiSebagian = document.getElementById('ana-kpi-sebagian');
+  var elKpiSebagianSub = document.getElementById('ana-kpi-sebagian-sub');
   var elKpiCuriga = document.getElementById('ana-kpi-curiga');
+  var elKpiCurigaSub = document.getElementById('ana-kpi-curiga-sub');
   var elKpiKering = document.getElementById('ana-kpi-kering');
+  var elKpiKeringSub = document.getElementById('ana-kpi-kering-sub');
 
   var elSearch = document.getElementById('ana-search');
   var elArea = document.getElementById('ana-area');
   var elPt = document.getElementById('ana-pt');
+  var elHealth = document.getElementById('ana-health');
   var elResp = document.getElementById('ana-resp');
   var elSort = document.getElementById('ana-sort');
   var elBtnReset = document.getElementById('ana-btn-reset');
@@ -99,11 +105,13 @@
 
   var elDetailNama = document.getElementById('ana-detail-nama');
   var elDetailBadge = document.getElementById('ana-detail-badge');
+  var elDetailHealthBadge = document.getElementById('ana-detail-health-badge');
   var elDetailMeta = document.getElementById('ana-detail-meta');
   var elDeviceSelect = document.getElementById('ana-device-select');
   var elDetailLink = document.getElementById('ana-detail-link');
   var elDetailKesimpulan = document.getElementById('ana-detail-kesimpulan');
   var elDetailCatatan = document.getElementById('ana-detail-catatan');
+  var elSensorGrid = document.getElementById('ana-sensor-grid');
 
   var elDkpiHujan = document.getElementById('ana-dkpi-hujan');
   var elDkpiHujanSub = document.getElementById('ana-dkpi-hujan-sub');
@@ -114,6 +122,9 @@
   var elDkpiCorr = document.getElementById('ana-dkpi-corr');
   var elDkpiCorrSub = document.getElementById('ana-dkpi-corr-sub');
 
+  var elLegDiurnal = document.getElementById('ana-leg-diurnal');
+  var elToggleDiurnalWrap = document.getElementById('ana-toggle-diurnal-wrap');
+  var elToggleDiurnal = document.getElementById('ana-toggle-diurnal');
   var elSvg = document.getElementById('grafik-analisis');
   var elTip = document.getElementById('ana-grafik-tip');
   var elGrafikRentang = document.getElementById('ana-grafik-rentang');
@@ -128,27 +139,65 @@
 
   var geom = null;
 
+  function epMinMm() {
+    var aa = (state.data && state.data.aturan_analisis) || {};
+    return typeof aa.hujan_episode_min_mm === 'number' ? aa.hujan_episode_min_mm : 2.0;
+  }
+
+  function pillClass(st) {
+    if (st === 'Normal') return 'is-ok';
+    if (st === 'Perhatian') return 'is-warn';
+    if (st === 'Bermasalah') return 'is-danger';
+    return 'is-muted';
+  }
+
+  function sensorPillHtml(huruf, nama, info) {
+    var st = (info && info.status) || 'Tanpa data';
+    var ringkas = (info && info.ringkas) || st;
+    var tip = nama + ': ' + st + ' - ' + ringkas;
+    return '<span class="sensor-pill ' + pillClass(st) + '" title="' + esc(tip) + '" aria-label="' + esc(nama + ' ' + st) + '">' + esc(huruf) + '</span>';
+  }
+
   function getFilteredAlat() {
     var rows = (state.data && state.data.ringkasan_alat) || [];
     var q = state.q.trim().toLowerCase();
     var out = rows.filter(function (r) {
       if (state.area && r.region !== state.area) return false;
       if (state.pt && r.pt !== state.pt) return false;
-      if (state.resp && r.status !== state.resp) return false;
+      if (state.health && r.kesehatan_sensor !== state.health) return false;
+      if (state.resp && r.status_respons !== state.resp && r.status !== state.resp) return false;
       if (q) {
-        var hay = [r.name, r.imei, r.pt, r.region, r.status, r.catatan_teks, r.kesimpulan].join(' ').toLowerCase();
+        var hay = [r.name, r.imei, r.pt, r.region, r.status, r.status_respons, r.kesehatan_sensor, r.catatan_teks, r.kesimpulan].join(' ').toLowerCase();
         if (hay.indexOf(q) === -1) return false;
       }
       return true;
     });
-    var rank = { 'Curiga sensor': 0, 'Merespons jelas': 1, 'Respons sebagian': 2, 'Belum ada hujan': 3, 'Data belum cukup': 4 };
+    var rankH = { 'Bermasalah': 0, 'Perhatian': 1, 'Normal': 2, 'Data belum cukup': 3 };
+    var rankR = { 'Tidak merespons': 0, 'Respons jelas': 1, 'Respons sebagian': 2, 'Belum ada hujan': 3, 'Data belum cukup': 4 };
     out.sort(function (a, b) {
       if (state.sort === 'prioritas') {
-        return (rank[a.status] - rank[b.status]) || (b.total_hujan_mm - a.total_hujan_mm) || a.name.localeCompare(b.name);
+        var dh = (rankH[a.kesehatan_sensor] === undefined ? 9 : rankH[a.kesehatan_sensor]) - (rankH[b.kesehatan_sensor] === undefined ? 9 : rankH[b.kesehatan_sensor]);
+        if (dh !== 0) return dh;
+        var dr = (rankR[a.status_respons] === undefined ? 9 : rankR[a.status_respons]) - (rankR[b.status_respons] === undefined ? 9 : rankR[b.status_respons]);
+        if (dr !== 0) return dr;
+        return (b.total_hujan_mm - a.total_hujan_mm) || a.name.localeCompare(b.name);
       }
       if (state.sort === 'hujan-desc') return (b.total_hujan_mm - a.total_hujan_mm) || a.name.localeCompare(b.name);
-      if (state.sort === 'tmat-desc') return ((b.maks_delta_tmat_cm === null ? -999 : b.maks_delta_tmat_cm) - (a.maks_delta_tmat_cm === null ? -999 : a.maks_delta_tmat_cm));
-      if (state.sort === 'corr-desc') return (Math.abs(b.r_tmat_soil || 0) - Math.abs(a.r_tmat_soil || 0));
+      if (state.sort === 'tmat-desc') {
+        var va = a.median_delta_tmat_bersih_cm !== null && a.median_delta_tmat_bersih_cm !== undefined ? a.median_delta_tmat_bersih_cm : -999;
+        var vb = b.median_delta_tmat_bersih_cm !== null && b.median_delta_tmat_bersih_cm !== undefined ? b.median_delta_tmat_bersih_cm : -999;
+        return (vb - va) || a.name.localeCompare(b.name);
+      }
+      if (state.sort === 'rasio-desc') {
+        var ra = a.rasio_tmat_per_10mm !== null && a.rasio_tmat_per_10mm !== undefined ? a.rasio_tmat_per_10mm : -999;
+        var rb = b.rasio_tmat_per_10mm !== null && b.rasio_tmat_per_10mm !== undefined ? b.rasio_tmat_per_10mm : -999;
+        return (rb - ra) || a.name.localeCompare(b.name);
+      }
+      if (state.sort === 'corr-desc') {
+        var ca = typeof a.r_hujan_tmat === 'number' ? a.r_hujan_tmat : -999;
+        var cb = typeof b.r_hujan_tmat === 'number' ? b.r_hujan_tmat : -999;
+        return (cb - ca) || a.name.localeCompare(b.name);
+      }
       if (state.sort === 'nama') return a.name.localeCompare(b.name);
       return 0;
     });
@@ -179,7 +228,7 @@
     var rows = (state.data && state.data.ringkasan_alat) || [];
     elDeviceSelect.innerHTML = rows.map(function (r) {
       return '<option value="' + esc(r.imei) + '"' + (r.imei === state.imeiAktif ? ' selected' : '') + '>' +
-        esc(r.name) + ' (' + esc(r.pt) + ' · ' + esc(r.status) + ')</option>';
+        esc(r.name) + ' (' + esc(r.pt) + ' · ' + esc(r.kesehatan_sensor || r.status) + ')</option>';
     }).join('');
   }
 
@@ -190,6 +239,7 @@
       sampai: state.sampai,
       area: state.area,
       pt: state.pt,
+      health: state.health,
       resp: state.resp,
       q: state.q.trim(),
       sort: state.sort !== 'prioritas' ? state.sort : '',
@@ -199,7 +249,7 @@
 
     var xRingkasan = '/unduh/analisis.xlsx' + qs({
       hari: baseQ.hari, dari: baseQ.dari, sampai: baseQ.sampai,
-      area: baseQ.area, pt: baseQ.pt, resp: baseQ.resp, q: baseQ.q, sort: baseQ.sort
+      area: baseQ.area, pt: baseQ.pt, health: baseQ.health, resp: baseQ.resp, q: baseQ.q, sort: baseQ.sort
     });
     if (elBtnXlsxRingkasan) elBtnXlsxRingkasan.setAttribute('href', xRingkasan);
 
@@ -223,40 +273,71 @@
     var d = state.data || {};
     var rows = getFilteredAlat();
     var all = d.ringkasan_alat || [];
-    var hs = { 'Merespons jelas': 0, 'Respons sebagian': 0, 'Curiga sensor': 0, 'Belum ada hujan': 0, 'Data belum cukup': 0 };
+    var hr = { 'Respons jelas': 0, 'Respons sebagian': 0, 'Tidak merespons': 0, 'Belum ada hujan': 0, 'Data belum cukup': 0 };
+    var hk = { 'Bermasalah': 0, 'Perhatian': 0, 'Normal': 0, 'Data belum cukup': 0 };
+    var hsb = { hujan: 0, tmat: 0, soil: 0 };
     all.forEach(function (r) {
       if (state.area && r.region !== state.area) return;
-      hs[r.status] = (hs[r.status] || 0) + 1;
+      var sr = r.status_respons || r.status;
+      var ks = r.kesehatan_sensor || 'Normal';
+      hr[sr] = (hr[sr] || 0) + 1;
+      hk[ks] = (hk[ks] || 0) + 1;
+      var sens = r.sensor || {};
+      if (sens.hujan && sens.hujan.status === 'Bermasalah') hsb.hujan += 1;
+      if (sens.tmat && sens.tmat.status === 'Bermasalah') hsb.tmat += 1;
+      if (sens.soil && sens.soil.status === 'Bermasalah') hsb.soil += 1;
     });
 
     if (elSubtitle) {
-      elSubtitle.textContent = all.length + ' alat · ' + (d.rentang_label || '') + ' · Jeda respons diukur 0 sampai 24 jam setelah hujan';
+      elSubtitle.textContent = all.length + ' alat · ' + (d.rentang_label || '') + ' · Episode hujan minimal ' + num1(epMinMm()) + ' mm, jeda respons 24 jam pasca-hujan';
     }
     if (elDari && d.dari) elDari.value = d.dari;
     if (elSampai && d.sampai) elSampai.value = d.sampai;
-    if (elKpiJelas) elKpiJelas.textContent = String(hs['Merespons jelas'] || 0);
-    if (elKpiSebagian) elKpiSebagian.textContent = String(hs['Respons sebagian'] || 0);
-    if (elKpiCuriga) elKpiCuriga.textContent = String(hs['Curiga sensor'] || 0);
-    if (elKpiKering) elKpiKering.textContent = String((hs['Belum ada hujan'] || 0) + (hs['Data belum cukup'] || 0));
+    if (elKpiJelas) elKpiJelas.textContent = String(hr['Respons jelas'] || 0);
+    if (elKpiSebagian) elKpiSebagian.textContent = String((hr['Respons sebagian'] || 0) + (hr['Tidak merespons'] || 0));
+    if (elKpiSebagianSub) elKpiSebagianSub.textContent = (hr['Respons sebagian'] || 0) + ' sebagian · ' + (hr['Tidak merespons'] || 0) + ' tidak merespons';
+    if (elKpiCuriga) elKpiCuriga.textContent = String(hk['Bermasalah'] || 0);
+    if (elKpiCurigaSub) {
+      elKpiCurigaSub.textContent = hsb.hujan + ' hujan, ' + hsb.tmat + ' TMAT, ' + hsb.soil + ' tanah' + (hk['Perhatian'] ? (' · ' + hk['Perhatian'] + ' perhatian') : '');
+    }
+    if (elKpiKering) elKpiKering.textContent = String((hr['Belum ada hujan'] || 0) + (hr['Data belum cukup'] || 0));
+    if (elKpiKeringSub) elKpiKeringSub.textContent = (hr['Belum ada hujan'] || 0) + ' tanpa hujan · ' + (hr['Data belum cukup'] || 0) + ' kurang data';
 
     if (elCntAlat) elCntAlat.textContent = String(rows.length);
     if (elTbodyRingkasan) {
       if (!rows.length) {
-        elTbodyRingkasan.innerHTML = '<tr><td colspan="9" class="kosong-panel">Tidak ada alat yang cocok dengan filter ini.</td></tr>';
+        elTbodyRingkasan.innerHTML = '<tr><td colspan="10" class="kosong-panel">Tidak ada alat yang cocok dengan filter ini.</td></tr>';
       } else {
         elTbodyRingkasan.innerHTML = rows.map(function (r) {
           var sel = r.imei === state.imeiAktif;
+          var sens = r.sensor || {};
+          var pills = '<div class="sensor-pills" aria-label="Status sensor hujan, TMAT, dan tanah">' +
+            sensorPillHtml('H', 'Sensor hujan', sens.hujan) +
+            sensorPillHtml('T', 'Sensor TMAT', sens.tmat) +
+            sensorPillHtml('K', 'Sensor tanah', sens.soil) +
+            '</div>';
+          var medB = r.median_delta_tmat_bersih_cm;
+          var rasio = r.rasio_tmat_per_10mm;
+          var tmatCell = (typeof medB === 'number')
+            ? (num1(medB) + (typeof rasio === 'number' ? ('<span class="sub-val">' + num1(rasio) + ' cm/10 mm</span>') : ''))
+            : '-';
+          var sr = r.status_respons || r.status || '-';
+          var srCls = r.status_respons_kelas || r.status_kelas || 'resp-muted';
+          var ks = r.kesehatan_sensor || '-';
+          var ksCls = r.kesehatan_kelas || 'resp-muted';
+          var temuan = (r.catatan_sensor && r.catatan_sensor.length) ? r.catatan_sensor[0] : (r.kesimpulan || '');
           return (
             '<tr class="baris-pt-klik' + (sel ? ' is-selected' : '') + '" data-ana-imei="' + esc(r.imei) + '" tabindex="0" aria-selected="' + (sel ? 'true' : 'false') + '">' +
             '<th scope="row">' + esc(r.name) + '<span class="sub-val">' + esc(r.pt) + ' · ' + esc(r.region) + '</span></th>' +
-            '<td><span class="tag ' + esc(r.status_kelas) + '">' + esc(r.status) + '</span></td>' +
+            '<td><span class="tag ' + esc(srCls) + '">' + esc(sr) + '</span></td>' +
+            '<td><div class="health-cell"><span class="tag ' + esc(ksCls) + '">' + esc(ks) + '</span>' + pills + '</div></td>' +
             '<td class="v">' + r.jumlah_kejadian + '</td>' +
             '<td class="v">' + num1(r.total_hujan_mm) + '</td>' +
-            '<td class="v">' + (r.maks_delta_tmat_cm !== null ? num1(r.maks_delta_tmat_cm) : '-') + '</td>' +
-            '<td class="v">' + (r.median_lag_tmat_jam !== null ? (num0(r.median_lag_tmat_jam) + ' jam') : '-') + '</td>' +
-            '<td class="v">' + (r.maks_delta_soil_pct !== null ? (num1(r.maks_delta_soil_pct) + '%') : '-') + '</td>' +
-            '<td class="v">' + (r.r_tmat_soil !== null ? num2(r.r_tmat_soil) : '-') + '</td>' +
-            '<td class="kol-teks">' + esc(r.catatan_sensor && r.catatan_sensor.length ? r.catatan_sensor[0] : r.kesimpulan) + '</td>' +
+            '<td class="v">' + tmatCell + '</td>' +
+            '<td class="v">' + (typeof r.median_lag_tmat_jam === 'number' ? (num0(r.median_lag_tmat_jam) + ' jam') : '-') + '</td>' +
+            '<td class="v">' + (typeof r.median_delta_soil_pct === 'number' ? (num1(r.median_delta_soil_pct) + '%') : '-') + '</td>' +
+            '<td class="v">' + (typeof r.r_hujan_tmat === 'number' ? num2(r.r_hujan_tmat) : '-') + '</td>' +
+            '<td class="kol-teks">' + esc(temuan) + '</td>' +
             '</tr>'
           );
         }).join('');
@@ -266,15 +347,59 @@
     if (elSearch && elSearch.value !== state.q) elSearch.value = state.q;
     if (elArea) elArea.value = state.area;
     if (elPt) elPt.value = state.pt;
+    if (elHealth) elHealth.value = state.health;
     if (elResp) elResp.value = state.resp;
     if (elSort) elSort.value = state.sort;
     if (elBtnReset) {
-      var hasF = Boolean(state.q || state.area || state.pt || state.resp || state.sort !== 'prioritas');
+      var hasF = Boolean(state.q || state.area || state.pt || state.health || state.resp || state.sort !== 'prioritas');
       elBtnReset.disabled = !hasF;
       elBtnReset.setAttribute('aria-disabled', hasF ? 'false' : 'true');
     }
     renderPresetButtons();
     syncLinksAndUrl();
+  }
+
+  function renderSensorCards(rk) {
+    if (!elSensorGrid) return;
+    var sens = rk.sensor || {};
+    var diu = rk.diurnal || {};
+    var out = rk.outlier || {};
+    var peer = rk.peer || {};
+
+    var pMeta = peer.jumlah
+      ? ('Pembanding ' + peer.sumber + ' (' + peer.jumlah + ' alat, median ' + num1(peer.median_hujan_mm) + ' mm)')
+      : 'Belum ada pembanding hujan aktif';
+
+    var tParts = ['Cakupan ' + num1(rk.cakupan_tmat_pct || 0) + '% (' + (rk.jam_tmat || 0) + ' jam)'];
+    if (typeof diu.amplitudo_cm === 'number') tParts.push('Diurnal ' + num1(diu.amplitudo_cm) + ' cm');
+    if (typeof diu.r_suhu === 'number') tParts.push('r suhu ' + num2(diu.r_suhu));
+    var tOut = Number(out.tmat_fisik || 0) + Number(out.tmat_spike || 0);
+    if (tOut > 0) tParts.push(tOut + ' outlier disaring');
+
+    var sParts = ['Jenuh >90%: ' + num1(rk.persen_jenuh_soil || 0) + '% jam'];
+    var sOut = Number(out.soil_glitch || 0) + Number(out.soil_fisik || 0);
+    if (sOut > 0) sParts.push(sOut + ' glitch disaring');
+
+    function card(judul, info, meta) {
+      var st = (info && info.status) || '-';
+      var cls = (info && info.kelas) || 'resp-muted';
+      var ringkas = (info && info.ringkas) || '-';
+      return (
+        '<div class="sensor-audit-card">' +
+        '<div class="sensor-audit-head">' +
+        '<span class="sensor-audit-title">' + esc(judul) + '</span>' +
+        '<span class="tag ' + esc(cls) + '">' + esc(st) + '</span>' +
+        '</div>' +
+        '<p class="sensor-audit-desc">' + esc(ringkas) + '</p>' +
+        '<p class="sensor-audit-meta">' + esc(meta) + '</p>' +
+        '</div>'
+      );
+    }
+
+    elSensorGrid.innerHTML =
+      card('Sensor hujan', sens.hujan, pMeta) +
+      card('Sensor TMAT', sens.tmat, tParts.join(' · ')) +
+      card('Sensor kelembapan tanah', sens.soil, sParts.join(' · '));
   }
 
   function ticks(lo, hi, count) {
@@ -361,6 +486,8 @@
     if (!targetSvg) return null;
     var detail = state.detail;
     var rows = (detail && detail.rows) || [];
+    var rowsAdj = (detail && detail.rows_adj) || [];
+    var outliers = (detail && detail.outliers) || [];
     var events = (detail && detail.kejadian) || [];
     var kotak = targetSvg.getBoundingClientRect();
     var W = forceLight ? EXPORT_PLOT_W : Math.max(300, Math.round(kotak.width) || 760);
@@ -387,9 +514,11 @@
     var cAxis = forceLight ? '#CFD6D8' : token('--border-strong', '#CFD6D8');
     var cMuted = forceLight ? '#5A6B70' : token('--muted', '#5A6B70');
     var cTmat = forceLight ? '#090B0C' : token('--seri-tmat', '#090B0C');
+    var cDiurnal = forceLight ? '#6D28D9' : (document.documentElement.getAttribute('data-theme') === 'dark' ? '#C4B5FD' : '#6D28D9');
     var cSoil = forceLight ? '#B85D00' : token('--seri-tanah', '#B85D00');
     var cRain = forceLight ? '#0084CC' : token('--seri-hujan', '#0084CC');
     var cBand = forceLight ? 'rgba(0,132,204,0.10)' : 'rgba(0,132,204,0.16)';
+    var cOutlier = forceLight ? '#E40014' : token('--danger-dot', '#E40014');
 
     if (forceLight) {
       targetSvg.appendChild(svgEl('rect', { x: 0, y: 0, width: W, height: H, fill: cBg }));
@@ -429,14 +558,17 @@
     var rMax = batasHujan(maxRain);
     var yRain = function (v) { return plotBawah - (Math.max(0, Math.min(rMax, v)) / rMax) * rainH; };
 
-    // Skala TMAT (sumbu kiri penuh dari atas sampai dasar, dengan bantalan anti-overlap hujan)
+    // Skala TMAT bersih (tidak tergencet outlier)
     var tmatVals = rows.map(function (r) { return r[1]; }).filter(function (v) { return typeof v === 'number'; });
+    if (state.showDiurnal && rowsAdj.length) {
+      rowsAdj.forEach(function (p) { if (typeof p[1] === 'number') tmatVals.push(p[1]); });
+    }
     var rentangTmat = hitungRentangTmat(tmatVals, maxRain > 0);
     var tLo = rentangTmat.lo;
     var tHi = rentangTmat.hi;
     var yTmat = function (v) { return plotBawah - ((Math.max(tLo, Math.min(tHi, v)) - tLo) / (tHi - tLo || 1)) * totalPlotH; };
 
-    // Skala Kelembapan tanah (kanan atas, di atas zona bar hujan)
+    // Skala Kelembapan tanah (kanan atas)
     var soilVals = rows.map(function (r) { return r[3]; }).filter(function (v) { return typeof v === 'number'; });
     var sLo = soilVals.length ? Math.max(0, Math.floor((Math.min.apply(null, soilVals) - 5) / 10) * 10) : 0;
     var sHi = soilVals.length ? Math.min(100, Math.ceil((Math.max.apply(null, soilVals) + 5) / 10) * 10) : 100;
@@ -460,7 +592,7 @@
       }, fmt0.format(v) + '%'));
     });
 
-    // Judul sumbu kiri (TMAT penuh) dan kanan (Tanah atas, Hujan bawah)
+    // Judul sumbu
     targetSvg.appendChild(svgEl('text', {
       x: 11, y: mTop + totalPlotH / 2, 'text-anchor': 'middle', fill: cMuted, 'font-size': 11,
       transform: 'rotate(-90 11 ' + (mTop + totalPlotH / 2) + ')'
@@ -470,7 +602,7 @@
       transform: 'rotate(-90 ' + (W - 10) + ' ' + (mTop + soilH / 2) + ')'
     }, 'Tanah (%)'));
 
-    // Garis dasar dan label skala hujan di kanan bawah
+    // Garis dasar dan label skala hujan
     targetSvg.appendChild(svgEl('line', { x1: mLeft, x2: mLeft + plotW, y1: plotBawah, y2: plotBawah, stroke: cAxis, 'stroke-width': 1 }));
     targetSvg.appendChild(svgEl('line', {
       x1: mLeft, x2: mLeft + plotW, y1: rainTop.toFixed(1), y2: rainTop.toFixed(1),
@@ -515,7 +647,7 @@
       }));
     });
 
-    // Garis Kelembapan tanah & TMAT
+    // Garis Kelembapan tanah, TMAT bersih, dan TMAT koreksi diurnal opsional
     var gapMs = 90 * 60000;
     var soilPts = rows.filter(function (r) { return typeof r[3] === 'number'; }).map(function (r) { return [r[0], r[3]]; });
     buildPaths(soilPts, xOf, ySoil, gapMs).forEach(function (d) {
@@ -533,12 +665,51 @@
       }));
     });
 
+    if (state.showDiurnal && rowsAdj.length) {
+      buildPaths(rowsAdj, xOf, yTmat, gapMs).forEach(function (d) {
+        targetSvg.appendChild(svgEl('path', {
+          d: d, fill: 'none', stroke: cDiurnal, 'stroke-width': 1.7, 'stroke-dasharray': '4 3',
+          'stroke-linejoin': 'round', 'stroke-linecap': 'round'
+        }));
+      });
+    }
+
+    // Penanda diamond kecil untuk titik outlier yang disaring
+    outliers.forEach(function (o) {
+      if (o.ts_ms < t0 || o.ts_ms > t1) return;
+      var ox = xOf(o.ts_ms);
+      var oy;
+      if (o.jenis === 'soil_glitch' || o.jenis === 'soil_fisik') {
+        oy = mTop + soilH - 4;
+      } else {
+        oy = yTmat(o.nilai_mentah);
+        if (oy < mTop + 4) oy = mTop + 4;
+        if (oy > plotBawah - 4) oy = plotBawah - 4;
+      }
+      var r = 3.5;
+      var pts = ox.toFixed(1) + ',' + (oy - r).toFixed(1) + ' ' +
+        (ox + r).toFixed(1) + ',' + oy.toFixed(1) + ' ' +
+        ox.toFixed(1) + ',' + (oy + r).toFixed(1) + ' ' +
+        (ox - r).toFixed(1) + ',' + oy.toFixed(1);
+      targetSvg.appendChild(svgEl('polygon', {
+        points: pts, fill: cOutlier, opacity: '0.85',
+        stroke: forceLight ? '#FFFFFF' : token('--bg-card', '#FFFFFF'), 'stroke-width': 1
+      }));
+    });
+
     if (!forceLight) {
       var hoverLayer = svgEl('g', { class: 'ana-hover-layer' });
       targetSvg.appendChild(hoverLayer);
+      var adjMap = {};
+      rowsAdj.forEach(function (p) { adjMap[p[0]] = p[1]; });
+      var outMap = {};
+      outliers.forEach(function (o) {
+        if (!outMap[o.ts_ms]) outMap[o.ts_ms] = [];
+        outMap[o.ts_ms].push(o);
+      });
       geom = {
         mLeft: mLeft, plotW: plotW, mTop: mTop, bawah: plotBawah, t0: t0, t1: t1,
-        xOf: xOf, yTmat: yTmat, ySoil: ySoil, rows: rows, hoverLayer: hoverLayer
+        xOf: xOf, yTmat: yTmat, ySoil: ySoil, rows: rows, adjMap: adjMap, outMap: outMap, hoverLayer: hoverLayer
       };
     }
     return { W: W, H: H };
@@ -549,54 +720,99 @@
     if (!detail || !detail.ringkasan) return;
     var rk = detail.ringkasan;
     var kej = detail.kejadian || [];
+    var diu = rk.diurnal || {};
+    var peer = rk.peer || {};
+    var koreksiAktif = Boolean(diu.koreksi_aktif && detail.rows_adj && detail.rows_adj.length);
+
+    if (!koreksiAktif) state.showDiurnal = false;
+    if (elLegDiurnal) elLegDiurnal.hidden = !koreksiAktif;
+    if (elToggleDiurnalWrap) elToggleDiurnalWrap.hidden = !koreksiAktif;
+    if (elToggleDiurnal) elToggleDiurnal.checked = Boolean(state.showDiurnal);
 
     if (elDetailNama) elDetailNama.textContent = rk.name;
     if (elDetailBadge) {
-      elDetailBadge.className = 'tag ' + (rk.status_kelas || 'resp-muted');
-      elDetailBadge.textContent = rk.status;
+      elDetailBadge.className = 'tag ' + (rk.status_respons_kelas || rk.status_kelas || 'resp-muted');
+      elDetailBadge.textContent = rk.status_respons || rk.status || '-';
+    }
+    if (elDetailHealthBadge) {
+      elDetailHealthBadge.className = 'tag ' + (rk.kesehatan_kelas || 'resp-muted');
+      elDetailHealthBadge.textContent = 'Sensor: ' + (rk.kesehatan_sensor || '-');
     }
     if (elDetailMeta) {
-      elDetailMeta.textContent = rk.pt + ' · ' + rk.region + (rk.uplink ? (' · ' + rk.uplink) : '') + ' · Zona terakhir: ' + rk.zona_label;
+      var metaParts = [rk.pt, rk.region];
+      if (rk.estate) metaParts.push(rk.estate);
+      if (rk.uplink) metaParts.push(rk.uplink);
+      metaParts.push('Zona terakhir: ' + rk.zona_label);
+      elDetailMeta.textContent = metaParts.join(' · ');
     }
     if (elDeviceSelect) elDeviceSelect.value = rk.imei;
     if (elDetailLink) elDetailLink.setAttribute('href', '/stasiun/' + encodeURIComponent(rk.imei));
     if (elDetailKesimpulan) elDetailKesimpulan.textContent = rk.kesimpulan || '';
     if (elDetailCatatan) {
-      var ekstra = (rk.catatan_sensor || []).filter(function (c) { return c !== rk.kesimpulan; });
+      var ekstra = (rk.catatan_sensor || []).filter(function (c) { return (rk.kesimpulan || '').indexOf(c) === -1; });
       elDetailCatatan.innerHTML = ekstra.length
         ? ekstra.map(function (c) { return '<li>' + esc(c) + '</li>'; }).join('')
         : '';
       elDetailCatatan.hidden = !ekstra.length;
     }
+    renderSensorCards(rk);
     if (elGrafikRentang) elGrafikRentang.textContent = (state.data && state.data.rentang_label) || '';
 
     if (elDkpiHujan) elDkpiHujan.textContent = num1(rk.total_hujan_mm) + ' mm';
-    if (elDkpiHujanSub) elDkpiHujanSub.textContent = rk.jumlah_kejadian + ' kejadian hujan';
-    if (elDkpiTmat) elDkpiTmat.textContent = rk.maks_delta_tmat_cm !== null ? (num1(rk.maks_delta_tmat_cm) + ' cm') : '-';
-    if (elDkpiTmatSub) elDkpiTmatSub.textContent = rk.median_lag_tmat_jam !== null ? ('jeda median ' + num0(rk.median_lag_tmat_jam) + ' jam') : 'tanpa episode hujan';
-    if (elDkpiSoil) elDkpiSoil.textContent = rk.maks_delta_soil_pct !== null ? (num1(rk.maks_delta_soil_pct) + '%') : '-';
-    if (elDkpiSoilSub) elDkpiSoilSub.textContent = 'jenuh di atas 90%: ' + num1(rk.persen_jenuh_soil) + '% jam';
-    if (elDkpiCorr) elDkpiCorr.textContent = rk.r_tmat_soil !== null ? num2(rk.r_tmat_soil) : '-';
-    if (elDkpiCorrSub) elDkpiCorrSub.textContent = rk.r_hujan_tmat !== null ? ('hujan ke TMAT: ' + num2(rk.r_hujan_tmat)) : 'pasangan data belum cukup';
+    if (elDkpiHujanSub) {
+      elDkpiHujanSub.textContent = rk.jumlah_kejadian + ' episode' +
+        (peer.jumlah ? (' · ' + peer.sumber + ' med ' + num1(peer.median_hujan_mm) + ' mm') : '');
+    }
+    if (elDkpiTmat) {
+      elDkpiTmat.textContent = typeof rk.median_delta_tmat_bersih_cm === 'number'
+        ? (num1(rk.median_delta_tmat_bersih_cm) + ' cm')
+        : '-';
+    }
+    if (elDkpiTmatSub) {
+      var tSub = [];
+      if (typeof rk.rasio_tmat_per_10mm === 'number') tSub.push('rasio ' + num1(rk.rasio_tmat_per_10mm) + ' cm/10 mm');
+      if (typeof rk.median_lag_tmat_jam === 'number') tSub.push('jeda ' + num0(rk.median_lag_tmat_jam) + ' jam');
+      elDkpiTmatSub.textContent = tSub.length ? tSub.join(' · ') : 'tanpa episode hujan bermakna';
+    }
+    if (elDkpiSoil) {
+      elDkpiSoil.textContent = typeof rk.median_delta_soil_pct === 'number'
+        ? (num1(rk.median_delta_soil_pct) + '%')
+        : '-';
+    }
+    if (elDkpiSoilSub) elDkpiSoilSub.textContent = 'jenuh di atas 90%: ' + num1(rk.persen_jenuh_soil || 0) + '% jam';
+    if (elDkpiCorr) elDkpiCorr.textContent = typeof rk.r_hujan_tmat === 'number' ? num2(rk.r_hujan_tmat) : '-';
+    if (elDkpiCorrSub) {
+      var cSub = typeof rk.r_tmat_soil === 'number'
+        ? ('TMAT-tanah: ' + num2(rk.r_tmat_soil))
+        : 'pasangan data belum cukup';
+      if (typeof diu.r_suhu === 'number') cSub += ' · suhu: ' + num2(diu.r_suhu);
+      elDkpiCorrSub.textContent = cSub;
+    }
 
     drawChart(elSvg, false);
 
     if (elCntKejadian) elCntKejadian.textContent = String(kej.length);
     if (elTbodyKejadian) {
       if (!kej.length) {
-        elTbodyKejadian.innerHTML = '<tr><td colspan="9" class="kosong-panel">Belum ada kejadian hujan minimal 1 mm pada rentang ini.</td></tr>';
+        elTbodyKejadian.innerHTML = '<tr><td colspan="10" class="kosong-panel">Belum ada kejadian hujan minimal ' + num1(epMinMm()) + ' mm pada rentang ini.</td></tr>';
       } else {
         elTbodyKejadian.innerHTML = kej.map(function (k) {
+          var dB = k.delta_tmat_bersih_cm;
+          var dA = k.delta_tmat_cm;
+          var dCell = (typeof dB === 'number')
+            ? (num1(dB) + ((typeof dA === 'number' && Math.abs(dA - dB) >= 0.2) ? ('<span class="sub-val">aktual ' + num1(dA) + '</span>') : ''))
+            : (typeof dA === 'number' ? num1(dA) : '-');
           return (
             '<tr>' +
             '<th scope="row">' + esc(k.mulai_label) + '<span class="sub-val">' + k.durasi_jam + ' jam hujan</span></th>' +
             '<td class="v">' + num1(k.total_hujan_mm) + '</td>' +
             '<td class="v">' + num1(k.puncak_hujan_mm) + '</td>' +
-            '<td class="v">' + (k.tmat_awal_cm !== null ? num1(k.tmat_awal_cm) : '-') + ' &rarr; ' + (k.tmat_puncak_cm !== null ? num1(k.tmat_puncak_cm) : '-') + '</td>' +
-            '<td class="v">' + (k.delta_tmat_cm !== null ? num1(k.delta_tmat_cm) : '-') + '</td>' +
-            '<td class="v">' + (k.lag_tmat_jam !== null ? (k.lag_tmat_jam + ' jam') : '-') + '</td>' +
-            '<td class="v">' + (k.soil_awal_pct !== null ? (num1(k.soil_awal_pct) + '%') : '-') + ' &rarr; ' + (k.soil_puncak_pct !== null ? (num1(k.soil_puncak_pct) + '%') : '-') + '</td>' +
-            '<td class="v">' + (k.delta_soil_pct !== null ? (num1(k.delta_soil_pct) + '%') : '-') + '</td>' +
+            '<td class="v">' + (typeof k.tmat_awal_cm === 'number' ? num1(k.tmat_awal_cm) : '-') + ' &rarr; ' + (typeof k.tmat_puncak_cm === 'number' ? num1(k.tmat_puncak_cm) : '-') + '</td>' +
+            '<td class="v">' + dCell + '</td>' +
+            '<td class="v">' + (typeof k.rasio_tmat_per_10mm === 'number' ? num1(k.rasio_tmat_per_10mm) : '-') + '</td>' +
+            '<td class="v">' + (typeof k.lag_tmat_jam === 'number' ? (k.lag_tmat_jam + ' jam') : '-') + '</td>' +
+            '<td class="v">' + (typeof k.soil_awal_pct === 'number' ? (num1(k.soil_awal_pct) + '%') : '-') + ' &rarr; ' + (typeof k.soil_puncak_pct === 'number' ? (num1(k.soil_puncak_pct) + '%') : '-') + '</td>' +
+            '<td class="v">' + (typeof k.delta_soil_pct === 'number' ? (num1(k.delta_soil_pct) + '%') : '-') + '</td>' +
             '<td><span class="tag ' + esc(k.status_kelas) + '">' + esc(k.status) + '</span></td>' +
             '</tr>'
           );
@@ -648,12 +864,20 @@
       }));
     }
     if (elTip) {
-      elTip.innerHTML = (
-        '<b>' + esc(fmtJam.format(new Date(best[0])).replace(':', '.')) + ' WIB</b><br>' +
-        'TMAT: ' + (typeof best[1] === 'number' ? (num1(best[1]) + ' cm') : '-') + '<br>' +
-        'Kelembapan tanah: ' + (typeof best[3] === 'number' ? (num1(best[3]) + '%') : '-') + '<br>' +
-        'Curah hujan: ' + (typeof best[2] === 'number' ? (num1(best[2]) + ' mm') : '-')
-      );
+      var lines = [
+        '<b>' + esc(fmtJam.format(new Date(best[0])).replace(':', '.')) + ' WIB</b>',
+        'TMAT bersih: ' + (typeof best[1] === 'number' ? (num1(best[1]) + ' cm') : '-')
+      ];
+      if (state.showDiurnal && typeof geom.adjMap[best[0]] === 'number') {
+        lines.push('TMAT koreksi diurnal: ' + num1(geom.adjMap[best[0]]) + ' cm');
+      }
+      lines.push('Kelembapan tanah: ' + (typeof best[3] === 'number' ? (num1(best[3]) + '%') : '-'));
+      lines.push('Curah hujan: ' + (typeof best[2] === 'number' ? (num1(best[2]) + ' mm') : '-'));
+      var oList = geom.outMap[best[0]];
+      if (oList && oList.length) {
+        lines.push('<span style="color:var(--danger)">Outlier disaring: ' + esc(oList.map(function (o) { return o.label; }).join(', ')) + '</span>');
+      }
+      elTip.innerHTML = lines.join('<br>');
       elTip.hidden = false;
       var figBox = elTip.parentElement.getBoundingClientRect();
       var left = box.left + x + 12;
@@ -762,14 +986,21 @@
   if (elDeviceSelect) {
     elDeviceSelect.addEventListener('change', function () { muatDetail(elDeviceSelect.value); });
   }
+  if (elToggleDiurnal) {
+    elToggleDiurnal.addEventListener('change', function () {
+      state.showDiurnal = Boolean(elToggleDiurnal.checked);
+      drawChart(elSvg, false);
+    });
+  }
   if (elSearch) elSearch.addEventListener('input', function () { state.q = elSearch.value; renderRingkasan(); });
   if (elArea) elArea.addEventListener('change', function () { state.area = elArea.value; rebuildPtOptions(); renderRingkasan(); });
   if (elPt) elPt.addEventListener('change', function () { state.pt = elPt.value; renderRingkasan(); });
+  if (elHealth) elHealth.addEventListener('change', function () { state.health = elHealth.value; renderRingkasan(); });
   if (elResp) elResp.addEventListener('change', function () { state.resp = elResp.value; renderRingkasan(); });
   if (elSort) elSort.addEventListener('change', function () { state.sort = elSort.value; renderRingkasan(); });
   if (elBtnReset) {
     elBtnReset.addEventListener('click', function () {
-      state.q = ''; state.area = ''; state.pt = ''; state.resp = ''; state.sort = 'prioritas';
+      state.q = ''; state.area = ''; state.pt = ''; state.health = ''; state.resp = ''; state.sort = 'prioritas';
       rebuildPtOptions();
       renderRingkasan();
     });
@@ -782,30 +1013,36 @@
       var d = state.data || {};
       var rows = getFilteredAlat();
       var spec = {
-        judul: 'Ringkasan respons hujan, TMAT, dan kelembapan tanah',
+        judul: 'Ringkasan respons hidrologi dan kesehatan sensor',
         subjudul: (d.rentang_label || '') + ' · ' + rows.length + ' alat' + (state.pt ? (' · PT ' + state.pt) : (state.area ? (' · Area ' + state.area) : '')),
         headers: [
-          { label: 'Alat', minW: 135, maxW: 210 },
-          { label: 'Status', minW: 112 },
-          { label: 'Kejadian', align: 'right', mono: true, minW: 60 },
-          { label: 'Hujan mm', align: 'right', mono: true, minW: 66 },
-          { label: 'Naik TMAT', align: 'right', mono: true, minW: 68 },
-          { label: 'Jeda', align: 'right', mono: true, minW: 56 },
-          { label: 'Naik tanah', align: 'right', mono: true, minW: 68 },
-          { label: 'r TMAT-Tanah', align: 'right', mono: true, minW: 78 },
-          { label: 'Temuan utama', minW: 185, maxW: 280 }
+          { label: 'Alat', minW: 130, maxW: 195 },
+          { label: 'Respons', minW: 108 },
+          { label: 'Kesehatan', minW: 96 },
+          { label: 'Kejadian', align: 'right', mono: true, minW: 58 },
+          { label: 'Hujan mm', align: 'right', mono: true, minW: 64 },
+          { label: 'Med TMAT', align: 'right', mono: true, minW: 66 },
+          { label: 'Jeda', align: 'right', mono: true, minW: 52 },
+          { label: 'Med tanah', align: 'right', mono: true, minW: 64 },
+          { label: 'r Hujan-TMAT', align: 'right', mono: true, minW: 78 },
+          { label: 'Temuan utama', minW: 180, maxW: 260 }
         ],
         rows: rows.map(function (r) {
+          var sens = r.sensor || {};
+          var hSub = 'H:' + ((sens.hujan && sens.hujan.status) || '-') +
+            ' T:' + ((sens.tmat && sens.tmat.status) || '-') +
+            ' K:' + ((sens.soil && sens.soil.status) || '-');
           return {
             cells: [
               { text: r.name, sub: r.pt + ' · ' + r.region, bold: true },
-              { text: r.status, tone: r.status_kelas, pill: true },
+              { text: r.status_respons || r.status, tone: r.status_respons_kelas || r.status_kelas, pill: true },
+              { text: r.kesehatan_sensor || '-', sub: hSub, tone: r.kesehatan_kelas, pill: true },
               String(r.jumlah_kejadian),
               num1(r.total_hujan_mm),
-              r.maks_delta_tmat_cm !== null ? num1(r.maks_delta_tmat_cm) : '-',
-              r.median_lag_tmat_jam !== null ? (num0(r.median_lag_tmat_jam) + ' jam') : '-',
-              r.maks_delta_soil_pct !== null ? (num1(r.maks_delta_soil_pct) + '%') : '-',
-              r.r_tmat_soil !== null ? num2(r.r_tmat_soil) : '-',
+              typeof r.median_delta_tmat_bersih_cm === 'number' ? num1(r.median_delta_tmat_bersih_cm) : '-',
+              typeof r.median_lag_tmat_jam === 'number' ? (num0(r.median_lag_tmat_jam) + ' jam') : '-',
+              typeof r.median_delta_soil_pct === 'number' ? (num1(r.median_delta_soil_pct) + '%') : '-',
+              typeof r.r_hujan_tmat === 'number' ? num2(r.r_hujan_tmat) : '-',
               (r.catatan_sensor && r.catatan_sensor.length) ? r.catatan_sensor[0] : r.kesimpulan
             ]
           };
@@ -830,15 +1067,16 @@
         judul: 'Kejadian hujan dan respons: ' + rk.name,
         subjudul: ((state.data && state.data.rentang_label) || '') + ' · PT ' + rk.pt + ' · ' + kej.length + ' kejadian',
         headers: [
-          { label: 'Mulai WIB', minW: 118 },
-          { label: 'Hujan mm', align: 'right', mono: true, minW: 66 },
-          { label: 'Puncak mm', align: 'right', mono: true, minW: 68 },
-          { label: 'TMAT awal-puncak', align: 'right', mono: true, minW: 108 },
-          { label: 'Naik cm', align: 'right', mono: true, minW: 60 },
-          { label: 'Jeda', align: 'right', mono: true, minW: 54 },
-          { label: 'Tanah awal-puncak', align: 'right', mono: true, minW: 112 },
-          { label: 'Naik %', align: 'right', mono: true, minW: 58 },
-          { label: 'Penilaian', minW: 110 }
+          { label: 'Mulai WIB', minW: 112 },
+          { label: 'Hujan mm', align: 'right', mono: true, minW: 62 },
+          { label: 'Puncak', align: 'right', mono: true, minW: 56 },
+          { label: 'TMAT awal-puncak', align: 'right', mono: true, minW: 102 },
+          { label: 'Bersih cm', align: 'right', mono: true, minW: 64 },
+          { label: 'cm/10 mm', align: 'right', mono: true, minW: 64 },
+          { label: 'Jeda', align: 'right', mono: true, minW: 50 },
+          { label: 'Tanah awal-puncak', align: 'right', mono: true, minW: 104 },
+          { label: 'Naik %', align: 'right', mono: true, minW: 54 },
+          { label: 'Penilaian', minW: 106 }
         ],
         rows: kej.map(function (k) {
           return {
@@ -846,11 +1084,12 @@
               { text: k.mulai_label, sub: k.durasi_jam + ' jam hujan', bold: true },
               num1(k.total_hujan_mm),
               num1(k.puncak_hujan_mm),
-              (k.tmat_awal_cm !== null ? num1(k.tmat_awal_cm) : '-') + ' ke ' + (k.tmat_puncak_cm !== null ? num1(k.tmat_puncak_cm) : '-'),
-              k.delta_tmat_cm !== null ? num1(k.delta_tmat_cm) : '-',
-              k.lag_tmat_jam !== null ? (k.lag_tmat_jam + ' jam') : '-',
-              (k.soil_awal_pct !== null ? (num1(k.soil_awal_pct) + '%') : '-') + ' ke ' + (k.soil_puncak_pct !== null ? (num1(k.soil_puncak_pct) + '%') : '-'),
-              k.delta_soil_pct !== null ? (num1(k.delta_soil_pct) + '%') : '-',
+              (typeof k.tmat_awal_cm === 'number' ? num1(k.tmat_awal_cm) : '-') + ' ke ' + (typeof k.tmat_puncak_cm === 'number' ? num1(k.tmat_puncak_cm) : '-'),
+              typeof k.delta_tmat_bersih_cm === 'number' ? num1(k.delta_tmat_bersih_cm) : '-',
+              typeof k.rasio_tmat_per_10mm === 'number' ? num1(k.rasio_tmat_per_10mm) : '-',
+              typeof k.lag_tmat_jam === 'number' ? (k.lag_tmat_jam + ' jam') : '-',
+              (typeof k.soil_awal_pct === 'number' ? (num1(k.soil_awal_pct) + '%') : '-') + ' ke ' + (typeof k.soil_puncak_pct === 'number' ? (num1(k.soil_puncak_pct) + '%') : '-'),
+              typeof k.delta_soil_pct === 'number' ? (num1(k.delta_soil_pct) + '%') : '-',
               { text: k.status, tone: k.status_kelas, pill: true }
             ]
           };
@@ -916,7 +1155,8 @@
               ctx.fillText(potongTeksKanvas(ctx, rk.name + ' (' + rk.pt + ')', EXPORT_PLOT_W - stampW), EXPORT_PAD_X, EXPORT_PAD_TOP + 20);
               ctx.fillStyle = '#5A6B70';
               ctx.font = '13px "Mona Sans",system-ui,sans-serif';
-              ctx.fillText(potongTeksKanvas(ctx, ((state.data && state.data.rentang_label) || '') + ' · ' + rk.status, EXPORT_PLOT_W), EXPORT_PAD_X, EXPORT_PAD_TOP + 44);
+              var subTxt = ((state.data && state.data.rentang_label) || '') + ' · ' + (rk.status_respons || rk.status) + ' · Sensor: ' + (rk.kesehatan_sensor || '-');
+              ctx.fillText(potongTeksKanvas(ctx, subTxt, EXPORT_PLOT_W), EXPORT_PAD_X, EXPORT_PAD_TOP + 44);
 
               // Legenda mode terang
               var ly = EXPORT_PAD_TOP + 72;
@@ -924,18 +1164,37 @@
               ctx.font = '12.5px "Mona Sans",system-ui,sans-serif';
               ctx.strokeStyle = '#090B0C'; ctx.lineWidth = 2; ctx.setLineDash([]);
               ctx.beginPath(); ctx.moveTo(lx, ly - 4); ctx.lineTo(lx + 18, ly - 4); ctx.stroke();
-              ctx.fillStyle = '#374347'; ctx.fillText('TMAT (cm)', lx + 24, ly);
+              ctx.fillStyle = '#374347'; ctx.fillText('TMAT bersih (cm)', lx + 24, ly);
+              lx += 140;
+
+              if (state.showDiurnal && state.detail.rows_adj && state.detail.rows_adj.length) {
+                ctx.strokeStyle = '#6D28D9'; ctx.lineWidth = 1.7; ctx.setLineDash([4, 3]);
+                ctx.beginPath(); ctx.moveTo(lx, ly - 4); ctx.lineTo(lx + 18, ly - 4); ctx.stroke();
+                ctx.setLineDash([]);
+                ctx.fillStyle = '#374347'; ctx.fillText('Koreksi diurnal', lx + 24, ly);
+                lx += 128;
+              }
 
               ctx.strokeStyle = '#B85D00'; ctx.lineWidth = 1.6; ctx.setLineDash([5, 3]);
-              ctx.beginPath(); ctx.moveTo(lx + 112, ly - 4); ctx.lineTo(lx + 130, ly - 4); ctx.stroke();
+              ctx.beginPath(); ctx.moveTo(lx, ly - 4); ctx.lineTo(lx + 18, ly - 4); ctx.stroke();
               ctx.setLineDash([]);
-              ctx.fillText('Kelembapan tanah (%)', lx + 136, ly);
+              ctx.fillStyle = '#374347'; ctx.fillText('Kelembapan tanah (%)', lx + 24, ly);
+              lx += 168;
 
-              ctx.fillStyle = '#0084CC'; ctx.fillRect(lx + 294, ly - 9, 12, 10);
-              ctx.fillStyle = '#374347'; ctx.fillText('Curah hujan (mm)', lx + 312, ly);
+              ctx.fillStyle = '#0084CC'; ctx.fillRect(lx, ly - 9, 12, 10);
+              ctx.fillStyle = '#374347'; ctx.fillText('Curah hujan (mm)', lx + 18, ly);
+              lx += 136;
 
-              ctx.fillStyle = 'rgba(0,132,204,0.18)'; ctx.fillRect(lx + 444, ly - 9, 14, 10);
-              ctx.fillStyle = '#374347'; ctx.fillText('Episode hujan', lx + 464, ly);
+              ctx.fillStyle = 'rgba(0,132,204,0.18)'; ctx.fillRect(lx, ly - 9, 14, 10);
+              ctx.fillStyle = '#374347'; ctx.fillText('Episode hujan', lx + 20, ly);
+              lx += 116;
+
+              ctx.fillStyle = '#E40014';
+              ctx.beginPath();
+              ctx.moveTo(lx + 5, ly - 9); ctx.lineTo(lx + 10, ly - 4);
+              ctx.lineTo(lx + 5, ly + 1); ctx.lineTo(lx, ly - 4);
+              ctx.closePath(); ctx.fill();
+              ctx.fillStyle = '#374347'; ctx.fillText('Outlier disaring', lx + 16, ly);
 
               ctx.drawImage(img, EXPORT_PAD_X, EXPORT_PAD_TOP + EXPORT_HEAD_H, W, H);
               ctx.fillStyle = '#5A6B70';
