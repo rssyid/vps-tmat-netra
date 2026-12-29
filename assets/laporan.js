@@ -57,6 +57,44 @@
     return typeof v === 'number' && isFinite(v) ? fmt0.format(v) : '-';
   }
 
+  function pctRingkas(v) {
+    if (typeof v !== 'number' || !isFinite(v)) return '-';
+    var r = Math.round(v * 10) / 10;
+    if (Math.abs(r - Math.round(r)) < 1e-9) return String(Math.round(r)) + '%';
+    return fmt1.format(r) + '%';
+  }
+
+  function formatTglDmy(isoUtc, fallbackSampai) {
+    if (isoUtc) {
+      try {
+        var dt = new Date(isoUtc);
+        if (!isNaN(dt.getTime())) {
+          var parts = new Intl.DateTimeFormat('en-GB', {
+            timeZone: 'Asia/Jakarta',
+            day: '2-digit',
+            month: '2-digit',
+            year: 'numeric'
+          }).formatToParts(dt);
+          var map = {};
+          parts.forEach(function (p) { map[p.type] = p.value; });
+          if (map.day && map.month && map.year) return map.day + '/' + map.month + '/' + map.year;
+        }
+      } catch (e) { /* abaikan */ }
+    }
+    if (fallbackSampai && /^\d{4}-\d{2}-\d{2}$/.test(fallbackSampai)) {
+      var seg = fallbackSampai.split('-');
+      return seg[2] + '/' + seg[1] + '/' + seg[0];
+    }
+    return fallbackSampai || '-';
+  }
+
+  function bermasalahHtml(perluDicek, rincian) {
+    var n = Number(perluDicek) || 0;
+    if (n <= 0) return '<span class="nilai-aman">0 alat</span>';
+    var sub = rincian ? ('<span class="bermasalah-sub">(' + esc(rincian) + ')</span>') : '';
+    return '<span class="masalah-aktif">' + n + ' alat' + sub + '</span>';
+  }
+
   function qs(obj) {
     var p = new URLSearchParams();
     Object.keys(obj).forEach(function (k) {
@@ -70,13 +108,27 @@
   }
 
   var elSubtitle = document.getElementById('lap-subtitle');
+  var elLastUpdate = document.getElementById('lap-last-update');
+  var elCatatanAmbang = document.getElementById('lap-catatan-ambang');
   var elBtnLengkap = document.getElementById('btn-lap-xlsx-lengkap');
+  var elBtnSalinSlide = document.getElementById('btn-salin-lap-slide');
   var elBtnXlsxPt = document.getElementById('btn-xlsx-lap-pt');
   var elBtnXlsxAlat = document.getElementById('btn-xlsx-lap-alat');
   var elBtnSalinPt = document.getElementById('btn-salin-lap-pt');
+  var elBtnSalinMasalah = document.getElementById('btn-salin-lap-masalah');
   var elBtnSalinAlat = document.getElementById('btn-salin-lap-alat');
   var elStatusPt = document.getElementById('lap-pt-status');
+  var elStatusMasalah = document.getElementById('lap-masalah-status');
   var elStatusAlat = document.getElementById('lap-alat-status');
+
+  var elCntMasalah = document.getElementById('cnt-lap-masalah');
+  var elMasalahChips = document.getElementById('lap-masalah-chips');
+  var elMasalahChart = document.getElementById('lap-masalah-chart');
+
+  var elThKering = document.getElementById('th-lap-kering');
+  var elThHujan = document.getElementById('th-lap-hujan');
+  var elThAvail = document.getElementById('th-lap-avail');
+  var elThAlatHujan = document.getElementById('th-lap-alat-hujan');
 
   var elTbodyPt = document.getElementById('tbody-lap-pt');
   var elTfootPt = document.getElementById('tfoot-lap-pt');
@@ -106,6 +158,37 @@
   var elFilterAdvanced = document.getElementById('filter-advanced-lap');
   var elFilterMoreCnt = document.getElementById('lap-filter-more-cnt');
 
+  var BULAN_ID = [
+    '', 'Januari', 'Februari', 'Maret', 'April', 'Mei', 'Juni',
+    'Juli', 'Agustus', 'September', 'Oktober', 'November', 'Desember'
+  ];
+
+  function formatTglEyd(isoUtc, fallbackSampai) {
+    if (isoUtc) {
+      try {
+        var dt = new Date(isoUtc);
+        if (!isNaN(dt.getTime())) {
+          var parts = new Intl.DateTimeFormat('en-GB', {
+            timeZone: 'Asia/Jakarta',
+            day: 'numeric',
+            month: 'numeric',
+            year: 'numeric'
+          }).formatToParts(dt);
+          var m = {};
+          parts.forEach(function (p) { m[p.type] = p.value; });
+          if (m.day && m.month && m.year) {
+            return Number(m.day) + ' ' + BULAN_ID[Number(m.month)] + ' ' + m.year;
+          }
+        }
+      } catch (e) { /* abaikan */ }
+    }
+    if (fallbackSampai && /^\d{4}-\d{2}-\d{2}$/.test(fallbackSampai)) {
+      var seg = fallbackSampai.split('-');
+      return Number(seg[2]) + ' ' + BULAN_ID[Number(seg[1])] + ' ' + seg[0];
+    }
+    return fallbackSampai || '-';
+  }
+
   function availLevel(pct) {
     if (pct >= 90) return 'baik';
     if (pct >= 70) return 'perhatian';
@@ -116,6 +199,14 @@
     var rows = (state.data && state.data.ringkasan_pt) || [];
     return rows.filter(function (r) {
       if (state.area && r.region !== state.area) return false;
+      return true;
+    });
+  }
+
+  function getFilteredBermasalah() {
+    var rows = (state.data && state.data.alat_bermasalah) || [];
+    return rows.filter(function (x) {
+      if (state.area && x.region !== state.area) return false;
       return true;
     });
   }
@@ -177,20 +268,40 @@
     var tot = {
       total: 0, aktif: 0, terlambat: 0, tidak_kirim: 0, tidak_ada_data: 0,
       baterai_lemah: 0, perlu_dicek: 0, baterai_waspada: 0, sinyal_lemah: 0,
+      blok_kering: 0,
+      tmat_sum: 0, tmat_valid_count: 0,
+      hujan_sum: 0, hujan_valid_count: 0,
+      kelembapan_sum: 0, kelembapan_valid_count: 0,
       jam_tmat_total: 0, jam_target_total: 0, last_iso: '', last_ringkas: 'Belum ada'
     };
     ptRows.forEach(function (r) {
-      tot.total += r.total;
-      tot.aktif += r.aktif;
-      tot.terlambat += r.terlambat;
-      tot.tidak_kirim += r.tidak_kirim;
-      tot.tidak_ada_data += r.tidak_ada_data;
-      tot.baterai_lemah += r.baterai_lemah;
-      tot.perlu_dicek += r.perlu_dicek;
-      tot.baterai_waspada += r.baterai_waspada;
-      tot.sinyal_lemah += r.sinyal_lemah;
-      tot.jam_tmat_total += r.jam_tmat_total;
-      tot.jam_target_total += r.jam_target_total;
+      tot.total += Number(r.total) || 0;
+      tot.aktif += Number(r.aktif) || 0;
+      tot.terlambat += Number(r.terlambat) || 0;
+      tot.tidak_kirim += Number(r.tidak_kirim) || 0;
+      tot.tidak_ada_data += Number(r.tidak_ada_data) || 0;
+      tot.baterai_lemah += Number(r.baterai_lemah) || 0;
+      tot.perlu_dicek += Number(r.perlu_dicek) || 0;
+      tot.baterai_waspada += Number(r.baterai_waspada) || 0;
+      tot.sinyal_lemah += Number(r.sinyal_lemah) || 0;
+      tot.blok_kering += Number(r.blok_kering) || 0;
+      var tCnt = Number(r.tmat_valid_count) || 0;
+      if (tCnt > 0) {
+        tot.tmat_sum += Number(r.tmat_sum) || 0;
+        tot.tmat_valid_count += tCnt;
+      }
+      var hCnt = Number(r.hujan_valid_count) || 0;
+      if (hCnt > 0) {
+        tot.hujan_sum += Number(r.hujan_sum) || 0;
+        tot.hujan_valid_count += hCnt;
+      }
+      var sCnt = Number(r.kelembapan_valid_count) || 0;
+      if (sCnt > 0) {
+        tot.kelembapan_sum += Number(r.kelembapan_sum) || 0;
+        tot.kelembapan_valid_count += sCnt;
+      }
+      tot.jam_tmat_total += Number(r.jam_tmat_total) || 0;
+      tot.jam_target_total += Number(r.jam_target_total) || 0;
       if (r.update_terakhir_iso && r.update_terakhir_iso > tot.last_iso) {
         tot.last_iso = r.update_terakhir_iso;
         tot.last_ringkas = r.update_terakhir_ringkas;
@@ -207,12 +318,98 @@
     var pParts = [];
     if (tot.baterai_waspada) pParts.push(tot.baterai_waspada + ' baterai waspada');
     if (tot.sinyal_lemah) pParts.push(tot.sinyal_lemah + ' sinyal lemah');
+    tot.tmat_rata_cm = tot.tmat_valid_count > 0 ? Math.round((tot.tmat_sum / tot.tmat_valid_count) * 10) / 10 : null;
+    tot.hujan_rata_mm = tot.hujan_valid_count > 0 ? Math.round((tot.hujan_sum / tot.hujan_valid_count) * 10) / 10 : null;
+    tot.kelembapan_rata_pct = tot.kelembapan_valid_count > 0 ? Math.round((tot.kelembapan_sum / tot.kelembapan_valid_count) * 10) / 10 : null;
     tot.ketersediaan_pct = pct;
     tot.ketersediaan_kelas = cls;
     tot.ketersediaan_label = lbl;
+    tot.ringkasan_bermasalah_rincian = parts.join(', ');
     tot.ringkasan_masalah = parts.length ? parts.join(', ') : 'Semua alat normal';
     tot.ringkasan_perhatian = pParts.join(', ');
+    tot.last_update_tanggal = formatTglDmy(tot.last_iso, (state.data && state.data.sampai) || '');
+    tot.last_update_eyd = formatTglEyd(tot.last_iso, (state.data && state.data.sampai) || '');
     return tot;
+  }
+
+  function renderGrafikBermasalah(items, totalAlat) {
+    if (elCntMasalah) elCntMasalah.textContent = String(items.length);
+    if (elMasalahChips) {
+      if (!items.length) {
+        elMasalahChips.innerHTML = '';
+      } else {
+        var counts = { 'tidak-kirim': 0, terlambat: 0, 'tanpa-data': 0, 'baterai-lemah': 0 };
+        items.forEach(function (it) {
+          if (counts[it.gangguan_kode] !== undefined) counts[it.gangguan_kode] += 1;
+        });
+        var specs = [
+          ['tidak-kirim', 'tidak kirim'],
+          ['terlambat', 'terlambat'],
+          ['tanpa-data', 'tanpa data'],
+          ['baterai-lemah', 'baterai lemah']
+        ];
+        elMasalahChips.innerHTML = specs.filter(function (sp) {
+          return counts[sp[0]] > 0;
+        }).map(function (sp) {
+          return '<span class="masalah-chip is-' + esc(sp[0]) + '">' + counts[sp[0]] + ' ' + esc(sp[1]) + '</span>';
+        }).join('');
+      }
+    }
+    if (!elMasalahChart) return;
+    if (!items.length) {
+      elMasalahChart.innerHTML = (
+        '<div class="masalah-kosong">' +
+        '<svg class="ikon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="m8.5 12.2 2.4 2.4 4.8-5"/></svg>' +
+        '<strong>Semua alat normal</strong>' +
+        '<p>Seluruh ' + totalAlat + ' alat aktif mengirim data dan baterai di atas ambang aman.</p>' +
+        '</div>'
+      );
+      return;
+    }
+    var maxJam = 24;
+    items.forEach(function (it) {
+      if (typeof it.durasi_jam === 'number' && isFinite(it.durasi_jam) && it.durasi_jam > maxJam) {
+        maxJam = it.durasi_jam;
+      }
+    });
+    elMasalahChart.innerHTML = items.map(function (it) {
+      var kode = it.gangguan_kode || 'tidak-kirim';
+      var lblG = it.gangguan_label || it.status || 'Bermasalah';
+      var pctW = (kode === 'tanpa-data' || typeof it.durasi_jam !== 'number' || !isFinite(it.durasi_jam))
+        ? 100
+        : Math.max(14, Math.min(100, (it.durasi_jam / maxJam) * 100));
+      var metaParts = [];
+      if (kode === 'tanpa-data') {
+        metaParts.push(esc('Belum ada riwayat kirim'));
+      } else {
+        metaParts.push(esc('Kirim terakhir: ' + (it.kirim_terakhir_label || '-')));
+      }
+      if (typeof it.tmat_cm === 'number' && isFinite(it.tmat_cm)) {
+        metaParts.push(esc('TMAT ' + num1(it.tmat_cm) + ' cm') + (it.blok_kering ? ' <strong class="nilai-kering">(Kering)</strong>' : ''));
+      }
+      if (typeof it.batt_soc === 'number' && isFinite(it.batt_soc)) {
+        metaParts.push(esc('Baterai ' + num0(it.batt_soc) + '%'));
+      }
+      var ptReg = [it.pt, it.region].filter(Boolean).join(' · ');
+      return (
+        '<div class="masalah-bar-item" role="listitem">' +
+        '<div class="masalah-bar-head">' +
+        '<div class="masalah-nama-wrap">' +
+        '<a class="nama-link" href="/stasiun/' + esc(it.imei) + '">' + esc(it.name) + '</a>' +
+        '<span class="masalah-pt-meta">' + esc(ptReg) + '</span>' +
+        '</div>' +
+        '<span class="masalah-badge is-' + esc(kode) + '">' + esc(lblG) + '</span>' +
+        '</div>' +
+        '<div class="masalah-bar-row">' +
+        '<span class="masalah-bar-track" aria-hidden="true">' +
+        '<span class="masalah-bar-fill is-' + esc(kode) + '" style="width:' + pctW.toFixed(1) + '%"></span>' +
+        '</span>' +
+        '<span class="masalah-durasi is-' + esc(kode) + '">' + esc(it.durasi_teks || 'Belum ada data') + '</span>' +
+        '</div>' +
+        '<div class="masalah-meta">' + metaParts.join(' · ') + '</div>' +
+        '</div>'
+      );
+    }).join('');
   }
 
   function renderPresetButtons() {
@@ -267,13 +464,33 @@
     var d = state.data || {};
     var ptRows = getFilteredPt();
     var alatRows = getFilteredAlat();
+    var bermasalahRows = getFilteredBermasalah();
     var g = computeGroupTotals(ptRows);
+    var periodeLbl = d.periode_label || ((state.hari || 7) + ' hari');
+    var keringLbl = d.batas_kering_label || '<40 cm';
+    var lastUpdEyd = g.last_update_eyd || d.last_update_eyd || g.last_update_tanggal || '-';
+    var areaSuffix = state.area ? (' (' + esc(state.area) + ')') : '';
 
     if (elSubtitle) {
       elSubtitle.textContent = (
         g.total + ' alat · ' + (d.rentang_label || '') + ' · Target ' + (d.jam_target || 0) + ' jam per alat'
       );
     }
+    if (elLastUpdate) {
+      elLastUpdate.textContent = (
+        'Pembaruan terakhir: ' + lastUpdEyd +
+        '. Rata-rata TMAT, curah hujan, dan kelembapan dihitung per alat pada rentang terpilih lalu dirata-ratakan per PT. ' +
+        'Blok Kering dihitung dari TMAT terakhir alat di bawah batas kering aturan.'
+      );
+    }
+    if (elCatatanAmbang && d.catatan_ambang) {
+      elCatatanAmbang.textContent = d.catatan_ambang;
+    }
+    if (elThKering) elThKering.textContent = 'Blok Kering (' + keringLbl + ')';
+    if (elThHujan) elThHujan.textContent = 'Rata-rata Hujan ' + periodeLbl;
+    if (elThAvail) elThAvail.textContent = 'Ketersediaan ' + periodeLbl;
+    if (elThAlatHujan) elThAlatHujan.textContent = 'Hujan (' + periodeLbl + ')';
+
     if (elDari && d.dari) elDari.value = d.dari;
     if (elSampai && d.sampai) elSampai.value = d.sampai;
     if (elKpiAvail) elKpiAvail.textContent = num1(g.ketersediaan_pct) + '%';
@@ -287,28 +504,30 @@
       elKpiRendah.textContent = String(rendahCount);
     }
 
-    // Tabel 1: Ringkasan per PT
+    // Tabel 1: Ringkasan per PT (9 kolom)
     if (elTbodyPt) {
       if (!ptRows.length) {
-        elTbodyPt.innerHTML = '<tr><td colspan="11" class="kosong-panel">Tidak ada data PT pada filter area ini.</td></tr>';
+        elTbodyPt.innerHTML = '<tr><td colspan="9" class="kosong-panel">Tidak ada data PT pada filter area ini.</td></tr>';
       } else {
         elTbodyPt.innerHTML = ptRows.map(function (r) {
           var sel = state.pt && state.pt === r.pt;
-          var mslCls = r.perlu_dicek > 0 ? 'masalah-aktif' : 'teks-redup';
+          var hasIssue = (Number(r.perlu_dicek) || 0) > 0;
+          var rincian = r.ringkasan_bermasalah_rincian !== undefined
+            ? r.ringkasan_bermasalah_rincian
+            : ((r.ringkasan_masalah && r.ringkasan_masalah !== 'Semua alat normal') ? r.ringkasan_masalah : '');
+          var keringN = Number(r.blok_kering) || 0;
           return (
-            '<tr class="baris-pt-klik' + (sel ? ' is-selected' : '') + '" data-pt-row="' + esc(r.pt) + '" ' +
+            '<tr class="baris-pt-klik' + (sel ? ' is-selected' : '') + (hasIssue ? ' is-bermasalah' : '') + '" data-pt-row="' + esc(r.pt) + '" ' +
             'tabindex="0" aria-selected="' + (sel ? 'true' : 'false') + '" title="Klik untuk menyaring tabel detail ke PT ' + esc(r.pt) + '">' +
             '<th scope="row">' + esc(r.pt) + '</th>' +
             '<td>' + esc(r.region) + '</td>' +
             '<td class="v">' + r.total + '</td>' +
-            '<td class="v">' + r.aktif + '</td>' +
-            '<td class="v">' + r.terlambat + '</td>' +
-            '<td class="v">' + r.tidak_kirim + '</td>' +
-            '<td class="v">' + r.baterai_lemah + '</td>' +
-            '<td>' + renderAvailCell(r.ketersediaan_pct, r.ketersediaan_kelas, r.ketersediaan_label) + '</td>' +
-            '<td class="kol-waktu">' + esc(r.update_terakhir_ringkas) + '</td>' +
-            '<td class="kol-teks ' + mslCls + '">' + esc(r.ringkasan_masalah) + '</td>' +
-            '<td class="kol-teks teks-redup">' + esc(r.ringkasan_perhatian || '-') + '</td>' +
+            '<td class="kol-teks">' + bermasalahHtml(r.perlu_dicek, rincian) + '</td>' +
+            '<td class="v">' + (typeof r.tmat_rata_cm === 'number' ? (num1(r.tmat_rata_cm) + ' cm') : '-') + '</td>' +
+            '<td class="v ' + (keringN > 0 ? 'nilai-kering' : '') + '">' + keringN + '</td>' +
+            '<td class="v nilai-hujan">' + (typeof r.hujan_rata_mm === 'number' ? (num1(r.hujan_rata_mm) + ' mm') : '-') + '</td>' +
+            '<td class="v nilai-aman">' + pctRingkas(r.kelembapan_rata_pct) + '</td>' +
+            '<td class="v nilai-tebal">' + pctRingkas(r.ketersediaan_pct) + '</td>' +
             '</tr>'
           );
         }).join('');
@@ -317,22 +536,22 @@
     if (elTfootPt) {
       elTfootPt.innerHTML = (
         '<tr class="baris-total">' +
-        '<th scope="row">Total / Rata-rata</th>' +
-        '<td>' + esc(state.area || 'Semua area') + '</td>' +
+        '<th scope="row" colspan="2">Total / Rata-rata' + areaSuffix + '</th>' +
         '<td class="v">' + g.total + '</td>' +
-        '<td class="v">' + g.aktif + '</td>' +
-        '<td class="v">' + g.terlambat + '</td>' +
-        '<td class="v">' + g.tidak_kirim + '</td>' +
-        '<td class="v">' + g.baterai_lemah + '</td>' +
-        '<td>' + renderAvailCell(g.ketersediaan_pct, g.ketersediaan_kelas, g.ketersediaan_label) + '</td>' +
-        '<td class="kol-waktu">' + esc(g.last_ringkas) + '</td>' +
-        '<td class="kol-teks">' + esc(g.ringkasan_masalah) + '</td>' +
-        '<td class="kol-teks teks-redup">' + esc(g.ringkasan_perhatian || '-') + '</td>' +
+        '<td class="kol-teks">' + bermasalahHtml(g.perlu_dicek, g.ringkasan_bermasalah_rincian) + '</td>' +
+        '<td class="v">' + (typeof g.tmat_rata_cm === 'number' ? (num1(g.tmat_rata_cm) + ' cm') : '-') + '</td>' +
+        '<td class="v ' + (g.blok_kering > 0 ? 'nilai-kering' : '') + '">' + g.blok_kering + '</td>' +
+        '<td class="v nilai-hujan">' + (typeof g.hujan_rata_mm === 'number' ? (num1(g.hujan_rata_mm) + ' mm') : '-') + '</td>' +
+        '<td class="v nilai-aman">' + pctRingkas(g.kelembapan_rata_pct) + '</td>' +
+        '<td class="v nilai-tebal">' + pctRingkas(g.ketersediaan_pct) + '</td>' +
         '</tr>'
       );
     }
 
-    // Tabel 2: Detail per alat
+    // Grafik kanan: Alat bermasalah
+    renderGrafikBermasalah(bermasalahRows, g.total);
+
+    // Tabel 2: Detail per alat (14 kolom)
     if (elCntAlat) elCntAlat.textContent = String(alatRows.length);
     if (elFilterHint) {
       elFilterHint.textContent = state.pt
@@ -341,7 +560,7 @@
     }
     if (elTbodyAlat) {
       if (!alatRows.length) {
-        elTbodyAlat.innerHTML = '<tr><td colspan="11" class="kosong-panel">Tidak ada alat yang cocok dengan filter ini.</td></tr>';
+        elTbodyAlat.innerHTML = '<tr><td colspan="14" class="kosong-panel">Tidak ada alat yang cocok dengan filter ini.</td></tr>';
       } else {
         elTbodyAlat.innerHTML = alatRows.map(function (a) {
           var stHtml = a.status_kelas === 's-aktif'
@@ -353,6 +572,11 @@
           var prhHtml = a.perhatian_teks
             ? '<span class="tag tag-info">' + esc(a.perhatian_teks) + '</span>'
             : '<span class="teks-redup">-</span>';
+          var tmatAkhirHtml = a.tmat_cm !== null
+            ? (a.blok_kering
+              ? ('<span class="nilai-kering">' + num1(a.tmat_cm) + ' cm</span><span class="sub-val nilai-kering">Kering</span>')
+              : (num1(a.tmat_cm) + ' cm'))
+            : '-';
           return (
             '<tr>' +
             '<th scope="row"><a class="nama-link" href="/stasiun/' + esc(a.imei) + '">' + esc(a.name) + '</a>' +
@@ -362,7 +586,10 @@
             '<td class="kol-waktu">' + esc(a.update_terakhir_ringkas) + '</td>' +
             '<td class="v">' + a.jam_tmat + '/' + a.jam_target + '</td>' +
             '<td>' + renderAvailCell(a.ketersediaan_pct, a.ketersediaan_kelas, a.ketersediaan_label) + '</td>' +
-            '<td class="v">' + (a.tmat_cm !== null ? num1(a.tmat_cm) : '-') + '</td>' +
+            '<td class="v">' + tmatAkhirHtml + '</td>' +
+            '<td class="v">' + (typeof a.tmat_rata_cm === 'number' ? (num1(a.tmat_rata_cm) + ' cm') : '-') + '</td>' +
+            '<td class="v nilai-hujan">' + (typeof a.hujan_total_mm === 'number' ? (num1(a.hujan_total_mm) + ' mm') : '-') + '</td>' +
+            '<td class="v nilai-aman">' + pctRingkas(a.kelembapan_rata_pct) + '</td>' +
             '<td class="v">' + (a.batt_soc !== null ? (num0(a.batt_soc) + '%') : '-') + '</td>' +
             '<td class="v">' + (a.rtt_ms !== null ? (num0(a.rtt_ms) + ' ms') : '-') + '</td>' +
             '<td class="kol-teks">' + mslHtml + '</td>' +
@@ -583,66 +810,197 @@
     });
   }
 
-  // Salin gambar PNG mode terang
+  // Pembuat spesifikasi PNG slide (tabel PT, grafik alat bermasalah, dan gabungan kiri-kanan)
+  function buildPtTableSpec(d, ptRows, g) {
+    var periodeLbl = d.periode_label || ((state.hari || 7) + ' hari');
+    var keringLbl = d.batas_kering_label || '<40 cm';
+    var lastUpdEyd = g.last_update_eyd || d.last_update_eyd || g.last_update_tanggal || '-';
+    return {
+      tema: 'laporan-merah',
+      tampilFooterCatatan: false,
+      catatanAtas: 'Pembaruan terakhir: ' + lastUpdEyd + (state.area ? (' · Area: ' + state.area) : ''),
+      catatanBawah: d.catatan_ambang || '',
+      headers: [
+        { label: 'PT', minW: 66 },
+        { label: 'Area', minW: 70 },
+        { label: 'Alat', align: 'right', mono: true, minW: 48 },
+        { label: 'Bermasalah', align: 'left', minW: 155, maxW: 310 },
+        { label: 'Rata-rata\nTMAT', align: 'right', mono: true, minW: 92 },
+        { label: 'Blok Kering\n(' + keringLbl + ')', align: 'right', mono: true, minW: 92 },
+        { label: 'Rata-rata\nHujan ' + periodeLbl, align: 'right', mono: true, minW: 108 },
+        { label: 'Kelembapan', align: 'right', mono: true, minW: 90 },
+        { label: 'Ketersediaan\n' + periodeLbl, align: 'right', mono: true, minW: 96 }
+      ],
+      rows: ptRows.map(function (r) {
+        var perlu = Number(r.perlu_dicek) || 0;
+        var rincian = r.ringkasan_bermasalah_rincian !== undefined
+          ? r.ringkasan_bermasalah_rincian
+          : ((r.ringkasan_masalah && r.ringkasan_masalah !== 'Semua alat normal') ? r.ringkasan_masalah : '');
+        var keringN = Number(r.blok_kering) || 0;
+        var bermasalahCell = perlu > 0
+          ? {
+              text: perlu + ' alat',
+              sub: rincian ? ('(' + rincian + ')') : '',
+              color: '#A61414',
+              subColor: '#A61414'
+            }
+          : { text: '0 alat', color: '#1B5E20' };
+        return {
+          highlightBg: perlu > 0 ? '#FFF7F7' : '',
+          cells: [
+            { text: r.pt, bold: true, color: '#1F2937' },
+            { text: r.region, color: '#4B5563' },
+            { text: String(r.total), color: '#1F2937', mono: true },
+            bermasalahCell,
+            {
+              text: typeof r.tmat_rata_cm === 'number' ? (num1(r.tmat_rata_cm) + ' cm') : '-',
+              color: typeof r.tmat_rata_cm === 'number' ? '#1F2937' : '#5A6570',
+              mono: true
+            },
+            {
+              text: String(keringN),
+              bold: keringN > 0,
+              color: keringN > 0 ? '#A61414' : '#374151',
+              mono: true
+            },
+            {
+              text: typeof r.hujan_rata_mm === 'number' ? (num1(r.hujan_rata_mm) + ' mm') : '-',
+              color: typeof r.hujan_rata_mm === 'number' ? '#1D6FA5' : '#5A6570',
+              mono: true
+            },
+            {
+              text: pctRingkas(r.kelembapan_rata_pct),
+              color: typeof r.kelembapan_rata_pct === 'number' ? '#1B5E20' : '#5A6570',
+              mono: true
+            },
+            {
+              text: pctRingkas(r.ketersediaan_pct),
+              bold: true,
+              color: '#1F2937',
+              mono: true
+            }
+          ]
+        };
+      }),
+      footerRow: [
+        {
+          text: state.area ? ('Total / Rata-rata (' + state.area + ')') : 'Total / Rata-rata',
+          colspan: 2,
+          align: 'left',
+          bold: true,
+          color: '#1F2937'
+        },
+        { text: String(g.total), align: 'right', bold: true, color: '#1F2937', mono: true },
+        g.perlu_dicek > 0
+          ? {
+              text: g.perlu_dicek + ' alat',
+              sub: g.ringkasan_bermasalah_rincian ? ('(' + g.ringkasan_bermasalah_rincian + ')') : '',
+              align: 'left',
+              bold: true,
+              color: '#A61414',
+              subColor: '#A61414',
+              subBold: true
+            }
+          : { text: '0 alat', align: 'left', bold: true, color: '#1B5E20' },
+        {
+          text: typeof g.tmat_rata_cm === 'number' ? (num1(g.tmat_rata_cm) + ' cm') : '-',
+          align: 'right',
+          bold: true,
+          color: typeof g.tmat_rata_cm === 'number' ? '#1F2937' : '#5A6570',
+          mono: true
+        },
+        {
+          text: String(g.blok_kering),
+          align: 'right',
+          bold: true,
+          color: g.blok_kering > 0 ? '#A61414' : '#374151',
+          mono: true
+        },
+        {
+          text: typeof g.hujan_rata_mm === 'number' ? (num1(g.hujan_rata_mm) + ' mm') : '-',
+          align: 'right',
+          bold: true,
+          color: typeof g.hujan_rata_mm === 'number' ? '#1D6FA5' : '#5A6570',
+          mono: true
+        },
+        {
+          text: pctRingkas(g.kelembapan_rata_pct),
+          align: 'right',
+          bold: true,
+          color: typeof g.kelembapan_rata_pct === 'number' ? '#1B5E20' : '#5A6570',
+          mono: true
+        },
+        {
+          text: pctRingkas(g.ketersediaan_pct),
+          align: 'right',
+          bold: true,
+          color: '#1F2937',
+          mono: true
+        }
+      ]
+    };
+  }
+
+  function buildBermasalahChartSpec(d, items, g) {
+    var lastUpdEyd = g.last_update_eyd || d.last_update_eyd || g.last_update_tanggal || '-';
+    return {
+      catatanAtas: 'Pembaruan terakhir: ' + lastUpdEyd + (state.area ? (' · Area: ' + state.area) : ''),
+      judul: 'Alat bermasalah',
+      totalAlat: g.total,
+      items: items,
+      maxItems: 8,
+      width: 520
+    };
+  }
+
   if (elBtnSalinPt) {
     elBtnSalinPt.addEventListener('click', function () {
       if (!window.TMATGambar) return;
       var d = state.data || {};
       var ptRows = getFilteredPt();
       var g = computeGroupTotals(ptRows);
-      var spec = {
-        judul: 'Laporan ketersediaan data per PT',
-        subjudul: (d.rentang_label || '') + ' · Target ' + (d.jam_target || 0) + ' jam per alat · Area: ' + (state.area || 'Semua area'),
-        catatan: 'Masalah khusus tidak kirim, terlambat, tanpa data, dan baterai lemah. Baterai waspada dan sinyal lemah tercatat di kolom perhatian.',
-        headers: [
-          { label: 'PT', minW: 68 },
-          { label: 'Area', minW: 68 },
-          { label: 'Total', align: 'right', mono: true, minW: 48 },
-          { label: 'Aktif', align: 'right', mono: true, minW: 46 },
-          { label: 'Lambat', align: 'right', mono: true, minW: 54 },
-          { label: 'Tidak kirim', align: 'right', mono: true, minW: 72 },
-          { label: 'Baterai', align: 'right', mono: true, minW: 56 },
-          { label: 'Ketersediaan', align: 'right', mono: true, minW: 88 },
-          { label: 'Update terakhir', align: 'right', mono: true, minW: 112 },
-          { label: 'Ringkasan masalah', minW: 150, maxW: 240 },
-          { label: 'Catatan perhatian', minW: 130, maxW: 220 }
-        ],
-        rows: ptRows.map(function (r) {
-          return {
-            cells: [
-              { text: r.pt, bold: true },
-              r.region,
-              String(r.total),
-              String(r.aktif),
-              String(r.terlambat),
-              String(r.tidak_kirim),
-              String(r.baterai_lemah),
-              { text: num1(r.ketersediaan_pct) + '%', tone: r.ketersediaan_kelas, pill: true, align: 'right', mono: true },
-              r.update_terakhir_ringkas,
-              r.ringkasan_masalah,
-              r.ringkasan_perhatian || '-'
-            ]
-          };
-        }),
-        footerRow: [
-          'Total / Rata-rata',
-          state.area || 'Semua area',
-          String(g.total),
-          String(g.aktif),
-          String(g.terlambat),
-          String(g.tidak_kirim),
-          String(g.baterai_lemah),
-          { text: num1(g.ketersediaan_pct) + '%', tone: g.ketersediaan_kelas, align: 'right', mono: true },
-          g.last_ringkas,
-          g.ringkasan_masalah,
-          g.ringkasan_perhatian || '-'
-        ]
-      };
-      var p = window.TMATGambar.renderTabelKeBlob(spec);
+      var p = window.TMATGambar.renderTabelKeBlob(buildPtTableSpec(d, ptRows, g));
       window.TMATGambar.salinAtauPratinjau(p, {
         judul: 'Ringkasan ketersediaan per PT',
         namaFile: 'laporan-pt-' + (d.sampai || 'tmat') + '.png',
         tombolEl: elBtnSalinPt,
+        statusEl: elStatusPt
+      });
+    });
+  }
+
+  if (elBtnSalinMasalah) {
+    elBtnSalinMasalah.addEventListener('click', function () {
+      if (!window.TMATGambar || !window.TMATGambar.renderGrafikBermasalahKeBlob) return;
+      var d = state.data || {};
+      var ptRows = getFilteredPt();
+      var g = computeGroupTotals(ptRows);
+      var items = getFilteredBermasalah();
+      var p = window.TMATGambar.renderGrafikBermasalahKeBlob(buildBermasalahChartSpec(d, items, g));
+      window.TMATGambar.salinAtauPratinjau(p, {
+        judul: 'Grafik durasi gangguan alat bermasalah',
+        namaFile: 'alat-bermasalah-' + (d.sampai || 'tmat') + '.png',
+        tombolEl: elBtnSalinMasalah,
+        statusEl: elStatusMasalah
+      });
+    });
+  }
+
+  if (elBtnSalinSlide) {
+    elBtnSalinSlide.addEventListener('click', function () {
+      if (!window.TMATGambar || !window.TMATGambar.renderGabunganSlideKeBlob) return;
+      var d = state.data || {};
+      var ptRows = getFilteredPt();
+      var g = computeGroupTotals(ptRows);
+      var items = getFilteredBermasalah();
+      var p = window.TMATGambar.renderGabunganSlideKeBlob(
+        buildPtTableSpec(d, ptRows, g),
+        buildBermasalahChartSpec(d, items, g)
+      );
+      window.TMATGambar.salinAtauPratinjau(p, {
+        judul: 'Gabungan slide (Ringkasan per PT dan Alat bermasalah)',
+        namaFile: 'slide-laporan-tmat-' + (d.sampai || 'tmat') + '.png',
+        tombolEl: elBtnSalinSlide,
         statusEl: elStatusPt
       });
     });
@@ -653,6 +1011,8 @@
       if (!window.TMATGambar) return;
       var d = state.data || {};
       var alatRows = getFilteredAlat();
+      var periodeLbl = d.periode_label || ((state.hari || 7) + ' hari');
+      var lastUpdEyd = d.last_update_eyd || formatTglEyd('', d.sampai || '');
       var filterInfo = [];
       if (state.area) filterInfo.push('Area ' + state.area);
       if (state.pt) filterInfo.push('PT ' + state.pt);
@@ -660,33 +1020,55 @@
       if (state.avail) filterInfo.push('Ketersediaan ' + state.avail);
       if (state.masalah) filterInfo.push('Hanya perlu dicek');
       var spec = {
-        judul: 'Detail ketersediaan dan masalah per alat',
-        subjudul: (d.rentang_label || '') + ' · ' + alatRows.length + ' alat' + (filterInfo.length ? (' · ' + filterInfo.join(', ')) : ''),
+        tema: 'laporan-merah',
+        tampilFooterCatatan: false,
+        catatanAtas: 'Pembaruan terakhir: ' + lastUpdEyd + (filterInfo.length ? (' · ' + filterInfo.join(', ')) : ''),
         headers: [
           { label: 'Alat', minW: 135, maxW: 220 },
-          { label: 'PT', minW: 58 },
-          { label: 'Status', minW: 86 },
-          { label: 'Update terakhir', align: 'right', mono: true, minW: 110 },
-          { label: 'Jam', align: 'right', mono: true, minW: 66 },
-          { label: 'Ketersediaan', align: 'right', mono: true, minW: 88 },
-          { label: 'TMAT cm', align: 'right', mono: true, minW: 64 },
-          { label: 'Baterai', align: 'right', mono: true, minW: 58 },
-          { label: 'Masalah (perlu dicek)', minW: 145, maxW: 240 },
-          { label: 'Perhatian', minW: 110, maxW: 190 }
+          { label: 'PT', minW: 64 },
+          { label: 'Status', align: 'center', minW: 88 },
+          { label: 'Ketersediaan\n' + periodeLbl, align: 'right', mono: true, minW: 96 },
+          { label: 'TMAT\nterakhir', align: 'right', mono: true, minW: 86 },
+          { label: 'Rata-rata\nTMAT', align: 'right', mono: true, minW: 86 },
+          { label: 'Hujan\n' + periodeLbl, align: 'right', mono: true, minW: 84 },
+          { label: 'Kelembapan', align: 'right', mono: true, minW: 88 },
+          { label: 'Baterai', align: 'right', mono: true, minW: 64 },
+          { label: 'Masalah (perlu dicek)', minW: 145, maxW: 240 }
         ],
         rows: alatRows.map(function (a) {
+          var statusColor = a.status === 'Aktif' ? '#1B5E20' : (a.status === 'Terlambat' ? '#9A4D00' : '#A61414');
+          var tmatAkhirCell = a.tmat_cm !== null
+            ? (a.blok_kering
+              ? { text: num1(a.tmat_cm) + ' cm', sub: 'Kering', color: '#A61414', subColor: '#A61414', subBold: true, mono: true }
+              : { text: num1(a.tmat_cm) + ' cm', color: '#1F2937', mono: true })
+            : { text: '-', color: '#5A6570', mono: true };
           return {
             cells: [
-              { text: a.name, sub: a.uplink || 'Tanpa uplink', bold: true },
-              { text: a.pt, sub: a.region },
-              { text: a.status, tone: a.status_kelas, pill: true },
-              a.update_terakhir_ringkas,
-              a.jam_tmat + '/' + a.jam_target,
-              { text: num1(a.ketersediaan_pct) + '%', tone: a.ketersediaan_kelas, pill: true, align: 'right', mono: true },
-              a.tmat_cm !== null ? num1(a.tmat_cm) : '-',
-              a.batt_soc !== null ? (num0(a.batt_soc) + '%') : '-',
-              a.masalah_teks || '-',
-              a.perhatian_teks || '-'
+              { text: a.name, sub: a.uplink || 'Tanpa uplink', bold: true, color: '#1F2937' },
+              { text: a.pt, sub: a.region, color: '#1F2937' },
+              { text: a.status, bold: a.status !== 'Aktif', color: statusColor, align: 'center' },
+              { text: pctRingkas(a.ketersediaan_pct), bold: true, color: '#1F2937', mono: true },
+              tmatAkhirCell,
+              {
+                text: typeof a.tmat_rata_cm === 'number' ? (num1(a.tmat_rata_cm) + ' cm') : '-',
+                color: typeof a.tmat_rata_cm === 'number' ? '#1F2937' : '#5A6570',
+                mono: true
+              },
+              {
+                text: typeof a.hujan_total_mm === 'number' ? (num1(a.hujan_total_mm) + ' mm') : '-',
+                color: typeof a.hujan_total_mm === 'number' ? '#1D6FA5' : '#5A6570',
+                mono: true
+              },
+              {
+                text: pctRingkas(a.kelembapan_rata_pct),
+                color: typeof a.kelembapan_rata_pct === 'number' ? '#1B5E20' : '#5A6570',
+                mono: true
+              },
+              { text: a.batt_soc !== null ? (num0(a.batt_soc) + '%') : '-', color: '#1F2937', mono: true },
+              {
+                text: a.masalah_teks || '-',
+                color: a.masalah_teks ? '#A61414' : '#5A6570'
+              }
             ]
           };
         })

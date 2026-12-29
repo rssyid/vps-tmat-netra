@@ -816,25 +816,51 @@ class ServerHttpTest(unittest.TestCase):
         self.assertEqual(status_lap, 200)
         self.assertIn('id="tabel-lap-pt"', body_lap)
         self.assertIn('id="tabel-lap-alat"', body_lap)
+        self.assertIn('id="seksi-lap-masalah"', body_lap)
         self.assertIn('id="btn-salin-lap-pt"', body_lap)
+        self.assertIn('id="btn-salin-lap-masalah"', body_lap)
+        self.assertIn('id="btn-salin-lap-slide"', body_lap)
         self.assertIn('id="btn-salin-lap-alat"', body_lap)
+        self.assertIn('id="lap-catatan-ambang"', body_lap)
         self.assertIn('id="img-copy-modal"', body_lap)
+        self.assertIn('Unduh Excel lengkap (3 sheet)', body_lap)
+        self.assertIn('Blok Kering (&lt;40 cm)', body_lap)
+        self.assertIn('Rata-rata TMAT', body_lap)
+        self.assertIn('Rata-rata Hujan 7 hari', body_lap)
+        self.assertIn('Kelembapan', body_lap)
+        self.assertIn('Ketersediaan 7 hari', body_lap)
+        self.assertIn('colspan="2">Total / Rata-rata', body_lap)
         self.assertNotIn("—", strip_json_scripts(body_lap))
 
         status_lapi, _, body_lapi = self._get("/api/laporan.json?hari=7")
         self.assertEqual(status_lapi, 200)
         l_json = json.loads(body_lapi)
         self.assertEqual(l_json["ringkasan_global"]["total"], 57)
+        self.assertEqual(l_json["periode_label"], "7 hari")
+        self.assertIn("blok_kering", l_json["ringkasan_global"])
+        self.assertIn("alat_bermasalah", l_json)
+        self.assertIn("catatan_ambang", l_json)
+        self.assertIn("last_update_eyd", l_json)
 
         for path_xlsx, expected_sheets in (
             ("/unduh/laporan-pt.xlsx?hari=7", ["Ringkasan per PT"]),
             ("/unduh/laporan-alat.xlsx?hari=7&area=Riau", ["Detail per alat"]),
-            ("/unduh/laporan-lengkap.xlsx?hari=7", ["Ringkasan per PT", "Detail per alat"]),
+            ("/unduh/laporan-lengkap.xlsx?hari=7", ["Ringkasan per PT", "Detail per alat", "Alat bermasalah"]),
         ):
             with urlopen(f"http://127.0.0.1:{self.port}{path_xlsx}", timeout=10) as resp:
                 self.assertEqual(resp.status, 200)
                 wb = load_workbook(BytesIO(resp.read()))
                 self.assertEqual(wb.sheetnames, expected_sheets)
+                for ws_name in expected_sheets:
+                    ws = wb[ws_name]
+                    self.assertTrue(str(ws["A1"].value).startswith("Pembaruan terakhir: "))
+                    self.assertTrue(str(ws["A2"].fill.fgColor.rgb).endswith("A61414"))
+                if "Ringkasan per PT" in expected_sheets:
+                    self.assertEqual(wb["Ringkasan per PT"].max_column, 9)
+                if "Detail per alat" in expected_sheets:
+                    self.assertEqual(wb["Detail per alat"].max_column, 19)
+                if "Alat bermasalah" in expected_sheets:
+                    self.assertEqual(wb["Alat bermasalah"].max_column, 13)
 
         # /analisis + API + 2 Excel + 404
         status_ana, _, body_ana = self._get("/analisis")

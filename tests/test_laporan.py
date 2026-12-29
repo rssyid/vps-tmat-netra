@@ -15,6 +15,7 @@ from ekspor import (
     xlsx_laporan_pt,
 )
 from laporan import (
+    _durasi_rinci,
     bersihkan_seri_sensor,
     build_analisis_payload,
     build_laporan_payload,
@@ -126,6 +127,134 @@ class RentangDanKetersediaanTest(unittest.TestCase):
         self.assertIn("sinyal lemah", by_pt["THIP"]["ringkasan_perhatian"])
         self.assertEqual(by_pt["PTW"]["ketersediaan_pct"], 0.0)
         self.assertEqual(by_pt["PTW"]["tidak_ada_data"], 1)
+        self.assertIn("baterai lemah", by_pt["THIP"]["ringkasan_bermasalah_rincian"])
+        self.assertNotIn("terlambat", by_pt["THIP"]["ringkasan_bermasalah_rincian"])
+        self.assertNotIn("tidak kirim", by_pt["THIP"]["ringkasan_bermasalah_rincian"])
+        conn.close()
+
+    def test_metrik_periode_outlier_blok_kering_dan_bobot_alat(self):
+        conn = _buat_db()
+        now = datetime(2026, 12, 26, 16, 30, tzinfo=timezone.utc)
+        for imei, nama, pt, reg in (
+            ("A1", "PT1 - A1", "PT1", "Kalbar"),
+            ("A2", "PT1 - A2", "PT1", "Kalbar"),
+            ("B1", "PT2 - B1", "PT2", "Riau"),
+        ):
+            conn.execute(
+                "INSERT INTO station VALUES (?,?,?,?,?,?,?)",
+                (imei, nama, reg, pt, pt, "01", _iso(now)),
+            )
+
+        # A1: rata-rata periode di atas -40 (-30.0) TAPI TMAT terakhir -45.0 -> blok_kering = True
+        # Outlier disaring: TMAT +355 dan -250, hujan -5.0, soil 120 dan -1
+        # A2: rata-rata periode -45.0 TAPI TMAT terakhir -35.0 -> blok_kering = False
+        # B1 (1 alat): TMAT -10.0, hujan total 10.0 mm, soil 100.0
+        h0 = datetime(2026, 12, 26, 12, 0, tzinfo=timezone.utc)
+        rows = [
+            # A1: TMAT valid = [-20, -25, -45] (rata -30.0); hujan valid = [2.0, 4.0] (total 6.0); soil valid = [80, 90] (rata 85.0)
+            ("A1", _iso(h0), -20.0, 2.0, 80.0, None, None, 8, 12.6, 90.0, 0.1, 28.0, 40.0, "gsm", _iso(h0)),
+            ("A1", _iso(h0 + timedelta(hours=1)), 355.0, -5.0, 120.0, None, None, 8, 12.6, 90.0, 0.1, 28.0, 40.0, "gsm", _iso(h0 + timedelta(hours=1))),
+            ("A1", _iso(h0 + timedelta(hours=2)), -250.0, None, -1.0, None, None, 8, 12.6, 90.0, 0.1, 28.0, 40.0, "gsm", _iso(h0 + timedelta(hours=2))),
+            ("A1", _iso(h0 + timedelta(hours=3)), -25.0, 4.0, 90.0, None, None, 8, 12.6, 90.0, 0.1, 28.0, 40.0, "gsm", _iso(h0 + timedelta(hours=3))),
+            ("A1", _iso(h0 + timedelta(hours=4)), -45.0, 0.0, None, None, None, 8, 12.6, 90.0, 0.1, 28.0, 40.0, "gsm", _iso(h0 + timedelta(hours=4))),
+            # A2: TMAT valid = [-50, -50, -35] (rata -45.0); hujan valid = [0.0, 0.0] (total 0.0); soil valid = [60, 70] (rata 65.0)
+            ("A2", _iso(h0), -50.0, 0.0, 60.0, None, None, 8, 12.6, 90.0, 0.1, 28.0, 40.0, "gsm", _iso(h0)),
+            ("A2", _iso(h0 + timedelta(hours=1)), -50.0, 0.0, 70.0, None, None, 8, 12.6, 90.0, 0.1, 28.0, 40.0, "gsm", _iso(h0 + timedelta(hours=1))),
+            ("A2", _iso(h0 + timedelta(hours=4)), -35.0, None, None, None, None, 8, 12.6, 90.0, 0.1, 28.0, 40.0, "gsm", _iso(h0 + timedelta(hours=4))),
+            # B1: TMAT valid = [-10, -10] (rata -10.0); hujan valid = [10.0] (total 10.0); soil valid = [100] (rata 100.0)
+            ("B1", _iso(h0 + timedelta(hours=3)), -10.0, 10.0, 100.0, None, None, 8, 12.6, 90.0, 0.1, 28.0, 40.0, "gsm", _iso(h0 + timedelta(hours=3))),
+            ("B1", _iso(h0 + timedelta(hours=4)), -10.0, 0.0, 100.0, None, None, 8, 12.6, 90.0, 0.1, 28.0, 40.0, "gsm", _iso(h0 + timedelta(hours=4))),
+        ]
+        conn.executemany(
+            """INSERT INTO reading (imei, hour_iso, tmat_cm, rain_mm, soil_pct, lat, lon,
+               sat, batt_v, batt_soc, batt_cur, batt_temp, rtt_ms, uplink_mode, collected_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            rows,
+        )
+
+        p1 = build_laporan_payload(conn, hari=1, sekarang=now)
+        self.assertEqual(p1["periode_label"], "24 jam")
+        self.assertEqual(p1["batas_kering_label"], "<40 cm")
+        self.assertEqual(p1["last_update_tanggal"], "26/12/2026")
+
+        by_pt = {r["pt"]: r for r in p1["ringkasan_pt"]}
+        by_alat = {d["imei"]: d for d in p1["detail_alat"]}
+        self.assertTrue(by_alat["A1"]["blok_kering"])
+        self.assertEqual(by_alat["A1"]["tmat_rata_cm"], -30.0)
+        self.assertEqual(by_alat["A1"]["hujan_total_mm"], 6.0)
+        self.assertEqual(by_alat["A1"]["kelembapan_rata_pct"], 85.0)
+        self.assertFalse(by_alat["A2"]["blok_kering"])
+        self.assertEqual(by_alat["A2"]["tmat_rata_cm"], -45.0)
+
+        # PT1: rata-rata dari 2 alat -> TMAT (-30 + -45)/2 = -37.5, Hujan (6 + 0)/2 = 3.0, Soil (85 + 65)/2 = 75.0
+        self.assertEqual(by_pt["PT1"]["blok_kering"], 1)
+        self.assertEqual(by_pt["PT1"]["tmat_rata_cm"], -37.5)
+        self.assertEqual(by_pt["PT1"]["hujan_rata_mm"], 3.0)
+        self.assertEqual(by_pt["PT1"]["kelembapan_rata_pct"], 75.0)
+        self.assertEqual(by_pt["PT2"]["blok_kering"], 0)
+        self.assertEqual(by_pt["PT2"]["tmat_rata_cm"], -10.0)
+
+        # Global tertimbang per alat (3 alat):
+        # TMAT = (-30 + -45 + -10) / 3 = -28.3 (bukan rata-rata PT (-37.5 + -10)/2 = -23.8)
+        # Hujan = (6 + 0 + 10) / 3 = 5.3 (bukan (3 + 10)/2 = 6.5)
+        # Kelembapan = (85 + 65 + 100) / 3 = 83.3 (bukan (75 + 100)/2 = 87.5)
+        g = p1["ringkasan_global"]
+        self.assertEqual(g["blok_kering"], 1)
+        self.assertEqual(g["tmat_rata_cm"], -28.3)
+        self.assertEqual(g["hujan_rata_mm"], 5.3)
+        self.assertEqual(g["kelembapan_rata_pct"], 83.3)
+
+        # Label periode dinamis untuk 7 hari dan rentang kustom
+        p7 = build_laporan_payload(conn, hari=7, sekarang=now)
+        self.assertEqual(p7["periode_label"], "7 hari")
+        pc = build_laporan_payload(conn, dari="2026-12-20", sampai="2026-12-24", sekarang=now)
+        self.assertEqual(pc["periode_label"], "5 hari")
+        conn.close()
+
+    def test_alat_bermasalah_urut_durasi_dan_format_eyd(self):
+        self.assertEqual(_durasi_rinci(None), "Belum ada data")
+        self.assertEqual(_durasi_rinci(5.0), "5 jam")
+        self.assertEqual(_durasi_rinci(51.0), "2 hari 3 jam")
+
+        conn = _buat_db()
+        now = datetime(2026, 12, 26, 16, 30, tzinfo=timezone.utc)
+        for imei, nama, pt, reg in (
+            ("TD", "PT1 - Tanpa Data", "PT1", "Kalbar"),
+            ("TK", "PT1 - Tidak Kirim", "PT1", "Kalbar"),
+            ("TL", "PT2 - Terlambat", "PT2", "Riau"),
+            ("BL", "PT2 - Baterai Lemah", "PT2", "Riau"),
+        ):
+            conn.execute(
+                "INSERT INTO station VALUES (?,?,?,?,?,?,?)",
+                (imei, nama, reg, pt, pt, "01", _iso(now)),
+            )
+
+        rows = [
+            # tidak-kirim: 48 jam lalu
+            ("TK", _iso(now - timedelta(hours=48)), -30.0, 0.0, 75.0, None, None, 8, 12.6, 80.0, 0.1, 28.0, 40.0, "gsm", _iso(now)),
+            # terlambat: 10 jam lalu
+            ("TL", _iso(now - timedelta(hours=10)), -30.0, 0.0, 75.0, None, None, 8, 12.6, 80.0, 0.1, 28.0, 40.0, "gsm", _iso(now)),
+            # baterai-lemah: aktif (1 jam lalu), tetapi SOC 20%
+            ("BL", _iso(now - timedelta(hours=1)), -30.0, 0.0, 75.0, None, None, 8, 12.0, 20.0, 0.1, 28.0, 40.0, "gsm", _iso(now)),
+        ]
+        conn.executemany(
+            """INSERT INTO reading (imei, hour_iso, tmat_cm, rain_mm, soil_pct, lat, lon,
+               sat, batt_v, batt_soc, batt_cur, batt_temp, rtt_ms, uplink_mode, collected_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            rows,
+        )
+
+        p = build_laporan_payload(conn, hari=7, sekarang=now)
+        self.assertEqual([x["imei"] for x in p["alat_bermasalah"]], ["TD", "TK", "TL", "BL"])
+        self.assertEqual(
+            [x["gangguan_kode"] for x in p["alat_bermasalah"]],
+            ["tanpa-data", "tidak-kirim", "terlambat", "baterai-lemah"],
+        )
+        self.assertEqual(p["last_update_eyd"], "26 Desember 2026")
+        self.assertEqual(p["ringkasan_global"]["last_update_eyd"], p["last_update_eyd"])
+        self.assertIn("30%", p["catatan_ambang"])
+        self.assertIn("24 jam", p["catatan_ambang"])
+        self.assertIn("3 sampai 24 jam", p["catatan_ambang"])
         conn.close()
 
 
@@ -417,15 +546,73 @@ class AnalisisSensorTest(unittest.TestCase):
         lp = build_laporan_payload(conn, hari=1, sekarang=now)
         ap = build_analisis_payload(conn, hari=1, sekarang=now)
 
-        wb_pt = load_workbook(BytesIO(xlsx_laporan_pt(lp["ringkasan_pt"], lp["ringkasan_global"])))
+        wb_pt = load_workbook(BytesIO(xlsx_laporan_pt(
+            lp["ringkasan_pt"],
+            lp["ringkasan_global"],
+            periode_label=lp["periode_label"],
+            batas_kering_label=lp["batas_kering_label"],
+            last_update=lp["last_update_eyd"],
+            catatan_ambang=lp["catatan_ambang"],
+        )))
         self.assertEqual(wb_pt.sheetnames, ["Ringkasan per PT"])
-        self.assertEqual(wb_pt.active.max_row, 3)  # header + 1 PT + total
+        ws_pt = wb_pt.active
+        self.assertEqual(ws_pt.max_row, 5)  # pembaruan + header + 1 PT + total + catatan_ambang
+        self.assertTrue(str(ws_pt["A1"].value).startswith("Pembaruan terakhir: "))
+        self.assertTrue(str(ws_pt["A2"].fill.fgColor.rgb).endswith("A61414"))
+        self.assertEqual(
+            [c.value for c in ws_pt[2]],
+            [
+                "PT",
+                "Area",
+                "Alat",
+                "Bermasalah",
+                "Rata-rata\nTMAT",
+                "Blok Kering\n(<40 cm)",
+                "Rata-rata\nHujan 24 jam",
+                "Kelembapan",
+                "Ketersediaan\n24 jam",
+            ],
+        )
+        self.assertEqual(ws_pt["A4"].value, "Total / Rata-rata")
+        self.assertIn("A4:B4", {str(r) for r in ws_pt.merged_cells.ranges})
+        self.assertEqual(ws_pt["A5"].value, lp["catatan_ambang"])
+        self.assertIsInstance(ws_pt["E3"].value, (int, float))
+        self.assertIsInstance(ws_pt["G3"].value, (int, float))
+        self.assertIsInstance(ws_pt["H3"].value, (int, float))
 
-        wb_alat = load_workbook(BytesIO(xlsx_laporan_alat(lp["detail_alat"])))
+        wb_alat = load_workbook(BytesIO(xlsx_laporan_alat(
+            lp["detail_alat"],
+            periode_label=lp["periode_label"],
+            last_update=lp["last_update_eyd"],
+        )))
         self.assertEqual(wb_alat.sheetnames, ["Detail per alat"])
+        ws_alat = wb_alat.active
+        self.assertTrue(str(ws_alat["A1"].value).startswith("Pembaruan terakhir: "))
+        self.assertTrue(str(ws_alat["A2"].fill.fgColor.rgb).endswith("A61414"))
+        headers_alat = [c.value for c in ws_alat[2]]
+        self.assertEqual(len(headers_alat), 19)
+        self.assertIn("Rata-rata\nTMAT", headers_alat)
+        self.assertIn("Total Hujan\n24 jam", headers_alat)
+        self.assertIn("Kelembapan", headers_alat)
+        self.assertIn("Zona TMAT", headers_alat)
 
-        wb_lengkap = load_workbook(BytesIO(xlsx_laporan_lengkap(lp["ringkasan_pt"], lp["detail_alat"], lp["ringkasan_global"])))
-        self.assertEqual(wb_lengkap.sheetnames, ["Ringkasan per PT", "Detail per alat"])
+        wb_lengkap = load_workbook(BytesIO(xlsx_laporan_lengkap(
+            lp["ringkasan_pt"],
+            lp["detail_alat"],
+            lp["ringkasan_global"],
+            periode_label=lp["periode_label"],
+            batas_kering_label=lp["batas_kering_label"],
+            last_update=lp["last_update_eyd"],
+            catatan_ambang=lp["catatan_ambang"],
+            alat_bermasalah=lp["alat_bermasalah"],
+        )))
+        self.assertEqual(wb_lengkap.sheetnames, ["Ringkasan per PT", "Detail per alat", "Alat bermasalah"])
+        for ws_name in wb_lengkap.sheetnames:
+            ws_k = wb_lengkap[ws_name]
+            self.assertTrue(str(ws_k["A1"].value).startswith("Pembaruan terakhir: "))
+            self.assertTrue(str(ws_k["A2"].fill.fgColor.rgb).endswith("A61414"))
+        self.assertEqual(wb_lengkap["Alat bermasalah"].max_column, 13)
+        self.assertEqual(wb_lengkap["Alat bermasalah"]["B3"].value, "Semua alat normal")
 
         wb_ana = load_workbook(BytesIO(xlsx_analisis_ringkasan(ap["ringkasan_alat"])))
         self.assertEqual(wb_ana.sheetnames, ["Analisis sensor"])

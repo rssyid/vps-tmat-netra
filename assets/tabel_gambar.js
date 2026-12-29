@@ -35,12 +35,15 @@
 
   function normCell(cell, colDef) {
     if (cell === null || cell === undefined) {
-      return { text: '', align: (colDef && colDef.align) || 'left', mono: Boolean(colDef && colDef.mono) };
+      return { text: '', sub: '', subColor: '', subBold: false, colspan: 1, align: (colDef && colDef.align) || 'left', mono: Boolean(colDef && colDef.mono) };
     }
     if (typeof cell === 'object') {
       return {
         text: cell.text === null || cell.text === undefined ? '' : String(cell.text),
         sub: cell.sub ? String(cell.sub) : '',
+        subColor: cell.subColor || '',
+        subBold: Boolean(cell.subBold),
+        colspan: Math.max(1, Number(cell.colspan) || 1),
         tone: cell.tone || '',
         pill: Boolean(cell.pill),
         align: cell.align || (colDef && colDef.align) || 'left',
@@ -53,6 +56,9 @@
     return {
       text: String(cell),
       sub: '',
+      subColor: '',
+      subBold: false,
+      colspan: 1,
       tone: '',
       pill: false,
       align: (colDef && colDef.align) || 'left',
@@ -135,7 +141,20 @@
     ctx.closePath();
   }
 
-  function renderTabelKeBlob(spec) {
+  function canvasKeBlob(canvas) {
+    return new Promise(function (resolve, reject) {
+      if (!canvas.toBlob) {
+        reject(new Error('Browser tidak mendukung ekspor PNG.'));
+        return;
+      }
+      canvas.toBlob(function (blob) {
+        if (blob) resolve(blob);
+        else reject(new Error('Gagal membuat gambar PNG.'));
+      }, 'image/png');
+    });
+  }
+
+  function renderTabelKeCanvas(spec) {
     var waitFonts = (document.fonts && document.fonts.ready)
       ? document.fonts.ready.catch(function () { return null; })
       : Promise.resolve();
@@ -145,30 +164,42 @@
       var rows = spec.rows || [];
       var footerRow = spec.footerRow || null;
       var headerTop = spec.headerTop || null;
-      var padX = 22;
-      var padTop = 20;
-      var padBottom = 18;
-      var cellPadX = 10;
-      var cellPadY = 7;
+      var isLaporanMerah = spec.tema === 'laporan-merah';
+      var showFooterNote = spec.tampilFooterCatatan !== false;
+      var topNoteText = spec.catatanAtas ? String(spec.catatanAtas) : '';
+      var bottomNoteText = spec.catatanBawah ? String(spec.catatanBawah) : '';
+      var padX = spec.padX !== undefined ? Number(spec.padX) : (isLaporanMerah ? 16 : 22);
+      var padTop = spec.padTop !== undefined ? Number(spec.padTop) : (isLaporanMerah ? 14 : 20);
+      var padBottom = spec.padBottom !== undefined ? Number(spec.padBottom) : (isLaporanMerah ? 16 : 18);
+      var cellPadX = isLaporanMerah ? 11 : 10;
+      var cellPadY = isLaporanMerah ? 8 : 7;
       var lineH = 15;
-      var subLineH = 13;
+      var subLineH = isLaporanMerah ? 14 : 13;
       var maxLines = spec.maxLines || 3;
       var isCompact = Boolean(spec.compact);
-      if (isCompact) {
+      if (isCompact && !isLaporanMerah) {
         cellPadX = 6;
         cellPadY = 5;
         lineH = 14;
       }
 
       var meas = document.createElement('canvas').getContext('2d');
-      var fontSize = isCompact ? 11 : 11.5;
-      var headFontSize = isCompact ? 10.5 : 11;
+      var fontSize = isCompact ? 11 : (isLaporanMerah ? 12 : 11.5);
+      var headFontSize = isCompact ? 10.5 : (isLaporanMerah ? 11.5 : 11);
+
+      var headerLinesList = headers.map(function (h) {
+        return String(h.label || '').split('\n');
+      });
 
       var colWidths = headers.map(function (h, ci) {
         var minW = h.minW || (isCompact ? 42 : 56);
         var maxW = h.maxW || 260;
         meas.font = '600 ' + headFontSize + 'px ' + FONT_SANS;
-        var need = meas.measureText(String(h.label || '')).width + cellPadX * 2 + 4;
+        var need = 0;
+        headerLinesList[ci].forEach(function (ln) {
+          var lw = meas.measureText(ln).width + cellPadX * 2 + 6;
+          if (lw > need) need = lw;
+        });
         var sampleRows = rows.slice(0, 120);
         for (var r = 0; r < sampleRows.length; r += 1) {
           var row = sampleRows[r];
@@ -178,15 +209,26 @@
           meas.font = (c.bold ? '600 ' : '400 ') + fontSize + 'px ' + (c.mono ? FONT_MONO : FONT_SANS);
           var w = meas.measureText(c.text).width + cellPadX * 2 + (c.pill ? 16 : 4);
           if (c.sub) {
-            meas.font = '400 10px ' + FONT_SANS;
+            meas.font = (c.subBold ? '600 ' : '400 ') + (isLaporanMerah ? '10.5px ' : '10px ') + FONT_SANS;
             w = Math.max(w, meas.measureText(c.sub).width + cellPadX * 2 + 4);
           }
           if (w > need) need = w;
         }
-        if (footerRow && footerRow[ci] !== undefined) {
-          var fc = normCell(footerRow[ci], h);
-          meas.font = '600 ' + fontSize + 'px ' + (fc.mono ? FONT_MONO : FONT_SANS);
-          need = Math.max(need, meas.measureText(fc.text).width + cellPadX * 2 + 6);
+        if (footerRow) {
+          var fCursor = 0;
+          for (var fiw = 0; fiw < footerRow.length; fiw += 1) {
+            var fcw = normCell(footerRow[fiw], headers[fCursor]);
+            var fSpan = Math.max(1, fcw.colspan || 1);
+            if (fSpan === 1 && fCursor === ci) {
+              meas.font = '600 ' + fontSize + 'px ' + (fcw.mono ? FONT_MONO : FONT_SANS);
+              need = Math.max(need, meas.measureText(fcw.text).width + cellPadX * 2 + 6);
+              if (fcw.sub) {
+                meas.font = (fcw.subBold ? '600 ' : '400 ') + (isLaporanMerah ? '10.5px ' : '10px ') + FONT_SANS;
+                need = Math.max(need, meas.measureText(fcw.sub).width + cellPadX * 2 + 6);
+              }
+            }
+            fCursor += fSpan;
+          }
         }
         return Math.max(minW, Math.min(maxW, Math.ceil(need)));
       });
@@ -211,10 +253,18 @@
       var titleH = spec.judul ? 26 : 0;
       var subH = spec.subjudul ? 19 : 0;
       var headBlockH = titleH + subH + (titleH || subH ? 14 : 0);
+      var topNoteH = topNoteText ? 24 : 0;
 
       // Header tabel
+      var maxHeaderLines = headerLinesList.reduce(function (mx, lines) {
+        return Math.max(mx, lines.length);
+      }, 1);
       var topHeadH = headerTop ? 24 : 0;
-      var colHeadH = isCompact ? 28 : 34;
+      var headLineH = 15;
+      var colHeadH = Math.max(
+        isCompact ? 28 : (isLaporanMerah ? 42 : 34),
+        maxHeaderLines * headLineH + (isLaporanMerah ? 18 : 16)
+      );
 
       // Pra-hitung baris dan tinggi
       var prepared = rows.map(function (row) {
@@ -233,27 +283,55 @@
           c.lines = lines;
           return c;
         });
-        return { cells: normCells, height: Math.max(isCompact ? 26 : 30, maxH) };
+        return {
+          cells: normCells,
+          highlightBg: row && row.highlightBg ? String(row.highlightBg) : '',
+          height: Math.max(isCompact ? 26 : (isLaporanMerah ? 34 : 30), maxH)
+        };
       });
 
       var footerH = 0;
       var normFooter = null;
       if (footerRow) {
-        normFooter = headers.map(function (h, ci) {
-          var fc = normCell(footerRow[ci], h);
+        normFooter = [];
+        var footCursor = 0;
+        for (var fci = 0; fci < footerRow.length && footCursor < headers.length; fci += 1) {
+          var hRef = headers[footCursor];
+          var fc = normCell(footerRow[fci], hRef);
+          var fSpan = Math.min(Math.max(1, fc.colspan || 1), headers.length - footCursor);
+          var fWidth = 0;
+          for (var fs = 0; fs < fSpan; fs += 1) {
+            fWidth += colWidths[footCursor + fs];
+          }
           fc.bold = true;
-          var innerW = Math.max(18, colWidths[ci] - cellPadX * 2);
+          fc.colspan = fSpan;
+          fc.width = fWidth;
+          fc.startCol = footCursor;
+          var fInnerW = Math.max(18, fWidth - cellPadX * 2);
           meas.font = '600 ' + fontSize + 'px ' + (fc.mono ? FONT_MONO : FONT_SANS);
-          fc.lines = wrapLines(meas, fc.text, innerW, 2);
-          footerH = Math.max(footerH, fc.lines.length * lineH + cellPadY * 2 + 2);
-          return fc;
-        });
+          fc.lines = wrapLines(meas, fc.text, fInnerW, 2);
+          footerH = Math.max(
+            footerH,
+            fc.lines.length * lineH + (fc.sub ? subLineH : 0) + cellPadY * 2 + 4
+          );
+          normFooter.push(fc);
+          footCursor += fSpan;
+        }
+      }
+
+      var bottomNoteLines = [];
+      var bottomNoteH = 0;
+      if (bottomNoteText) {
+        meas.font = '400 10.5px ' + FONT_SANS;
+        bottomNoteLines = wrapLines(meas, bottomNoteText, Math.max(180, tableW - 2), 3);
+        bottomNoteH = 10 + bottomNoteLines.length * 14;
       }
 
       var bodyH = prepared.reduce(function (acc, r) { return acc + r.height; }, 0);
-      var noteH = 26;
+      var noteH = (showFooterNote && !bottomNoteText) ? 26 : 0;
+      var tableBoxH = topHeadH + colHeadH + bodyH + footerH;
       var totalW = tableW + padX * 2;
-      var totalH = padTop + headBlockH + topHeadH + colHeadH + bodyH + footerH + noteH + padBottom;
+      var totalH = padTop + headBlockH + topNoteH + tableBoxH + bottomNoteH + noteH + padBottom;
 
       // Pilih skala DPI aman agar tidak melebihi batas kanvas browser
       var scale = 2;
@@ -300,6 +378,15 @@
       }
       if (titleH || subH) y += 14;
 
+      if (topNoteText) {
+        ctx.fillStyle = '#5A6570';
+        ctx.font = 'italic 400 12px ' + FONT_SANS;
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'top';
+        ctx.fillText(truncateText(ctx, topNoteText, tableW), padX, y + 2);
+        y += topNoteH;
+      }
+
       var tableStartY = y;
       ctx.textBaseline = 'middle';
 
@@ -335,21 +422,38 @@
       for (var ci = 0; ci < headers.length; ci += 1) {
         var hDef = headers[ci];
         var cw = colWidths[ci];
-        ctx.fillStyle = PALET.headBg;
+        var hLines = headerLinesList[ci];
+        ctx.fillStyle = isLaporanMerah ? '#A61414' : PALET.headBg;
         ctx.fillRect(cx, y, cw, colHeadH);
-        ctx.fillStyle = PALET.ink2;
+        ctx.fillStyle = isLaporanMerah ? '#FFFFFF' : PALET.ink2;
         ctx.font = '600 ' + headFontSize + 'px ' + FONT_SANS;
-        ctx.textAlign = hDef.align === 'right' ? 'right' : (hDef.align === 'center' ? 'center' : 'left');
-        var tx = hDef.align === 'right' ? (cx + cw - cellPadX) : (hDef.align === 'center' ? (cx + cw / 2) : (cx + cellPadX));
-        ctx.fillText(truncateText(ctx, String(hDef.label || ''), cw - cellPadX * 2), tx, y + colHeadH / 2);
+        var hAlign = isLaporanMerah
+          ? (hDef.headAlign || 'center')
+          : (hDef.align === 'right' ? 'right' : (hDef.align === 'center' ? 'center' : 'left'));
+        ctx.textAlign = hAlign;
+        var tx = hAlign === 'right' ? (cx + cw - cellPadX) : (hAlign === 'center' ? (cx + cw / 2) : (cx + cellPadX));
+        var hStartY = y + (colHeadH - hLines.length * headLineH) / 2 + headLineH / 2;
+        for (var hli = 0; hli < hLines.length; hli += 1) {
+          ctx.fillText(truncateText(ctx, hLines[hli], cw - cellPadX * 2), tx, hStartY + hli * headLineH);
+        }
+        if (isLaporanMerah && ci < headers.length - 1) {
+          ctx.strokeStyle = 'rgba(255, 255, 255, 0.28)';
+          ctx.lineWidth = 1;
+          ctx.beginPath();
+          ctx.moveTo(cx + cw - 0.5, y);
+          ctx.lineTo(cx + cw - 0.5, y + colHeadH);
+          ctx.stroke();
+        }
         cx += cw;
       }
-      ctx.strokeStyle = PALET.lineStrong;
-      ctx.lineWidth = 1;
-      ctx.beginPath();
-      ctx.moveTo(padX, y + colHeadH - 0.5);
-      ctx.lineTo(padX + tableW, y + colHeadH - 0.5);
-      ctx.stroke();
+      if (!isLaporanMerah) {
+        ctx.strokeStyle = PALET.lineStrong;
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(padX, y + colHeadH - 0.5);
+        ctx.lineTo(padX + tableW, y + colHeadH - 0.5);
+        ctx.stroke();
+      }
       y += colHeadH;
 
       // Isi baris
@@ -372,7 +476,9 @@
           continue;
         }
 
-        var rowBg = (dataIndex % 2 === 1) ? PALET.zebra : PALET.bg;
+        var rowBg = isLaporanMerah
+          ? (pr.highlightBg || PALET.bg)
+          : ((dataIndex % 2 === 1) ? PALET.zebra : PALET.bg);
         ctx.fillStyle = rowBg;
         ctx.fillRect(padX, y, tableW, pr.height);
         dataIndex += 1;
@@ -408,8 +514,8 @@
             ctx.textAlign = 'center';
             ctx.fillText(pTxt, pX + pW / 2, pY + pH / 2 + 0.5);
             if (cell.sub) {
-              ctx.fillStyle = PALET.muted;
-              ctx.font = '400 10px ' + FONT_SANS;
+              ctx.fillStyle = cell.subColor || PALET.muted;
+              ctx.font = (cell.subBold ? '600 ' : '400 ') + (isLaporanMerah ? '10.5px ' : '10px ') + FONT_SANS;
               ctx.textAlign = textAlign;
               var subTx = textAlign === 'right' ? (rx + wCol - cellPadX) : (textAlign === 'center' ? (rx + wCol / 2) : (rx + cellPadX));
               ctx.fillText(truncateText(ctx, cell.sub, wCol - cellPadX * 2), subTx, pY + pH + 8);
@@ -422,8 +528,8 @@
               ctx.fillText(cell.lines[li], txCell, startY + li * lineH);
             }
             if (cell.sub) {
-              ctx.fillStyle = PALET.muted;
-              ctx.font = '400 10px ' + FONT_SANS;
+              ctx.fillStyle = cell.subColor || PALET.muted;
+              ctx.font = (cell.subBold ? '600 ' : '400 ') + (isLaporanMerah ? '10.5px ' : '10px ') + FONT_SANS;
               ctx.fillText(
                 truncateText(ctx, cell.sub, wCol - cellPadX * 2),
                 txCell,
@@ -432,9 +538,9 @@
             }
           }
 
-          if (isCompact) {
-            ctx.strokeStyle = PALET.line;
-            ctx.lineWidth = 0.7;
+          if ((isCompact || isLaporanMerah) && cj < pr.cells.length - 1) {
+            ctx.strokeStyle = isLaporanMerah ? '#E4E7EA' : PALET.line;
+            ctx.lineWidth = isLaporanMerah ? 1 : 0.7;
             ctx.beginPath();
             ctx.moveTo(rx + wCol - 0.5, y);
             ctx.lineTo(rx + wCol - 0.5, y + pr.height);
@@ -443,38 +549,65 @@
           rx += wCol;
         }
 
-        ctx.strokeStyle = PALET.line;
-        ctx.lineWidth = 1;
-        ctx.beginPath();
-        ctx.moveTo(padX, y + pr.height - 0.5);
-        ctx.lineTo(padX + tableW, y + pr.height - 0.5);
-        ctx.stroke();
+        if (isLaporanMerah && ri < prepared.length - 1) {
+          ctx.strokeStyle = '#EEF1F2';
+          ctx.lineWidth = 1;
+          ctx.beginPath();
+          ctx.moveTo(padX, y + pr.height - 0.5);
+          ctx.lineTo(padX + tableW, y + pr.height - 0.5);
+          ctx.stroke();
+        } else if (!isLaporanMerah) {
+          ctx.strokeStyle = PALET.line;
+          ctx.lineWidth = 1;
+          ctx.beginPath();
+          ctx.moveTo(padX, y + pr.height - 0.5);
+          ctx.lineTo(padX + tableW, y + pr.height - 0.5);
+          ctx.stroke();
+        }
         y += pr.height;
       }
 
       // Baris footer total opsional
       if (normFooter) {
-        ctx.fillStyle = PALET.footerBg;
+        ctx.fillStyle = isLaporanMerah ? '#F3F4F6' : PALET.footerBg;
         ctx.fillRect(padX, y, tableW, footerH);
-        ctx.strokeStyle = PALET.lineStrong;
-        ctx.lineWidth = 1;
+        ctx.strokeStyle = isLaporanMerah ? '#8A939E' : PALET.lineStrong;
+        ctx.lineWidth = isLaporanMerah ? 1.5 : 1;
         ctx.beginPath();
-        ctx.moveTo(padX, y + 0.5);
-        ctx.lineTo(padX + tableW, y + 0.5);
+        ctx.moveTo(padX, y + (isLaporanMerah ? 0.75 : 0.5));
+        ctx.lineTo(padX + tableW, y + (isLaporanMerah ? 0.75 : 0.5));
         ctx.stroke();
         var fx = padX;
         for (var fi = 0; fi < normFooter.length; fi += 1) {
           var fc = normFooter[fi];
-          var fw = colWidths[fi];
+          var fw = fc.width;
           var fTone = fc.tone ? PALET.tones[fc.tone] : null;
-          ctx.fillStyle = fTone ? fTone.fg : PALET.ink;
+          ctx.fillStyle = fc.color || (fTone ? fTone.fg : (isLaporanMerah ? '#1F2937' : PALET.ink));
           ctx.font = '600 ' + fontSize + 'px ' + (fc.mono ? FONT_MONO : FONT_SANS);
           var fAlign = fc.align === 'right' ? 'right' : (fc.align === 'center' ? 'center' : 'left');
           ctx.textAlign = fAlign;
           var ftx = fAlign === 'right' ? (fx + fw - cellPadX) : (fAlign === 'center' ? (fx + fw / 2) : (fx + cellPadX));
-          var fStartY = y + (footerH - fc.lines.length * lineH) / 2 + lineH / 2;
+          var fContentH = fc.lines.length * lineH + (fc.sub ? subLineH : 0);
+          var fStartY = y + (footerH - fContentH) / 2 + lineH / 2;
           for (var fli = 0; fli < fc.lines.length; fli += 1) {
             ctx.fillText(fc.lines[fli], ftx, fStartY + fli * lineH);
+          }
+          if (fc.sub) {
+            ctx.fillStyle = fc.subColor || fc.color || PALET.muted;
+            ctx.font = (fc.subBold ? '600 ' : '400 ') + (isLaporanMerah ? '10.5px ' : '10px ') + FONT_SANS;
+            ctx.fillText(
+              truncateText(ctx, fc.sub, fw - cellPadX * 2),
+              ftx,
+              fStartY + (fc.lines.length - 1) * lineH + subLineH
+            );
+          }
+          if (isLaporanMerah && fi < normFooter.length - 1) {
+            ctx.strokeStyle = '#E4E7EA';
+            ctx.lineWidth = 1;
+            ctx.beginPath();
+            ctx.moveTo(fx + fw - 0.5, y);
+            ctx.lineTo(fx + fw - 0.5, y + footerH);
+            ctx.stroke();
           }
           fx += fw;
         }
@@ -482,26 +615,399 @@
       }
 
       // Bingkai luar tabel
-      ctx.strokeStyle = PALET.lineStrong;
+      ctx.strokeStyle = isLaporanMerah ? '#C9CFD6' : PALET.lineStrong;
       ctx.lineWidth = 1;
       ctx.strokeRect(padX + 0.5, tableStartY + 0.5, tableW - 1, y - tableStartY);
 
-      // Footer gambar
-      ctx.fillStyle = PALET.muted;
+      // Catatan ambang batas di bawah tabel
+      if (bottomNoteLines.length) {
+        ctx.fillStyle = '#5A6570';
+        ctx.font = '400 10.5px ' + FONT_SANS;
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'top';
+        var bny = y + 10;
+        for (var bi = 0; bi < bottomNoteLines.length; bi += 1) {
+          ctx.fillText(bottomNoteLines[bi], padX, bny + bi * 14);
+        }
+      } else if (showFooterNote) {
+        ctx.fillStyle = PALET.muted;
+        ctx.font = '400 10.5px ' + FONT_SANS;
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'bottom';
+        ctx.fillText(spec.catatan || 'Arsip TMAT Netra360 · Sumber data: datalab.netra360.id', padX, totalH - padBottom + 2);
+      }
+
+      return {
+        canvas: canvas,
+        width: totalW,
+        height: totalH,
+        scale: scale,
+        tableStartY: tableStartY,
+        tableBoxH: y - tableStartY,
+        bottomNoteH: bottomNoteH
+      };
+    });
+  }
+
+  function renderTabelKeBlob(spec) {
+    return renderTabelKeCanvas(spec).then(function (res) {
+      return canvasKeBlob(res.canvas);
+    });
+  }
+
+  var GANGGUAN_WARNA = {
+    'tidak-kirim': { bar: '#A61414', pillBg: '#FDECEC', pillFg: '#991B1B' },
+    'tanpa-data': { bar: '#881337', pillBg: '#FCE7F3', pillFg: '#831843' },
+    'terlambat': { bar: '#B45309', pillBg: '#FEF3E6', pillFg: '#9A4D00' },
+    'baterai-lemah': { bar: '#C2410C', pillBg: '#FFF1EB', pillFg: '#9A3412' }
+  };
+
+  function fmtAngkaId(v, dec) {
+    if (typeof v !== 'number' || !isFinite(v)) return '-';
+    return v.toFixed(dec).replace('.', ',');
+  }
+
+  function renderGrafikBermasalahKeCanvas(spec) {
+    var waitFonts = (document.fonts && document.fonts.ready)
+      ? document.fonts.ready.catch(function () { return null; })
+      : Promise.resolve();
+
+    return waitFonts.then(function () {
+      spec = spec || {};
+      var items = spec.items || [];
+      var maxItems = Math.max(1, Number(spec.maxItems) || 8);
+      var visible = items.slice(0, maxItems);
+      var sisa = Math.max(0, items.length - visible.length);
+      var totalAlat = Number(spec.totalAlat) || 0;
+      var topNoteText = spec.catatanAtas ? String(spec.catatanAtas) : '';
+      var padX = spec.padX !== undefined ? Number(spec.padX) : 16;
+      var padTop = spec.padTop !== undefined ? Number(spec.padTop) : 14;
+      var padBottom = spec.padBottom !== undefined ? Number(spec.padBottom) : 16;
+      var panelW = Math.max(400, Number(spec.width) || 520);
+      var innerPadX = 16;
+      var innerW = panelW - innerPadX * 2;
+      var topNoteH = topNoteText ? 24 : 0;
+      var headerH = 52;
+      var itemH = 66;
+      var emptyH = 170;
+      var overflowH = sisa > 0 ? 36 : 0;
+
+      var bodyH = visible.length > 0 ? (visible.length * itemH + overflowH) : emptyH;
+      var minPanelH = Number(spec.minPanelHeight) || 0;
+      var panelH = Math.max(minPanelH, headerH + bodyH);
+      var totalW = panelW + padX * 2;
+      var totalH = padTop + topNoteH + panelH + padBottom;
+
+      var scale = 2;
+      if (totalW * scale > 14000 || totalH * scale > 14000) scale = 1.5;
+      var canvas = document.createElement('canvas');
+      canvas.width = Math.ceil(totalW * scale);
+      canvas.height = Math.ceil(totalH * scale);
+      var ctx = canvas.getContext('2d');
+      ctx.scale(scale, scale);
+
+      ctx.fillStyle = '#FFFFFF';
+      ctx.fillRect(0, 0, totalW, totalH);
+
+      var y = padTop;
+      if (topNoteText) {
+        ctx.fillStyle = '#5A6570';
+        ctx.font = 'italic 400 12px ' + FONT_SANS;
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'top';
+        ctx.fillText(truncateText(ctx, topNoteText, panelW), padX, y + 2);
+        y += topNoteH;
+      }
+
+      var px = padX;
+      var py = y;
+      ctx.fillStyle = '#FFFFFF';
+      ctx.fillRect(px, py, panelW, panelH);
+
+      // Header panel
+      ctx.fillStyle = '#F8F9FA';
+      ctx.fillRect(px, py, panelW, headerH);
+      ctx.strokeStyle = '#E4E7EA';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(px, py + headerH - 0.5);
+      ctx.lineTo(px + panelW, py + headerH - 0.5);
+      ctx.stroke();
+
+      var judul = spec.judul || 'Alat bermasalah';
+      ctx.fillStyle = '#1F2937';
+      ctx.font = '600 13.5px ' + FONT_SANS;
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(judul, px + innerPadX, py + 20);
+      var titleW = ctx.measureText(judul).width;
+
+      // Pil jumlah unit
+      var countTxt = items.length + ' unit';
+      ctx.font = '600 11px ' + FONT_SANS;
+      var cpW = ctx.measureText(countTxt).width + 16;
+      var cpX = px + innerPadX + titleW + 8;
+      var cpY = py + 10;
+      ctx.fillStyle = items.length > 0 ? '#FDECEC' : '#EBF7EE';
+      drawRoundedRect(ctx, cpX, cpY, cpW, 20, 999);
+      ctx.fill();
+      ctx.fillStyle = items.length > 0 ? '#A61414' : '#1B5E20';
+      ctx.textAlign = 'center';
+      ctx.fillText(countTxt, cpX + cpW / 2, cpY + 10.5);
+
+      // Ringkasan kategori di bawah judul
+      var subRingkas = spec.subjudul || '';
+      if (!subRingkas) {
+        if (items.length === 0) {
+          subRingkas = 'Seluruh ' + totalAlat + ' alat aktif mengirim data dan baterai aman.';
+        } else {
+          var cntMap = { 'tanpa-data': 0, 'tidak-kirim': 0, 'terlambat': 0, 'baterai-lemah': 0 };
+          items.forEach(function (it) {
+            if (cntMap[it.gangguan_kode] !== undefined) cntMap[it.gangguan_kode] += 1;
+          });
+          var parts = [];
+          if (cntMap['tidak-kirim']) parts.push(cntMap['tidak-kirim'] + ' tidak kirim');
+          if (cntMap.terlambat) parts.push(cntMap.terlambat + ' terlambat');
+          if (cntMap['tanpa-data']) parts.push(cntMap['tanpa-data'] + ' tanpa data');
+          if (cntMap['baterai-lemah']) parts.push(cntMap['baterai-lemah'] + ' baterai lemah');
+          subRingkas = parts.join(' · ') + ' (urut durasi terlama)';
+        }
+      }
+      ctx.fillStyle = '#5A6570';
       ctx.font = '400 10.5px ' + FONT_SANS;
       ctx.textAlign = 'left';
-      ctx.textBaseline = 'bottom';
-      ctx.fillText(spec.catatan || 'Arsip TMAT Netra360 · Sumber data: datalab.netra360.id', padX, totalH - padBottom + 2);
+      ctx.fillText(truncateText(ctx, subRingkas, innerW), px + innerPadX, py + 39);
 
-      return new Promise(function (resolve, reject) {
-        if (!canvas.toBlob) {
-          reject(new Error('Browser tidak mendukung ekspor PNG.'));
-          return;
+      // Isi panel
+      var cy = py + headerH;
+      if (visible.length === 0) {
+        var boxPad = 20;
+        var boxX = px + boxPad;
+        var boxY = cy + Math.max(20, (panelH - headerH - 110) / 2);
+        var boxW = panelW - boxPad * 2;
+        var boxH = 110;
+        ctx.fillStyle = '#EBF7EE';
+        drawRoundedRect(ctx, boxX, boxY, boxW, boxH, 10);
+        ctx.fill();
+        ctx.strokeStyle = '#B7E1C2';
+        ctx.lineWidth = 1;
+        drawRoundedRect(ctx, boxX + 0.5, boxY + 0.5, boxW - 1, boxH - 1, 10);
+        ctx.stroke();
+
+        // Ikon centang vektor
+        var iconCx = px + panelW / 2;
+        var iconCy = boxY + 32;
+        ctx.strokeStyle = '#1B5E20';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.arc(iconCx, iconCy, 13, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.moveTo(iconCx - 5.5, iconCy + 0.5);
+        ctx.lineTo(iconCx - 1.5, iconCy + 4.5);
+        ctx.lineTo(iconCx + 6, iconCy - 4);
+        ctx.stroke();
+
+        ctx.fillStyle = '#14532D';
+        ctx.font = '600 14px ' + FONT_SANS;
+        ctx.textAlign = 'center';
+        ctx.fillText('Semua alat normal', iconCx, boxY + 64);
+
+        ctx.fillStyle = '#1B5E20';
+        ctx.font = '400 11.5px ' + FONT_SANS;
+        ctx.fillText('Seluruh ' + totalAlat + ' alat aktif dan baterai di atas ambang aman.', iconCx, boxY + 86);
+      } else {
+        var maxJam = 24;
+        visible.forEach(function (it) {
+          if (typeof it.durasi_jam === 'number' && isFinite(it.durasi_jam) && it.durasi_jam > maxJam) {
+            maxJam = it.durasi_jam;
+          }
+        });
+
+        for (var idx = 0; idx < visible.length; idx += 1) {
+          var item = visible[idx];
+          var tema = GANGGUAN_WARNA[item.gangguan_kode] || GANGGUAN_WARNA['tidak-kirim'];
+          var ry = cy + idx * itemH;
+
+          // Garis pemisah tipis antarbaris
+          if (idx > 0) {
+            ctx.strokeStyle = '#EEF1F2';
+            ctx.lineWidth = 1;
+            ctx.beginPath();
+            ctx.moveTo(px + innerPadX, ry + 0.5);
+            ctx.lineTo(px + panelW - innerPadX, ry + 0.5);
+            ctx.stroke();
+          }
+
+          // Baris 1: nama alat + PT/area di kiri, pil kategori di kanan
+          var badgeTxt = item.gangguan_label || 'Bermasalah';
+          ctx.font = '600 10.5px ' + FONT_SANS;
+          var badgeW = ctx.measureText(badgeTxt).width + 14;
+          var badgeX = px + panelW - innerPadX - badgeW;
+          var badgeY = ry + 9;
+          ctx.fillStyle = tema.pillBg;
+          drawRoundedRect(ctx, badgeX, badgeY, badgeW, 18, 999);
+          ctx.fill();
+          ctx.fillStyle = tema.pillFg;
+          ctx.textAlign = 'center';
+          ctx.fillText(badgeTxt, badgeX + badgeW / 2, badgeY + 9.5);
+
+          var nameMaxW = Math.max(120, badgeX - (px + innerPadX) - 10);
+          ctx.fillStyle = '#1F2937';
+          ctx.font = '600 12px ' + FONT_SANS;
+          ctx.textAlign = 'left';
+          var labelName = String(item.name || item.imei || '-');
+          var ptMeta = [item.pt, item.region].filter(Boolean).join(' · ');
+          var nameShown = truncateText(ctx, labelName, nameMaxW);
+          ctx.fillText(nameShown, px + innerPadX, ry + 18);
+          var usedW = ctx.measureText(nameShown).width;
+          if (ptMeta && usedW + 24 < nameMaxW) {
+            ctx.fillStyle = '#6B7280';
+            ctx.font = '400 10.5px ' + FONT_SANS;
+            ctx.fillText(truncateText(ctx, '  ' + ptMeta, nameMaxW - usedW), px + innerPadX + usedW, ry + 18.5);
+          }
+
+          // Baris 2: batang horizontal + durasi monospace kanan
+          var durasiTxt = String(item.durasi_teks || 'Belum ada data');
+          ctx.font = '600 11px ' + FONT_MONO;
+          var durasiReserve = Math.max(108, ctx.measureText(durasiTxt).width + 12);
+          var trackW = Math.max(120, innerW - durasiReserve);
+          var trackX = px + innerPadX;
+          var trackY = ry + 32;
+          var trackH = 9;
+
+          ctx.fillStyle = '#F1F3F5';
+          drawRoundedRect(ctx, trackX, trackY, trackW, trackH, 4);
+          ctx.fill();
+
+          var fillRatio = 1;
+          if (item.gangguan_kode !== 'tanpa-data' && typeof item.durasi_jam === 'number' && isFinite(item.durasi_jam)) {
+            fillRatio = Math.max(0.14, Math.min(1, item.durasi_jam / maxJam));
+          }
+          var fillW = Math.max(14, Math.round(trackW * fillRatio));
+          ctx.fillStyle = tema.bar;
+          drawRoundedRect(ctx, trackX, trackY, fillW, trackH, 4);
+          ctx.fill();
+
+          ctx.fillStyle = tema.pillFg;
+          ctx.font = '600 11px ' + FONT_MONO;
+          ctx.textAlign = 'right';
+          ctx.fillText(durasiTxt, px + panelW - innerPadX, trackY + trackH / 2 + 0.5);
+
+          // Baris 3: metadata ringkas (kirim terakhir, TMAT, baterai)
+          var metaParts = [];
+          if (item.gangguan_kode === 'tanpa-data') {
+            metaParts.push('Belum ada riwayat kirim');
+          } else {
+            metaParts.push('Kirim terakhir: ' + (item.kirim_terakhir_label || '-'));
+          }
+          if (typeof item.tmat_cm === 'number' && isFinite(item.tmat_cm)) {
+            metaParts.push('TMAT ' + fmtAngkaId(item.tmat_cm, 1) + ' cm' + (item.blok_kering ? ' (Kering)' : ''));
+          }
+          if (typeof item.batt_soc === 'number' && isFinite(item.batt_soc)) {
+            metaParts.push('Baterai ' + fmtAngkaId(item.batt_soc, 0) + '%');
+          }
+          ctx.fillStyle = '#4B5563';
+          ctx.font = '400 10px ' + FONT_SANS;
+          ctx.textAlign = 'left';
+          ctx.fillText(truncateText(ctx, metaParts.join(' · '), innerW), px + innerPadX, ry + 53);
         }
-        canvas.toBlob(function (blob) {
-          if (blob) resolve(blob);
-          else reject(new Error('Gagal membuat gambar PNG.'));
-        }, 'image/png');
+
+        if (sisa > 0) {
+          var ovY = py + panelH - overflowH;
+          ctx.fillStyle = '#F8F9FA';
+          ctx.fillRect(px, ovY, panelW, overflowH);
+          ctx.strokeStyle = '#E4E7EA';
+          ctx.lineWidth = 1;
+          ctx.beginPath();
+          ctx.moveTo(px, ovY + 0.5);
+          ctx.lineTo(px + panelW, ovY + 0.5);
+          ctx.stroke();
+
+          ctx.fillStyle = '#4B5563';
+          ctx.font = '500 10.5px ' + FONT_SANS;
+          ctx.textAlign = 'left';
+          ctx.fillText(
+            truncateText(
+              ctx,
+              '+' + sisa + ' alat bermasalah lainnya (total ' + items.length + ' alat). Rincian lengkap di sheet Alat bermasalah.',
+              innerW
+            ),
+            px + innerPadX,
+            ovY + overflowH / 2 + 0.5
+          );
+        }
+      }
+
+      // Bingkai luar panel
+      ctx.strokeStyle = '#C9CFD6';
+      ctx.lineWidth = 1;
+      ctx.strokeRect(px + 0.5, py + 0.5, panelW - 1, panelH - 1);
+
+      return { canvas: canvas, width: totalW, height: totalH, scale: scale };
+    });
+  }
+
+  function renderGrafikBermasalahKeBlob(spec) {
+    return renderGrafikBermasalahKeCanvas(spec).then(function (res) {
+      return canvasKeBlob(res.canvas);
+    });
+  }
+
+  function renderGabunganSlideKeBlob(tableSpec, chartSpec) {
+    var gap = 22;
+    var padX = 16;
+    var padTop = 14;
+    var padBottom = 16;
+    var topNoteText = String((tableSpec && tableSpec.catatanAtas) || (chartSpec && chartSpec.catatanAtas) || '');
+    var topNoteH = topNoteText ? 24 : 0;
+
+    var leftSpec = Object.assign({}, tableSpec, {
+      catatanAtas: '',
+      padX: 0,
+      padTop: 0,
+      padBottom: 0,
+      minWidth: 880
+    });
+
+    return renderTabelKeCanvas(leftSpec).then(function (tRes) {
+      var rightSpec = Object.assign({}, chartSpec, {
+        catatanAtas: '',
+        padX: 0,
+        padTop: 0,
+        padBottom: 0,
+        width: 520,
+        minPanelHeight: tRes.tableBoxH
+      });
+      return renderGrafikBermasalahKeCanvas(rightSpec).then(function (cRes) {
+        var contentH = Math.max(tRes.height, cRes.height);
+        var totalW = padX * 2 + tRes.width + gap + cRes.width;
+        var totalH = padTop + topNoteH + contentH + padBottom;
+        var scale = 2;
+        if (totalW * scale > 14000 || totalH * scale > 14000) scale = 1.5;
+        if (totalW * scale > 14000 || totalH * scale > 14000) scale = 1;
+
+        var canvas = document.createElement('canvas');
+        canvas.width = Math.ceil(totalW * scale);
+        canvas.height = Math.ceil(totalH * scale);
+        var ctx = canvas.getContext('2d');
+        ctx.scale(scale, scale);
+
+        ctx.fillStyle = '#FFFFFF';
+        ctx.fillRect(0, 0, totalW, totalH);
+
+        if (topNoteText) {
+          ctx.fillStyle = '#5A6570';
+          ctx.font = 'italic 400 12px ' + FONT_SANS;
+          ctx.textAlign = 'left';
+          ctx.textBaseline = 'top';
+          ctx.fillText(truncateText(ctx, topNoteText, totalW - padX * 2), padX, padTop + 2);
+        }
+
+        var drawY = padTop + topNoteH;
+        ctx.drawImage(tRes.canvas, padX, drawY, tRes.width, tRes.height);
+        ctx.drawImage(cRes.canvas, padX + tRes.width + gap, drawY, cRes.width, cRes.height);
+        return canvasKeBlob(canvas);
       });
     });
   }
@@ -787,6 +1293,8 @@
 
   window.TMATGambar = {
     renderTabelKeBlob: renderTabelKeBlob,
+    renderGrafikBermasalahKeBlob: renderGrafikBermasalahKeBlob,
+    renderGabunganSlideKeBlob: renderGabunganSlideKeBlob,
     ekstrakDariTabelDom: ekstrakDariTabelDom,
     salinAtauPratinjau: salinAtauPratinjau,
     bukaPratinjau: bukaPratinjau,

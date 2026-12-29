@@ -79,6 +79,7 @@ from laporan import (
     build_analisis_payload,
     build_analisis_stasiun_payload,
     build_laporan_payload,
+    hitung_ringkasan_global_pt,
 )
 
 __all__ = [
@@ -363,6 +364,18 @@ IKON_GAMBAR = (
     '<rect x="2" y="2.5" width="12" height="11" rx="1.5"/>'
     '<circle cx="5.5" cy="6" r="1"/>'
     '<path d="m2.5 11.5 3.3-3.2 2.4 2.3 2.1-2 3.2 3"/>'
+    "</svg>"
+)
+IKON_SLIDE = (
+    '<svg class="ikon" viewBox="0 0 16 16" aria-hidden="true">'
+    '<rect x="1.5" y="2.5" width="13" height="11" rx="1.5"/>'
+    '<path d="M8.5 2.5v11M3.5 6h3M3.5 8.5h3M10.5 6h2M10.5 9h2"/>'
+    "</svg>"
+)
+IKON_CEK = (
+    '<svg class="ikon" viewBox="0 0 24 24" aria-hidden="true">'
+    '<circle cx="12" cy="12" r="9"/>'
+    '<path d="m8.5 12.2 2.4 2.4 4.8-5"/>'
     "</svg>"
 )
 
@@ -2176,21 +2189,131 @@ def _avail_cell_html(pct: float, cls: str, lbl: str) -> str:
     )
 
 
+def _fmt_pct_ringkas(v: float | None) -> str:
+    if v is None:
+        return "-"
+    r = round(float(v), 1)
+    if abs(r - round(r)) < 1e-9:
+        return f"{int(round(r))}%"
+    return f"{num(r)}%"
+
+
+def _bermasalah_cell_html(perlu_dicek: int, rincian: str) -> str:
+    n = int(perlu_dicek or 0)
+    if n <= 0:
+        return '<span class="nilai-aman">0 alat</span>'
+    sub = f'<span class="bermasalah-sub">({esc(rincian)})</span>' if rincian else ""
+    return f'<span class="masalah-aktif">{n} alat{sub}</span>'
+
+
+def _render_grafik_bermasalah_html(
+    items: list[dict[str, Any]],
+    total_alat: int,
+) -> tuple[str, str]:
+    """Render pil ringkasan kategori dan daftar batang horizontal alat bermasalah."""
+    if not items:
+        return (
+            "",
+            f'<div class="masalah-kosong">{IKON_CEK}'
+            f'<strong>Semua alat normal</strong>'
+            f'<p>Seluruh {total_alat} alat aktif mengirim data dan baterai di atas ambang aman.</p></div>',
+        )
+
+    counts = {"tidak-kirim": 0, "terlambat": 0, "tanpa-data": 0, "baterai-lemah": 0}
+    max_jam = 24.0
+    for it in items:
+        kode = str(it.get("gangguan_kode") or "tidak-kirim")
+        if kode in counts:
+            counts[kode] += 1
+        dj = it.get("durasi_jam")
+        if isinstance(dj, (int, float)) and dj > max_jam:
+            max_jam = float(dj)
+
+    chip_specs = [
+        ("tidak-kirim", "tidak kirim"),
+        ("terlambat", "terlambat"),
+        ("tanpa-data", "tanpa data"),
+        ("baterai-lemah", "baterai lemah"),
+    ]
+    chips_html = "".join(
+        f'<span class="masalah-chip is-{kode}">{counts[kode]} {lbl}</span>'
+        for kode, lbl in chip_specs
+        if counts[kode] > 0
+    )
+
+    rows_html: list[str] = []
+    for it in items:
+        kode = str(it.get("gangguan_kode") or "tidak-kirim")
+        lbl_g = str(it.get("gangguan_label") or it.get("status") or "Bermasalah")
+        dj = it.get("durasi_jam")
+        if kode == "tanpa-data" or dj is None:
+            pct_w = 100.0
+        else:
+            pct_w = max(14.0, min(100.0, (float(dj) / max_jam) * 100.0))
+        durasi_teks = str(it.get("durasi_teks") or "Belum ada data")
+        meta_parts: list[str] = []
+        if kode == "tanpa-data":
+            meta_parts.append("Belum ada riwayat kirim")
+        else:
+            meta_parts.append(f"Kirim terakhir: {it.get('kirim_terakhir_label') or '-'}")
+        tmat_v = it.get("tmat_cm")
+        if isinstance(tmat_v, (int, float)):
+            kering_txt = ' <strong class="nilai-kering">(Kering)</strong>' if it.get("blok_kering") else ""
+            meta_parts.append(f"TMAT {num(float(tmat_v))} cm{kering_txt}")
+        batt_v = it.get("batt_soc")
+        if isinstance(batt_v, (int, float)):
+            meta_parts.append(f"Baterai {num(float(batt_v), 0)}%")
+        meta_html = " · ".join(
+            p if "<strong" in p else esc(p)
+            for p in meta_parts
+        )
+        pt_reg = " · ".join(x for x in (str(it.get("pt") or ""), str(it.get("region") or "")) if x)
+        rows_html.append(
+            f'<div class="masalah-bar-item">'
+            f'<div class="masalah-bar-head">'
+            f'<div class="masalah-nama-wrap">'
+            f'<a class="nama-link" href="/stasiun/{esc(it["imei"])}">{esc(it["name"])}</a>'
+            f'<span class="masalah-pt-meta">{esc(pt_reg)}</span>'
+            f'</div>'
+            f'<span class="masalah-badge is-{esc(kode)}">{esc(lbl_g)}</span>'
+            f'</div>'
+            f'<div class="masalah-bar-row">'
+            f'<span class="masalah-bar-track" aria-hidden="true">'
+            f'<span class="masalah-bar-fill is-{esc(kode)}" style="width:{pct_w:.1f}%"></span>'
+            f'</span>'
+            f'<span class="masalah-durasi is-{esc(kode)}">{esc(durasi_teks)}</span>'
+            f'</div>'
+            f'<div class="masalah-meta">{meta_html}</div>'
+            f'</div>'
+        )
+    return chips_html, "".join(rows_html)
+
+
 def halaman_laporan(
     payload: dict[str, Any],
     area: str = "",
     pt: str = "",
     hanya_masalah: bool = False,
 ) -> tuple[str, str]:
-    """Render SSR halaman /laporan (Ringkasan per PT dan Detail per alat)."""
-    g = payload["ringkasan_global"]
+    """Render SSR halaman /laporan (Ringkasan per PT, grafik alat bermasalah, dan Detail per alat)."""
     pt_rows = [r for r in payload["ringkasan_pt"] if (not area or r["region"] == area)]
+    g = hitung_ringkasan_global_pt(pt_rows, payload["sampai"]) if area else payload["ringkasan_global"]
     alat_rows = _filter_laporan_alat(
         payload["detail_alat"], area=area, pt=pt, masalah=hanya_masalah
     )
+    bermasalah_rows = [
+        x for x in (payload.get("alat_bermasalah") or [])
+        if (not area or x["region"] == area)
+    ]
     hari = int(payload.get("hari") or 7)
     dari_s = payload["dari"]
     sampai_s = payload["sampai"]
+    periode_label = payload.get("periode_label") or f"{hari} hari"
+    batas_kering_label = payload.get("batas_kering_label") or "<40 cm"
+    last_update_eyd = g.get("last_update_eyd") or payload.get("last_update_eyd") or g.get("last_update_tanggal") or "-"
+    catatan_ambang = payload.get("catatan_ambang") or ""
+    area_suffix = f" ({esc(area)})" if area else ""
+
     q_lengkap = qs(
         hari=str(hari), area=area, pt=pt, masalah="1" if hanya_masalah else ""
     )
@@ -2206,21 +2329,23 @@ def halaman_laporan(
     )
 
     baris_pt_html = "".join(
-        f'<tr class="baris-pt-klik{" is-selected" if pt == r["pt"] else ""}" '
+        f'<tr class="baris-pt-klik{" is-selected" if pt == r["pt"] else ""}{" is-bermasalah" if r.get("perlu_dicek", 0) > 0 else ""}" '
         f'data-pt-row="{esc(r["pt"])}" tabindex="0" aria-selected="{"true" if pt == r["pt"] else "false"}">'
         f'<th scope="row">{esc(r["pt"])}</th>'
         f'<td>{esc(r["region"])}</td>'
         f'<td class="v">{r["total"]}</td>'
-        f'<td class="v">{r["aktif"]}</td>'
-        f'<td class="v">{r["terlambat"]}</td>'
-        f'<td class="v">{r["tidak_kirim"]}</td>'
-        f'<td class="v">{r["baterai_lemah"]}</td>'
-        f'<td>{_avail_cell_html(r["ketersediaan_pct"], r["ketersediaan_kelas"], r["ketersediaan_label"])}</td>'
-        f'<td class="kol-waktu">{esc(r["update_terakhir_ringkas"])}</td>'
-        f'<td class="kol-teks {"masalah-aktif" if r["perlu_dicek"] > 0 else "teks-redup"}">{esc(r["ringkasan_masalah"])}</td>'
-        f'<td class="kol-teks teks-redup">{esc(r["ringkasan_perhatian"] or "-")}</td>'
+        f'<td class="kol-teks">{_bermasalah_cell_html(r["perlu_dicek"], r.get("ringkasan_bermasalah_rincian") or "")}</td>'
+        f'<td class="v">{(num(r["tmat_rata_cm"]) + " cm") if r.get("tmat_rata_cm") is not None else "-"}</td>'
+        f'<td class="v {"nilai-kering" if r.get("blok_kering", 0) > 0 else ""}">{r.get("blok_kering", 0)}</td>'
+        f'<td class="v nilai-hujan">{(num(r["hujan_rata_mm"]) + " mm") if r.get("hujan_rata_mm") is not None else "-"}</td>'
+        f'<td class="v nilai-aman">{_fmt_pct_ringkas(r.get("kelembapan_rata_pct"))}</td>'
+        f'<td class="v nilai-tebal">{_fmt_pct_ringkas(r.get("ketersediaan_pct"))}</td>'
         "</tr>"
         for r in pt_rows
+    )
+
+    chips_masalah_html, chart_masalah_html = _render_grafik_bermasalah_html(
+        bermasalah_rows, g["total"]
     )
 
     baris_alat_html = "".join(
@@ -2233,13 +2358,21 @@ def halaman_laporan(
         f'<td class="kol-waktu">{esc(a["update_terakhir_ringkas"])}</td>'
         f'<td class="v">{a["jam_tmat"]}/{a["jam_target"]}</td>'
         f'<td>{_avail_cell_html(a["ketersediaan_pct"], a["ketersediaan_kelas"], a["ketersediaan_label"])}</td>'
-        f'<td class="v">{num(a["tmat_cm"]) if a["tmat_cm"] is not None else "-"}</td>'
+        f'<td class="v">{("<span class=\"nilai-kering\">" + num(a["tmat_cm"]) + " cm</span><span class=\"sub-val nilai-kering\">Kering</span>") if (a["tmat_cm"] is not None and a.get("blok_kering")) else ((num(a["tmat_cm"]) + " cm") if a["tmat_cm"] is not None else "-")}</td>'
+        f'<td class="v">{(num(a["tmat_rata_cm"]) + " cm") if a.get("tmat_rata_cm") is not None else "-"}</td>'
+        f'<td class="v nilai-hujan">{(num(a["hujan_total_mm"]) + " mm") if a.get("hujan_total_mm") is not None else "-"}</td>'
+        f'<td class="v nilai-aman">{_fmt_pct_ringkas(a.get("kelembapan_rata_pct"))}</td>'
         f'<td class="v">{num(a["batt_soc"], 0) + "%" if a["batt_soc"] is not None else "-"}</td>'
         f'<td class="v">{num(a["rtt_ms"], 0) + " ms" if a["rtt_ms"] is not None else "-"}</td>'
         f'<td class="kol-teks">{("<span class=\"masalah-aktif\">" + esc(a["masalah_teks"]) + "</span>") if a["masalah_teks"] else "<span class=\"teks-redup\">-</span>"}</td>'
         f'<td class="kol-teks">{("<span class=\"tag tag-info\">" + esc(a["perhatian_teks"]) + "</span>") if a["perhatian_teks"] else "<span class=\"teks-redup\">-</span>"}</td>'
         "</tr>"
         for a in alat_rows
+    )
+
+    rendah_count = sum(
+        1 for x in payload["detail_alat"]
+        if (not area or x["region"] == area) and x["ketersediaan_pct"] < 70.0
     )
 
     preset_btns = "".join(
@@ -2254,7 +2387,8 @@ def halaman_laporan(
 <p class="page-subtitle" id="lap-subtitle">{g["total"]} alat · {esc(payload["rentang_label"])} · Target {payload["jam_target"]} jam per alat</p>
 </div>
 <div class="page-head-actions">
-<a class="btn btn-primary" id="btn-lap-xlsx-lengkap" href="/unduh/laporan-lengkap.xlsx{q_lengkap}">{IKON_UNDUH} Unduh Excel lengkap (2 sheet)</a>
+<button type="button" class="btn" id="btn-salin-lap-slide">{IKON_SLIDE} Salin gabungan slide</button>
+<a class="btn btn-primary" id="btn-lap-xlsx-lengkap" href="/unduh/laporan-lengkap.xlsx{q_lengkap}">{IKON_UNDUH} Unduh Excel lengkap (3 sheet)</a>
 </div>
 </section>
 <form class="rentang-bar" id="form-lap-rentang" method="get" action="/laporan">
@@ -2269,39 +2403,56 @@ def halaman_laporan(
 <div class="sorot-item"><dt>Ketersediaan rata-rata</dt><dd id="lap-kpi-avail">{num(g["ketersediaan_pct"])}%</dd><span class="sorot-sub" id="lap-kpi-avail-sub">{g["jam_tmat_total"]} dari {g["jam_target_total"]} jam</span></div>
 <div class="sorot-item"><dt>Alat aktif</dt><dd id="lap-kpi-aktif">{g["aktif"]}/{g["total"]}</dd><span class="sorot-sub">sesuai ambang aturan</span></div>
 <div class="sorot-item"><dt>Perlu dicek</dt><dd id="lap-kpi-perlu">{g["perlu_dicek"]}</dd><span class="sorot-sub">kirim dan baterai lemah</span></div>
-<div class="sorot-item"><dt>Ketersediaan rendah</dt><dd id="lap-kpi-rendah">{g["alat_rendah_count"]}</dd><span class="sorot-sub">di bawah 70%</span></div>
+<div class="sorot-item"><dt>Ketersediaan rendah</dt><dd id="lap-kpi-rendah">{rendah_count}</dd><span class="sorot-sub">di bawah 70%</span></div>
 </dl>
+<div class="laporan-utama-grid">
 <section class="card seksi" id="seksi-lap-pt">
 <div class="kepala-bagian">
 <div class="seksi-judul"><h2>Ringkasan per PT</h2><span class="cnt">{len(pt_rows)}</span></div>
 <div class="page-head-actions">
-<button type="button" class="btn btn-sm" id="btn-salin-lap-pt">{IKON_GAMBAR} Salin gambar</button>
+<button type="button" class="btn btn-sm" id="btn-salin-lap-pt">{IKON_GAMBAR} Salin tabel</button>
 <a class="btn btn-sm" id="btn-xlsx-lap-pt" href="/unduh/laporan-pt.xlsx{q_pt}">{IKON_UNDUH} Unduh Excel</a>
 </div>
 </div>
-<p class="note">Ketersediaan dihitung dari jam dengan nilai TMAT valid dibagi jam efektif pada rentang terpilih. Jam masa depan hari ini tidak dihitung sebagai data kosong. Ambang warna: Baik mulai 90%, Perhatian 70% sampai 89,9%, Rendah di bawah 70%.</p>
+<p class="note" id="lap-last-update">Pembaruan terakhir: {esc(last_update_eyd)}. Rata-rata TMAT, curah hujan, dan kelembapan dihitung per alat pada rentang terpilih lalu dirata-ratakan per PT. Blok Kering dihitung dari TMAT terakhir alat di bawah batas kering aturan.</p>
 <p class="catatan" id="lap-pt-status" role="status" aria-live="polite"></p>
 <div class="tabel-laporan-wrap"><table class="tabel-laporan" id="tabel-lap-pt">
 <caption class="sr-only">Ringkasan ketersediaan data dan masalah per PT</caption>
 <thead><tr>
-<th scope="col">PT</th><th scope="col">Area</th><th scope="col" class="num">Total</th>
-<th scope="col" class="num">Aktif</th><th scope="col" class="num">Terlambat</th>
-<th scope="col" class="num">Tidak kirim</th><th scope="col" class="num">Baterai lemah</th>
-<th scope="col">Ketersediaan</th><th scope="col">Update terakhir</th>
-<th scope="col">Ringkasan masalah</th><th scope="col">Catatan perhatian</th>
+<th scope="col">PT</th><th scope="col">Area</th><th scope="col" class="num">Alat</th>
+<th scope="col">Bermasalah</th><th scope="col" class="num">Rata-rata TMAT</th>
+<th scope="col" class="num" id="th-lap-kering">Blok Kering ({esc(batas_kering_label)})</th>
+<th scope="col" class="num" id="th-lap-hujan">Rata-rata Hujan {esc(periode_label)}</th>
+<th scope="col" class="num">Kelembapan</th>
+<th scope="col" class="num" id="th-lap-avail">Ketersediaan {esc(periode_label)}</th>
 </tr></thead>
-<tbody id="tbody-lap-pt">{baris_pt_html or '<tr><td colspan="11" class="kosong-panel">Belum ada data PT.</td></tr>'}</tbody>
+<tbody id="tbody-lap-pt">{baris_pt_html or '<tr><td colspan="9" class="kosong-panel">Belum ada data PT.</td></tr>'}</tbody>
 <tfoot id="tfoot-lap-pt"><tr class="baris-total">
-<th scope="row">Total / Rata-rata</th><td>{esc(area or "Semua area")}</td>
-<td class="v">{g["total"]}</td><td class="v">{g["aktif"]}</td><td class="v">{g["terlambat"]}</td>
-<td class="v">{g["tidak_kirim"]}</td><td class="v">{g["baterai_lemah"]}</td>
-<td>{_avail_cell_html(g["ketersediaan_pct"], g["ketersediaan_kelas"], g["ketersediaan_label"])}</td>
-<td class="kol-waktu">{esc(g["update_terakhir_ringkas"])}</td>
-<td class="kol-teks">{esc(g["ringkasan_masalah"])}</td>
-<td class="kol-teks teks-redup">{esc(g["ringkasan_perhatian"] or "-")}</td>
+<th scope="row" colspan="2">Total / Rata-rata{area_suffix}</th>
+<td class="v">{g["total"]}</td>
+<td class="kol-teks">{_bermasalah_cell_html(g["perlu_dicek"], g.get("ringkasan_bermasalah_rincian") or "")}</td>
+<td class="v">{(num(g["tmat_rata_cm"]) + " cm") if g.get("tmat_rata_cm") is not None else "-"}</td>
+<td class="v {"nilai-kering" if g.get("blok_kering", 0) > 0 else ""}">{g.get("blok_kering", 0)}</td>
+<td class="v nilai-hujan">{(num(g["hujan_rata_mm"]) + " mm") if g.get("hujan_rata_mm") is not None else "-"}</td>
+<td class="v nilai-aman">{_fmt_pct_ringkas(g.get("kelembapan_rata_pct"))}</td>
+<td class="v nilai-tebal">{_fmt_pct_ringkas(g.get("ketersediaan_pct"))}</td>
 </tr></tfoot>
 </table></div>
+<p class="note lap-footnote" id="lap-catatan-ambang">{esc(catatan_ambang)}</p>
 </section>
+<section class="card seksi" id="seksi-lap-masalah">
+<div class="kepala-bagian">
+<div class="seksi-judul"><h2>Alat bermasalah</h2><span class="cnt" id="cnt-lap-masalah">{len(bermasalah_rows)}</span></div>
+<div class="page-head-actions">
+<button type="button" class="btn btn-sm" id="btn-salin-lap-masalah">{IKON_GAMBAR} Salin grafik</button>
+</div>
+</div>
+<p class="note">Diurutkan dari durasi gangguan terlama. Gambar slide menampilkan paling banyak 8 alat teratas agar tulisan tetap terbaca.</p>
+<div class="masalah-chips" id="lap-masalah-chips">{chips_masalah_html}</div>
+<p class="catatan" id="lap-masalah-status" role="status" aria-live="polite"></p>
+<div class="masalah-chart" id="lap-masalah-chart" role="list" aria-label="Daftar grafik durasi gangguan alat bermasalah">{chart_masalah_html}</div>
+</section>
+</div>
 <section class="card seksi" id="seksi-lap-alat">
 <div class="kepala-bagian">
 <div class="seksi-judul"><h2>Detail per alat</h2><span class="cnt" id="cnt-lap-alat">{len(alat_rows)}</span></div>
@@ -2347,11 +2498,14 @@ def halaman_laporan(
 <thead><tr>
 <th scope="col">Alat</th><th scope="col">PT</th><th scope="col">Status</th>
 <th scope="col">Update terakhir</th><th scope="col" class="num">Jam valid</th>
-<th scope="col">Ketersediaan</th><th scope="col" class="num">TMAT cm</th>
+<th scope="col">Ketersediaan</th><th scope="col" class="num">TMAT terakhir</th>
+<th scope="col" class="num">Rata-rata TMAT</th>
+<th scope="col" class="num" id="th-lap-alat-hujan">Hujan ({esc(periode_label)})</th>
+<th scope="col" class="num">Kelembapan</th>
 <th scope="col" class="num">Baterai</th><th scope="col" class="num">Jaringan</th>
 <th scope="col">Masalah (perlu dicek)</th><th scope="col">Catatan perhatian</th>
 </tr></thead>
-<tbody id="tbody-lap-alat">{baris_alat_html or '<tr><td colspan="11" class="kosong-panel">Tidak ada alat yang cocok dengan filter ini.</td></tr>'}</tbody>
+<tbody id="tbody-lap-alat">{baris_alat_html or '<tr><td colspan="14" class="kosong-panel">Tidak ada alat yang cocok dengan filter ini.</td></tr>'}</tbody>
 </table></div>
 </section>
 <footer class="kaki"><p>Sumber data dari datalab.netra360.id. Pengelompokan masalah mengikuti aturan.py yang sama dengan beranda dan laporan WhatsApp.</p></footer>
@@ -3239,26 +3393,55 @@ class Handler(BaseHTTPRequestHandler):
                     masalah=masalah, q_cari=q_cari,
                     sort_f=sort_f if sort_f != "default" else "ketersediaan-asc",
                 )
-                g_l = dict(payload_l["ringkasan_global"])
-                if area and pt_rows:
-                    tot_j = sum(r["jam_tmat_total"] for r in pt_rows)
-                    tot_t = sum(r["jam_target_total"] for r in pt_rows)
-                    g_l["total"] = sum(r["total"] for r in pt_rows)
-                    g_l["aktif"] = sum(r["aktif"] for r in pt_rows)
-                    g_l["terlambat"] = sum(r["terlambat"] for r in pt_rows)
-                    g_l["tidak_kirim"] = sum(r["tidak_kirim"] for r in pt_rows)
-                    g_l["tidak_ada_data"] = sum(r["tidak_ada_data"] for r in pt_rows)
-                    g_l["baterai_lemah"] = sum(r["baterai_lemah"] for r in pt_rows)
-                    g_l["perlu_dicek"] = sum(r["perlu_dicek"] for r in pt_rows)
-                    g_l["ketersediaan_pct"] = round((tot_j / tot_t) * 100.0, 1) if tot_t > 0 else 0.0
+                g_l = (
+                    hitung_ringkasan_global_pt(pt_rows, payload_l["sampai"])
+                    if area
+                    else payload_l["ringkasan_global"]
+                )
+                periode_lbl = payload_l.get("periode_label") or f"{hari_lap} hari"
+                kering_lbl = payload_l.get("batas_kering_label") or "<40 cm"
+                last_upd = (
+                    g_l.get("last_update_eyd")
+                    or payload_l.get("last_update_eyd")
+                    or g_l.get("last_update_tanggal")
+                    or payload_l.get("last_update_tanggal")
+                    or ""
+                )
+                catatan_ambang = payload_l.get("catatan_ambang") or ""
+                bermasalah_rows = [
+                    x for x in (payload_l.get("alat_bermasalah") or [])
+                    if (not area or x["region"] == area)
+                ]
                 if path == "/unduh/laporan-pt.xlsx":
-                    data = xlsx_laporan_pt(pt_rows, g_l)
+                    data = xlsx_laporan_pt(
+                        pt_rows,
+                        g_l,
+                        periode_label=periode_lbl,
+                        batas_kering_label=kering_lbl,
+                        last_update=last_upd,
+                        area=area,
+                        catatan_ambang=catatan_ambang,
+                    )
                     nama_xlsx = f"laporan-pt-{payload_l['sampai']}.xlsx"
                 elif path == "/unduh/laporan-alat.xlsx":
-                    data = xlsx_laporan_alat(alat_rows)
+                    data = xlsx_laporan_alat(
+                        alat_rows,
+                        periode_label=periode_lbl,
+                        last_update=last_upd,
+                    )
                     nama_xlsx = f"laporan-alat-{payload_l['sampai']}.xlsx"
                 else:
-                    data = xlsx_laporan_lengkap(pt_rows, alat_rows, g_l)
+                    data = xlsx_laporan_lengkap(
+                        pt_rows,
+                        alat_rows,
+                        g_l,
+                        periode_label=periode_lbl,
+                        batas_kering_label=kering_lbl,
+                        last_update=last_upd,
+                        area=area,
+                        catatan_ambang=catatan_ambang,
+                        alat_bermasalah=bermasalah_rows,
+                    )
                     nama_xlsx = f"laporan-lengkap-{payload_l['sampai']}.xlsx"
                 self.kirim_berkas(
                     data,

@@ -3778,11 +3778,422 @@ tr.grup th {
   background: var(--bg-subtle);
   border-top: 1px solid var(--border-strong);
   border-bottom: 0;
+  color: var(--ink);
 }
 
 .masalah-aktif {
   color: var(--danger);
   font-weight: 500;
+}
+
+.baris-total .masalah-aktif {
+  font-weight: 600;
+}
+
+.bermasalah-sub {
+  display: block;
+  font-size: 12px;
+  font-weight: 400;
+  margin-top: 2px;
+}
+
+.baris-total .bermasalah-sub {
+  font-weight: 600;
+}
+
+.tabel-laporan .nilai-aman,
+.baris-total td.nilai-aman,
+.nilai-aman {
+  color: var(--ok);
+}
+
+.tabel-laporan .nilai-hujan,
+.baris-total td.nilai-hujan,
+.nilai-hujan {
+  color: var(--info);
+}
+
+.tabel-laporan .nilai-kering,
+.baris-total td.nilai-kering,
+.nilai-kering {
+  color: var(--danger);
+  font-weight: 600;
+}
+
+.tabel-laporan .nilai-tebal,
+.baris-total td.nilai-tebal,
+.nilai-tebal {
+  color: var(--ink);
+  font-weight: 600;
+}
+
+#tabel-lap-pt {
+  min-width: 640px;
+  font-size: 12.5px;
+}
+
+#tabel-lap-pt thead th {
+  padding: 9px 6px;
+  font-size: 11px;
+  white-space: normal;
+  line-height: 1.25;
+}
+
+#tabel-lap-pt tbody th,
+#tabel-lap-pt tbody td,
+#tabel-lap-pt tfoot th,
+#tabel-lap-pt tfoot td {
+  padding: 8px 6px;
+}
+
+#tabel-lap-pt td.kol-teks {
+  min-width: 104px;
+  max-width: 155px;
+}
+
+#tabel-lap-pt tbody tr.is-bermasalah th,
+#tabel-lap-pt tbody tr.is-bermasalah td {
+  background: rgba(166, 20, 20, 0.04);
+}
+
+[data-theme="dark"] #tabel-lap-pt tbody tr.is-bermasalah th,
+[data-theme="dark"] #tabel-lap-pt tbody tr.is-bermasalah td {
+  background: rgba(255, 101, 104, 0.07);
+}
+
+#tabel-lap-pt tbody tr.is-bermasalah:hover th,
+#tabel-lap-pt tbody tr.is-bermasalah:hover td {
+  background: var(--bg-subtle);
+}
+
+#tabel-lap-pt tbody tr.is-selected th,
+#tabel-lap-pt tbody tr.is-selected td {
+  background: var(--primary-soft);
+}
+
+.laporan-utama-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 350px;
+  gap: 16px;
+  align-items: start;
+}
+
+.laporan-utama-grid > .seksi {
+  margin: 0;
+  min-width: 0;
+}
+
+@media (max-width: 1380px) {
+  .laporan-utama-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (min-width: 1200px) and (max-width: 1380px) {
+  body.sidebar-collapsed .laporan-utama-grid {
+    grid-template-columns: minmax(0, 1fr) 340px;
+  }
+}
+
+.lap-footnote {
+  margin-top: 10px;
+  margin-bottom: 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--muted);
+}
+
+.masalah-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+
+.masalah-chips:empty {
+  display: none;
+}
+
+.masalah-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 9px;
+  border-radius: var(--r-pill);
+  font-size: 11.5px;
+  font-weight: 500;
+  border: 1px solid transparent;
+}
+
+.masalah-chip.is-tidak-kirim,
+.masalah-badge.is-tidak-kirim {
+  color: #991B1B;
+  background: #FDECEC;
+  border-color: rgba(166, 20, 20, 0.22);
+}
+
+.masalah-chip.is-tanpa-data,
+.masalah-badge.is-tanpa-data {
+  color: #831843;
+  background: #FCE7F3;
+  border-color: rgba(131, 24, 67, 0.22);
+}
+
+.masalah-chip.is-terlambat,
+.masalah-badge.is-terlambat {
+  color: #9A4D00;
+  background: #FEF3E6;
+  border-color: rgba(154, 77, 0, 0.22);
+}
+
+.masalah-chip.is-baterai-lemah,
+.masalah-badge.is-baterai-lemah {
+  color: #9A3412;
+  background: #FFF1EB;
+  border-color: rgba(154, 52, 18, 0.22);
+}
+
+[data-theme="dark"] .masalah-chip.is-tidak-kirim,
+[data-theme="dark"] .masalah-badge.is-tidak-kirim {
+  color: #FCA5A5;
+  background: rgba(239, 68, 68, 0.16);
+  border-color: rgba(239, 68, 68, 0.34);
+}
+
+[data-theme="dark"] .masalah-chip.is-tanpa-data,
+[data-theme="dark"] .masalah-badge.is-tanpa-data {
+  color: #F9A8D4;
+  background: rgba(236, 72, 153, 0.16);
+  border-color: rgba(236, 72, 153, 0.34);
+}
+
+[data-theme="dark"] .masalah-chip.is-terlambat,
+[data-theme="dark"] .masalah-badge.is-terlambat {
+  color: #FCD34D;
+  background: rgba(245, 158, 11, 0.16);
+  border-color: rgba(245, 158, 11, 0.34);
+}
+
+[data-theme="dark"] .masalah-chip.is-baterai-lemah,
+[data-theme="dark"] .masalah-badge.is-baterai-lemah {
+  color: #FDBA74;
+  background: rgba(251, 146, 60, 0.16);
+  border-color: rgba(251, 146, 60, 0.34);
+}
+
+.masalah-chart {
+  display: flex;
+  flex-direction: column;
+  max-height: 540px;
+  overflow-y: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--r-panel);
+  background: var(--bg-card);
+}
+
+.masalah-bar-item {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--border-soft);
+  transition: background 140ms var(--ease-out);
+}
+
+.masalah-bar-item:last-child {
+  border-bottom: 0;
+}
+
+.masalah-bar-item:hover {
+  background: var(--bg-subtle);
+}
+
+.masalah-bar-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.masalah-nama-wrap {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+
+.masalah-nama-wrap .nama-link {
+  color: var(--ink);
+  font-size: 13.5px;
+  font-weight: 600;
+  text-decoration: none;
+}
+
+.masalah-nama-wrap .nama-link:hover {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.masalah-pt-meta {
+  font-size: 12px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.masalah-badge {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 9px;
+  border-radius: var(--r-pill);
+  font-size: 11px;
+  font-weight: 600;
+  border: 1px solid transparent;
+  white-space: nowrap;
+}
+
+.masalah-bar-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.masalah-bar-track {
+  flex: 1 1 auto;
+  height: 9px;
+  border-radius: 4px;
+  background: var(--bg-hover);
+  overflow: hidden;
+}
+
+.masalah-bar-fill {
+  display: block;
+  height: 100%;
+  border-radius: 4px;
+}
+
+.masalah-bar-fill.is-tidak-kirim {
+  background: #A61414;
+}
+
+.masalah-bar-fill.is-tanpa-data {
+  background: #881337;
+}
+
+.masalah-bar-fill.is-terlambat {
+  background: #B45309;
+}
+
+.masalah-bar-fill.is-baterai-lemah {
+  background: #C2410C;
+}
+
+[data-theme="dark"] .masalah-bar-fill.is-tidak-kirim {
+  background: #EF4444;
+}
+
+[data-theme="dark"] .masalah-bar-fill.is-tanpa-data {
+  background: #EC4899;
+}
+
+[data-theme="dark"] .masalah-bar-fill.is-terlambat {
+  background: #F59E0B;
+}
+
+[data-theme="dark"] .masalah-bar-fill.is-baterai-lemah {
+  background: #FB923C;
+}
+
+.masalah-durasi {
+  flex-shrink: 0;
+  min-width: 96px;
+  text-align: right;
+  font-family: var(--mono);
+  font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.masalah-durasi.is-tidak-kirim {
+  color: #991B1B;
+}
+
+.masalah-durasi.is-tanpa-data {
+  color: #831843;
+}
+
+.masalah-durasi.is-terlambat {
+  color: #9A4D00;
+}
+
+.masalah-durasi.is-baterai-lemah {
+  color: #9A3412;
+}
+
+[data-theme="dark"] .masalah-durasi.is-tidak-kirim {
+  color: #FCA5A5;
+}
+
+[data-theme="dark"] .masalah-durasi.is-tanpa-data {
+  color: #F9A8D4;
+}
+
+[data-theme="dark"] .masalah-durasi.is-terlambat {
+  color: #FCD34D;
+}
+
+[data-theme="dark"] .masalah-durasi.is-baterai-lemah {
+  color: #FDBA74;
+}
+
+.masalah-meta {
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--ink-2);
+}
+
+.masalah-kosong {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  gap: 6px;
+  padding: 28px 20px;
+  margin: 14px;
+  border-radius: var(--r-panel);
+  border: 1px solid #B7E1C2;
+  background: #EBF7EE;
+  color: #14532D;
+}
+
+.masalah-kosong .ikon {
+  width: 28px;
+  height: 28px;
+  color: #1B5E20;
+}
+
+.masalah-kosong strong {
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.masalah-kosong p {
+  margin: 0;
+  font-size: 13px;
+  color: #1B5E20;
+}
+
+[data-theme="dark"] .masalah-kosong {
+  border-color: rgba(5, 223, 114, 0.30);
+  background: rgba(5, 223, 114, 0.12);
+  color: #DCFCE7;
+}
+
+[data-theme="dark"] .masalah-kosong .ikon,
+[data-theme="dark"] .masalah-kosong p {
+  color: #86EFAC;
 }
 
 .teks-redup {

@@ -14,6 +14,8 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from aturan import (
+    BULAN,
+    BULAN_SINGKAT,
     NAMA_ZONA,
     WIB,
     AturanAmbang,
@@ -35,6 +37,7 @@ from aturan import (
     status_pengiriman,
     status_sinyal,
     waktu_ringkas,
+    wib,
     zona,
 )
 
@@ -126,6 +129,103 @@ def _label_rentang(dari_s: str, sampai_s: str, hari: int, dari_param: str, sampa
     return f"{label_tanggal_iso(dari_s)} sampai {label_tanggal_iso(sampai_s)}"
 
 
+def _label_periode_kolom(
+    dari_s: str, sampai_s: str, hari: int, dari_param: str, sampai_param: str
+) -> str:
+    if hari == 1 and not _parse_tgl_wib(dari_param) and not _parse_tgl_wib(sampai_param):
+        return "24 jam"
+    try:
+        d1 = datetime.strptime(dari_s, "%Y-%m-%d").date()
+        d2 = datetime.strptime(sampai_s, "%Y-%m-%d").date()
+        n_hari = max(1, (d2 - d1).days + 1)
+        return f"{n_hari} hari"
+    except ValueError:
+        return f"{max(1, int(hari or 7))} hari"
+
+
+def _label_batas_kering(batas_cm: float) -> str:
+    v = abs(float(batas_cm))
+    if abs(v - round(v)) < 1e-9:
+        return f"<{int(round(v))} cm"
+    return f"<{num(v)} cm"
+
+
+def _tanggal_dmy_wib(iso_utc: str | None, fallback_iso_tgl: str) -> str:
+    if iso_utc:
+        try:
+            return wib(iso_utc).strftime("%d/%m/%Y")
+        except ValueError:
+            pass
+    try:
+        return datetime.strptime(fallback_iso_tgl, "%Y-%m-%d").date().strftime("%d/%m/%Y")
+    except ValueError:
+        return fallback_iso_tgl
+
+
+def _fmt_angka_ringkas(nilai: float) -> str:
+    v = float(nilai)
+    if abs(v - round(v)) < 1e-9:
+        return str(int(round(v)))
+    return num(v)
+
+
+def _durasi_rinci(jam: float | None) -> str:
+    """Ubah selisih jam menjadi teks durasi rinci dalam Bahasa Indonesia polos."""
+    if jam is None:
+        return "Belum ada data"
+    if jam < 1.0:
+        return "Kurang dari 1 jam"
+    if jam < 24.0:
+        return f"{int(jam)} jam"
+    hari = int(jam // 24)
+    sisa = int(jam % 24)
+    if sisa > 0:
+        return f"{hari} hari {sisa} jam"
+    return f"{hari} hari"
+
+
+def _tanggal_eyd_wib(iso_utc: str | None, fallback_iso_tgl: str) -> str:
+    """Format tanggal penuh tidak ambigu, misalnya 26 Desember 2026."""
+    if iso_utc:
+        try:
+            dt = wib(iso_utc)
+            return f"{dt.day} {BULAN[dt.month]} {dt.year}"
+        except ValueError:
+            pass
+    return label_tanggal_iso(fallback_iso_tgl)
+
+
+def _waktu_ringkas_eyd(iso_utc: str | None) -> str:
+    """Format waktu ringkas tidak ambigu, misalnya 7 Des 2026 pukul 05.46 WIB."""
+    if not iso_utc:
+        return "Belum ada data"
+    try:
+        dt = wib(iso_utc)
+    except ValueError:
+        return iso_utc
+    return f"{dt.day} {BULAN_SINGKAT[dt.month]} {dt.year} pukul {dt.strftime('%H.%M')} WIB"
+
+
+def _catatan_ambang(a: AturanAmbang) -> str:
+    """Susun catatan ambang batas otomatis sesuai aturan aktif."""
+    aktif = _fmt_angka_ringkas(a.aktif_maks_jam)
+    lambat = _fmt_angka_ringkas(a.terlambat_maks_jam)
+    bat = _fmt_angka_ringkas(a.baterai_lemah_maks)
+    return (
+        f"Catatan: Terlambat berarti alat belum mengirim data lebih dari {aktif} sampai {lambat} jam. "
+        f"Tidak kirim berarti lebih dari {lambat} jam. "
+        f"Baterai lemah berarti daya {bat}% ke bawah."
+    )
+
+
+_URUT_GANGGUAN = {
+    "tanpa-data": 0,
+    "tidak-kirim": 1,
+    "terlambat": 2,
+    "baterai-lemah": 3,
+}
+
+
 def kelas_ketersediaan(pct: float) -> tuple[str, str]:
     """Klasifikasi persentase ketersediaan data TMAT."""
     if pct >= 90.0:
@@ -145,6 +245,96 @@ def _ringkas_hitungan(bagian: list[tuple[int, str]]) -> str:
     return ", ".join(teks)
 
 
+def hitung_ringkasan_global_pt(
+    pt_rows: list[dict[str, Any]],
+    fallback_sampai: str = "",
+) -> dict[str, Any]:
+    """Hitung ringkasan total tertimbang per alat dari daftar baris ringkasan_pt."""
+    g_total = g_aktif = g_lambat = g_tidak = g_kosong = 0
+    g_bat_lemah = g_perlu = g_bat_waspada = g_sinyal_lemah = 0
+    g_blok_kering = g_jam_tmat = g_jam_target = 0
+    g_tmat_sum = g_hujan_sum = g_soil_sum = 0.0
+    g_tmat_cnt = g_hujan_cnt = g_soil_cnt = 0
+    g_last_iso: str | None = None
+
+    for r in pt_rows:
+        g_total += int(r.get("total") or 0)
+        g_aktif += int(r.get("aktif") or 0)
+        g_lambat += int(r.get("terlambat") or 0)
+        g_tidak += int(r.get("tidak_kirim") or 0)
+        g_kosong += int(r.get("tidak_ada_data") or 0)
+        g_bat_lemah += int(r.get("baterai_lemah") or 0)
+        g_perlu += int(r.get("perlu_dicek") or 0)
+        g_bat_waspada += int(r.get("baterai_waspada") or 0)
+        g_sinyal_lemah += int(r.get("sinyal_lemah") or 0)
+        g_blok_kering += int(r.get("blok_kering") or 0)
+        g_jam_tmat += int(r.get("jam_tmat_total") or 0)
+        g_jam_target += int(r.get("jam_target_total") or 0)
+        t_cnt = int(r.get("tmat_valid_count") or 0)
+        if t_cnt > 0:
+            g_tmat_sum += float(r.get("tmat_sum") or 0.0)
+            g_tmat_cnt += t_cnt
+        h_cnt = int(r.get("hujan_valid_count") or 0)
+        if h_cnt > 0:
+            g_hujan_sum += float(r.get("hujan_sum") or 0.0)
+            g_hujan_cnt += h_cnt
+        s_cnt = int(r.get("kelembapan_valid_count") or 0)
+        if s_cnt > 0:
+            g_soil_sum += float(r.get("kelembapan_sum") or 0.0)
+            g_soil_cnt += s_cnt
+        last_pt = r.get("update_terakhir_iso")
+        if last_pt and (g_last_iso is None or last_pt > g_last_iso):
+            g_last_iso = last_pt
+
+    g_pct = round((g_jam_tmat / g_jam_target) * 100.0, 1) if g_jam_target > 0 else 0.0
+    g_pct_lbl, g_pct_cls = kelas_ketersediaan(g_pct)
+    g_msl = _ringkas_hitungan(
+        [
+            (g_tidak, "tidak kirim"),
+            (g_lambat, "terlambat"),
+            (g_kosong, "tanpa data"),
+            (g_bat_lemah, "baterai lemah"),
+        ]
+    )
+    g_prh = _ringkas_hitungan(
+        [(g_bat_waspada, "baterai waspada"), (g_sinyal_lemah, "sinyal lemah")]
+    )
+    return {
+        "total": g_total,
+        "aktif": g_aktif,
+        "terlambat": g_lambat,
+        "tidak_kirim": g_tidak,
+        "tidak_ada_data": g_kosong,
+        "baterai_lemah": g_bat_lemah,
+        "perlu_dicek": g_perlu,
+        "baterai_waspada": g_bat_waspada,
+        "sinyal_lemah": g_sinyal_lemah,
+        "blok_kering": g_blok_kering,
+        "tmat_rata_cm": round(g_tmat_sum / g_tmat_cnt, 1) if g_tmat_cnt > 0 else None,
+        "tmat_sum": round(g_tmat_sum, 4),
+        "tmat_valid_count": g_tmat_cnt,
+        "hujan_rata_mm": round(g_hujan_sum / g_hujan_cnt, 1) if g_hujan_cnt > 0 else None,
+        "hujan_sum": round(g_hujan_sum, 4),
+        "hujan_valid_count": g_hujan_cnt,
+        "kelembapan_rata_pct": round(g_soil_sum / g_soil_cnt, 1) if g_soil_cnt > 0 else None,
+        "kelembapan_sum": round(g_soil_sum, 4),
+        "kelembapan_valid_count": g_soil_cnt,
+        "jam_tmat_total": g_jam_tmat,
+        "jam_target_total": g_jam_target,
+        "ketersediaan_pct": g_pct,
+        "ketersediaan_label": g_pct_lbl,
+        "ketersediaan_kelas": g_pct_cls,
+        "update_terakhir_iso": g_last_iso,
+        "update_terakhir_label": label_lengkap(g_last_iso) if g_last_iso else "Belum ada data",
+        "update_terakhir_ringkas": waktu_ringkas(g_last_iso) if g_last_iso else "Belum ada",
+        "last_update_tanggal": _tanggal_dmy_wib(g_last_iso, fallback_sampai),
+        "last_update_eyd": _tanggal_eyd_wib(g_last_iso, fallback_sampai),
+        "ringkasan_bermasalah_rincian": g_msl,
+        "ringkasan_masalah": g_msl or "Semua alat normal",
+        "ringkasan_perhatian": g_prh,
+    }
+
+
 def build_laporan_payload(
     conn: sqlite3.Connection,
     dari: str = "",
@@ -152,34 +342,40 @@ def build_laporan_payload(
     hari: int = 7,
     sekarang: datetime | None = None,
     aturan: AturanAmbang | None = None,
+    aturan_analisis: AturanAnalisis | None = None,
 ) -> dict[str, Any]:
     """Bangun payload lengkap untuk halaman /laporan dan /api/laporan.json."""
     sekarang = sekarang or datetime.now(timezone.utc)
     a = aturan if aturan is not None else muat_aturan()
+    aa = aturan_analisis if aturan_analisis is not None else muat_aturan_analisis()
     dari_iso, sampai_iso, dari_s, sampai_s, jam_target = rentang_efektif(
         conn, dari=dari, sampai=sampai, hari=hari, sekarang=sekarang
     )
     rentang_label = _label_rentang(dari_s, sampai_s, hari, dari, sampai)
+    periode_label = _label_periode_kolom(dari_s, sampai_s, hari, dari, sampai)
+    batas_kering_label = _label_batas_kering(a.tmat_kering_batas)
 
     agg_rows = conn.execute(
         """SELECT imei,
                   COUNT(DISTINCT CASE WHEN tmat_cm IS NOT NULL THEN hour_iso END) AS jam_tmat,
-                  COUNT(DISTINCT hour_iso) AS jam_baris
+                  COUNT(DISTINCT hour_iso) AS jam_baris,
+                  AVG(CASE WHEN tmat_cm IS NOT NULL AND tmat_cm >= ? AND tmat_cm <= ? THEN tmat_cm END) AS tmat_rata_cm,
+                  SUM(CASE WHEN rain_mm IS NOT NULL AND rain_mm >= 0.0 THEN rain_mm END) AS hujan_total_mm,
+                  COUNT(CASE WHEN rain_mm IS NOT NULL AND rain_mm >= 0.0 THEN 1 END) AS jam_hujan,
+                  AVG(CASE WHEN soil_pct IS NOT NULL AND soil_pct >= 0.0 AND soil_pct <= 100.0 THEN soil_pct END) AS kelembapan_rata_pct
            FROM reading
            WHERE hour_iso >= ? AND hour_iso < ?
            GROUP BY imei""",
-        (dari_iso, sampai_iso),
+        (aa.tmat_min_cm, aa.tmat_maks_cm, dari_iso, sampai_iso),
     ).fetchall()
-    agg_tmat = {r["imei"]: int(r["jam_tmat"] or 0) for r in agg_rows}
+    agg_map = {str(r["imei"]): r for r in agg_rows}
 
     stasiun = muat_stasiun(conn)
     detail_alat: list[dict[str, Any]] = []
+    alat_bermasalah: list[dict[str, Any]] = []
     pt_buckets: dict[str, dict[str, Any]] = {}
 
-    g_aktif = g_lambat = g_tidak = g_kosong = 0
-    g_bat_lemah = g_perlu = g_bat_waspada = g_sinyal_lemah = 0
-    g_jam_tmat = g_jam_target = g_baik = g_rendah = 0
-    g_last_iso: str | None = None
+    g_baik = g_rendah = 0
 
     for s in stasiun:
         imei = str(s["imei"])
@@ -193,7 +389,25 @@ def build_laporan_payload(
         masalah_raw = masalah_alat(conn, s, sekarang, a)
         perhatian_raw = indikator_perhatian(conn, s, a)
 
-        jam_tmat = min(jam_target, agg_tmat.get(imei, 0))
+        agg_r = agg_map.get(imei)
+        jam_tmat = min(jam_target, int(agg_r["jam_tmat"] or 0)) if agg_r is not None else 0
+        tmat_avg_raw = (
+            float(agg_r["tmat_rata_cm"])
+            if agg_r is not None and agg_r["tmat_rata_cm"] is not None
+            else None
+        )
+        jam_hujan = int(agg_r["jam_hujan"] or 0) if agg_r is not None else 0
+        hujan_tot_raw = (
+            float(agg_r["hujan_total_mm"])
+            if agg_r is not None and jam_hujan > 0 and agg_r["hujan_total_mm"] is not None
+            else None
+        )
+        soil_avg_raw = (
+            float(agg_r["kelembapan_rata_pct"])
+            if agg_r is not None and agg_r["kelembapan_rata_pct"] is not None
+            else None
+        )
+
         pct = round((jam_tmat / jam_target) * 100.0, 1) if jam_target > 0 else 0.0
         pct_lbl, pct_cls = kelas_ketersediaan(pct)
 
@@ -201,15 +415,25 @@ def build_laporan_payload(
         is_bat_lemah = cls_b == "s-tidak"
         is_bat_waspada = cls_b == "s-lambat"
         is_sinyal_lemah = cls_s == "s-tidak"
+        z = zona(s["nilai_terakhir"], a)
+        is_kering = z == "kering"
 
         masalah_list = [
-            {"teks": m[0], "kelas": m[1], "waktu": m[2], "sejak": m[3], "kategori": m[4]}
+            {
+                "teks": m[0],
+                "kelas": m[1],
+                "waktu": m[2],
+                "sejak": m[3],
+                "sejak_iso": m[4],
+                "kategori": m[4],
+            }
             for m in masalah_raw
         ]
         perhatian_list = [
             {"teks": p[0], "kelas": p[1], "waktu": p[2], "sejak": p[3], "sejak_iso": p[4]}
             for p in perhatian_raw
         ]
+        masalah_teks = ", ".join(m["teks"] for m in masalah_list)
 
         detail_alat.append(
             {
@@ -230,7 +454,12 @@ def build_laporan_payload(
                 "ketersediaan_label": pct_lbl,
                 "ketersediaan_kelas": pct_cls,
                 "tmat_cm": s["nilai_terakhir"],
-                "zona": zona(s["nilai_terakhir"], a),
+                "zona": z,
+                "zona_label": NAMA_ZONA[z],
+                "blok_kering": is_kering,
+                "tmat_rata_cm": round(tmat_avg_raw, 1) if tmat_avg_raw is not None else None,
+                "hujan_total_mm": round(hujan_tot_raw, 1) if hujan_tot_raw is not None else None,
+                "kelembapan_rata_pct": round(soil_avg_raw, 1) if soil_avg_raw is not None else None,
                 "batt_soc": s["batt_soc"],
                 "batt_label": lbl_b,
                 "batt_kelas": cls_b,
@@ -238,38 +467,79 @@ def build_laporan_payload(
                 "sinyal_label": lbl_s,
                 "sinyal_kelas": cls_s,
                 "perlu_dicek": perlu,
-                "masalah_teks": ", ".join(m["teks"] for m in masalah_list),
+                "masalah_teks": masalah_teks,
                 "perhatian_teks": ", ".join(p["teks"] for p in perhatian_list),
                 "masalah": masalah_list,
                 "perhatian": perhatian_list,
             }
         )
 
-        # Agregasi global
-        if status_lbl == "Aktif":
-            g_aktif += 1
-        elif status_lbl == "Terlambat":
-            g_lambat += 1
-        elif status_lbl == "Tidak kirim":
-            g_tidak += 1
-        else:
-            g_kosong += 1
-        if is_bat_lemah:
-            g_bat_lemah += 1
         if perlu:
-            g_perlu += 1
-        if is_bat_waspada:
-            g_bat_waspada += 1
-        if is_sinyal_lemah:
-            g_sinyal_lemah += 1
+            if status_lbl == "Tidak ada data":
+                g_kode = "tanpa-data"
+                g_label = "Tanpa data"
+                g_sejak_iso = ""
+                g_durasi_jam: float | None = None
+            elif status_lbl == "Tidak kirim":
+                g_kode = "tidak-kirim"
+                g_label = "Tidak kirim"
+                g_sejak_iso = terakhir_iso or ""
+                g_durasi_jam = (
+                    round(max(0.0, (sekarang - parse_hour(g_sejak_iso)).total_seconds() / 3600.0), 1)
+                    if g_sejak_iso
+                    else None
+                )
+            elif status_lbl == "Terlambat":
+                g_kode = "terlambat"
+                g_label = "Terlambat"
+                g_sejak_iso = terakhir_iso or ""
+                g_durasi_jam = (
+                    round(max(0.0, (sekarang - parse_hour(g_sejak_iso)).total_seconds() / 3600.0), 1)
+                    if g_sejak_iso
+                    else None
+                )
+            else:
+                g_kode = "baterai-lemah"
+                g_label = (
+                    f"Baterai {num(s['batt_soc'], 0)}%"
+                    if s["batt_soc"] is not None
+                    else "Baterai lemah"
+                )
+                g_sejak_iso = next((m[4] for m in masalah_raw if m[4]), "") or (terakhir_iso or "")
+                g_durasi_jam = (
+                    round(max(0.0, (sekarang - parse_hour(g_sejak_iso)).total_seconds() / 3600.0), 1)
+                    if g_sejak_iso
+                    else None
+                )
+            alat_bermasalah.append(
+                {
+                    "imei": imei,
+                    "name": s["name"],
+                    "pt": pt_n,
+                    "region": reg,
+                    "uplink": (s["uplink_mode"] or "").upper(),
+                    "status": status_lbl,
+                    "gangguan_kode": g_kode,
+                    "gangguan_label": g_label,
+                    "baterai_ikut_lemah": bool(is_bat_lemah and g_kode != "baterai-lemah"),
+                    "durasi_jam": g_durasi_jam,
+                    "durasi_teks": _durasi_rinci(g_durasi_jam),
+                    "sejak_iso": g_sejak_iso,
+                    "update_terakhir_iso": terakhir_iso,
+                    "kirim_terakhir_label": _waktu_ringkas_eyd(terakhir_iso),
+                    "tmat_cm": s["nilai_terakhir"],
+                    "blok_kering": is_kering,
+                    "zona_label": NAMA_ZONA[z],
+                    "batt_soc": s["batt_soc"],
+                    "ketersediaan_pct": pct,
+                    "masalah_teks": masalah_teks,
+                }
+            )
+
         if pct >= 90.0:
             g_baik += 1
         elif pct < 70.0:
             g_rendah += 1
-        g_jam_tmat += jam_tmat
-        g_jam_target += jam_target
-        if terakhir_iso and (g_last_iso is None or terakhir_iso > g_last_iso):
-            g_last_iso = terakhir_iso
 
         # Agregasi per PT
         kunci_pt = pt_n or "Tanpa PT"
@@ -287,6 +557,13 @@ def build_laporan_payload(
                 "perlu_dicek": 0,
                 "baterai_waspada": 0,
                 "sinyal_lemah": 0,
+                "blok_kering": 0,
+                "tmat_sum": 0.0,
+                "tmat_valid_count": 0,
+                "hujan_sum": 0.0,
+                "hujan_valid_count": 0,
+                "kelembapan_sum": 0.0,
+                "kelembapan_valid_count": 0,
                 "jam_tmat_total": 0,
                 "jam_target_total": 0,
                 "update_terakhir_iso": None,
@@ -309,6 +586,17 @@ def build_laporan_payload(
             b["baterai_waspada"] += 1
         if is_sinyal_lemah:
             b["sinyal_lemah"] += 1
+        if is_kering:
+            b["blok_kering"] += 1
+        if tmat_avg_raw is not None:
+            b["tmat_sum"] += tmat_avg_raw
+            b["tmat_valid_count"] += 1
+        if hujan_tot_raw is not None:
+            b["hujan_sum"] += hujan_tot_raw
+            b["hujan_valid_count"] += 1
+        if soil_avg_raw is not None:
+            b["kelembapan_sum"] += soil_avg_raw
+            b["kelembapan_valid_count"] += 1
         b["jam_tmat_total"] += jam_tmat
         b["jam_target_total"] += jam_target
         if terakhir_iso and (
@@ -343,52 +631,51 @@ def build_laporan_payload(
         ringkasan_pt.append(
             {
                 **b,
+                "tmat_rata_cm": (
+                    round(b["tmat_sum"] / b["tmat_valid_count"], 1)
+                    if b["tmat_valid_count"] > 0
+                    else None
+                ),
+                "tmat_sum": round(b["tmat_sum"], 4),
+                "hujan_rata_mm": (
+                    round(b["hujan_sum"] / b["hujan_valid_count"], 1)
+                    if b["hujan_valid_count"] > 0
+                    else None
+                ),
+                "hujan_sum": round(b["hujan_sum"], 4),
+                "kelembapan_rata_pct": (
+                    round(b["kelembapan_sum"] / b["kelembapan_valid_count"], 1)
+                    if b["kelembapan_valid_count"] > 0
+                    else None
+                ),
+                "kelembapan_sum": round(b["kelembapan_sum"], 4),
                 "ketersediaan_pct": pct_pt,
                 "ketersediaan_label": lbl_pt,
                 "ketersediaan_kelas": cls_pt,
                 "update_terakhir_label": label_lengkap(last_pt) if last_pt else "Belum ada data",
                 "update_terakhir_ringkas": waktu_ringkas(last_pt) if last_pt else "Belum ada",
+                "last_update_tanggal": _tanggal_dmy_wib(last_pt, sampai_s),
+                "ringkasan_bermasalah_rincian": teks_msl,
                 "ringkasan_masalah": teks_msl or "Semua alat normal",
                 "ringkasan_perhatian": teks_prh,
             }
         )
 
-    g_pct = round((g_jam_tmat / g_jam_target) * 100.0, 1) if g_jam_target > 0 else 0.0
-    g_pct_lbl, g_pct_cls = kelas_ketersediaan(g_pct)
-    g_msl = _ringkas_hitungan(
-        [
-            (g_tidak, "tidak kirim"),
-            (g_lambat, "terlambat"),
-            (g_kosong, "tanpa data"),
-            (g_bat_lemah, "baterai lemah"),
-        ]
+    alat_bermasalah.sort(
+        key=lambda x: (
+            0 if x["gangguan_kode"] == "tanpa-data" else 1,
+            -(x["durasi_jam"] if x["durasi_jam"] is not None else -1.0),
+            _URUT_GANGGUAN.get(x["gangguan_kode"], 9),
+            (x["pt"] or "").lower(),
+            (x["name"] or "").lower(),
+        )
     )
-    g_prh = _ringkas_hitungan(
-        [(g_bat_waspada, "baterai waspada"), (g_sinyal_lemah, "sinyal lemah")]
-    )
-    ringkasan_global = {
-        "total": len(detail_alat),
-        "aktif": g_aktif,
-        "terlambat": g_lambat,
-        "tidak_kirim": g_tidak,
-        "tidak_ada_data": g_kosong,
-        "baterai_lemah": g_bat_lemah,
-        "perlu_dicek": g_perlu,
-        "baterai_waspada": g_bat_waspada,
-        "sinyal_lemah": g_sinyal_lemah,
-        "jam_tmat_total": g_jam_tmat,
-        "jam_target_total": g_jam_target,
-        "ketersediaan_pct": g_pct,
-        "ketersediaan_label": g_pct_lbl,
-        "ketersediaan_kelas": g_pct_cls,
-        "alat_baik_count": g_baik,
-        "alat_rendah_count": g_rendah,
-        "update_terakhir_iso": g_last_iso,
-        "update_terakhir_label": label_lengkap(g_last_iso) if g_last_iso else "Belum ada data",
-        "update_terakhir_ringkas": waktu_ringkas(g_last_iso) if g_last_iso else "Belum ada",
-        "ringkasan_masalah": g_msl or "Semua alat normal",
-        "ringkasan_perhatian": g_prh,
-    }
+
+    ringkasan_global = hitung_ringkasan_global_pt(ringkasan_pt, fallback_sampai=sampai_s)
+    ringkasan_global["alat_baik_count"] = g_baik
+    ringkasan_global["alat_rendah_count"] = g_rendah
+    last_update_tanggal = ringkasan_global["last_update_tanggal"]
+    last_update_eyd = ringkasan_global["last_update_eyd"]
 
     return {
         "generated_at": _iso_utc(sekarang),
@@ -399,6 +686,11 @@ def build_laporan_payload(
         "sampai_iso": sampai_iso,
         "hari": hari,
         "rentang_label": rentang_label,
+        "periode_label": periode_label,
+        "batas_kering_label": batas_kering_label,
+        "last_update_tanggal": last_update_tanggal,
+        "last_update_eyd": last_update_eyd,
+        "catatan_ambang": _catatan_ambang(a),
         "jam_target": jam_target,
         "aturan": a.ke_dict(),
         "kesegaran": status_kesegaran_arsip(conn, sekarang, baca_batas_basi()),
@@ -406,6 +698,7 @@ def build_laporan_payload(
         "pt_list": sorted({str(s["pt"]) for s in stasiun if s["pt"]}),
         "ringkasan_global": ringkasan_global,
         "ringkasan_pt": ringkasan_pt,
+        "alat_bermasalah": alat_bermasalah,
         "detail_alat": detail_alat,
     }
 
