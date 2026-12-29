@@ -43,16 +43,16 @@ Dasbor operasional terstruktur bergaya CargoRix (mode terang default + mode gela
   - Status pemeriksaan dicatat di tabel SQLite `backfill_state` dengan jeda ulang 3 jam dan batas 3 kali kosong untuk lubang data internal.
   - Opsi `--backfill-force` memaksa pemeriksaan termasuk alat tidak aktif dan mengabaikan jeda ulang; `--backfill-chunk-stations` mengatur jumlah query per batch.
 - Pengiriman WhatsApp 1 bubble per PT dan menu bot (`aturan.py`, `wa_harian.py`, `wa_menu.py`, `kirim_wa.sh`):
-  - Setiap PT dikirim dalam satu pesan yang mengelompokkan alat `Tidak kirim data` lalu `Baterai lemah`, dipisahkan garis pemisah solid (`──────────────────────`). Di tiap bagian, alat diurutkan dari kejadian paling lama ke paling baru (pada `Tidak kirim data`, alat `Belum ada data di arsip` diletakkan paling atas).
+  - Setiap PT dikirim dalam satu pesan yang mengelompokkan alat `Tidak kirim data`, `Baterai lemah`, lalu `Kembali normal` (untuk alat yang sebelumnya tercatat bermasalah di tabel snapshot `wa_state` SQLite dan kini pulih per kategori, lengkap dengan waktu mulai normal serta konteks gangguan sebelumnya), dipisahkan garis pemisah solid (`──────────────────────`). Di tiap bagian, alat diurutkan dari kejadian paling lama ke paling baru (pada `Tidak kirim data`, alat `Belum ada data di arsip` diletakkan paling atas). Jika 1 PT punya 0 masalah aktif tetapi ada alat baru pulih, pesan positif tetap dikirim sekali.
   - Kepala pesan memakai tanggal penuh EYD (`27 Desember 2026 pukul 01.37 WIB`), sedangkan baris rincian alat memakai format ringkas `dd/mm/yy HH.MM WIB` (misalnya `07/12/26 05.00 WIB`).
-  - `wa_harian.py` mendukung `daftar`, `<PT>`, dan kompatibel mundur untuk `<kategori> <PT>` (keluar kode `1` bila 0 masalah).
+  - `wa_harian.py` mendukung `daftar`, `<PT>`, `<kategori> <PT>` (kompatibel mundur, keluar kode `1` bila 0 masalah dan 0 pulih), serta `catat-terkirim <PT>` yang dipanggil `kirim_wa.sh` setelah semua nomor penerima sukses (tidak dijalankan pada `WA_DRY=1`).
   - `wa_menu.py` mendukung `menu`, `ringkasan`, `perlu-dicek`, `pt [nama]`, `area [nama]`, `zona [PT|area]`, `cek [kata kunci]`, `info`, dan router teks bebas `jawab "<pesan>"`.
 - Fitur interaktif:
   - 2 kartu ringkasan distribusi bertumpuk dengan pembulatan Hamilton (`persen_bulat` / `persenBulat`) yang selalu berjumlah `100%` dan baris `Total` eksplisit; filter tambahan (`Perlu dicek`, `Baterai lemah`) dipisahkan di luar blok total.
   - Pencarian, filter, dan pengurutan instan di sisi klien tersinkron ke URL dan tautan Excel.
   - Tooltip adaptif pada setiap sel matriks 24 jam.
   - Laci ringkas cepat (`#station-drawer`) memuat data 3 hari dan grafik mini SVG.
-  - Modal pratinjau dan salin WhatsApp (`#wa-modal`) dengan tab `Gabungan`, `Tidak kirim data`, dan `Baterai lemah`, serta pemilih PT yang menampilkan jumlah alat perlu dicek.
+  - Modal pratinjau dan salin WhatsApp (`#wa-modal`) dengan tab `Gabungan`, `Tidak kirim data`, dan `Baterai lemah`, serta pemilih PT yang menampilkan jumlah alat perlu dicek dan alat yang baru kembali normal.
   - Penyegaran JSON langsung dan sakelar muat ulang otomatis 5 menit (mati secara default).
   - Command Palette global (`Ctrl+K` / `Cmd+K` / `/`).
   - 3 tab grafik di halaman detail stasiun (`TMAT & hujan`, `Baterai`, `Jaringan`) dengan ekspor PNG 2x sesuai tema, serta sort dan paginasi tabel jam.

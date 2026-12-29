@@ -26,6 +26,7 @@ from aturan import (  # noqa: E402
     WIB,
     AturanAmbang,
     _nama_pt,
+    daftar_kembali_normal,
     daftar_paket_wa,
     daftar_perlu_dicek,
     durasi,
@@ -42,11 +43,14 @@ from aturan import (  # noqa: E402
     muat_aturan,
     muat_satu_stasiun,
     muat_stasiun,
+    muat_wa_state,
     num,
     open_db,
+    open_db_rw,
     parse_hour,
     persen_bulat,
     sejak_masalah,
+    simpan_wa_state_pt,
     status_baterai,
     status_pengiriman,
     status_sinyal,
@@ -1313,6 +1317,239 @@ class CliDanContohDbTest(unittest.TestCase):
             )
             self.assertEqual(r_fail.returncode, 3)
             self.assertIn("tidak berhasil", r_fail.stderr)
+
+
+class WaRecoveryTest(unittest.TestCase):
+    def _tambah_stasiun(
+        self,
+        conn: sqlite3.Connection,
+        imei: str,
+        name: str,
+        region: str = "Riau",
+        pt: str = "THIP",
+    ) -> None:
+        conn.execute(
+            "INSERT INTO station VALUES (?, ?, ?, ?, 'EBO', '01', '2026-12-26T00:00:00Z')",
+            (imei, name, region, pt),
+        )
+
+    def _tambah_reading(
+        self,
+        conn: sqlite3.Connection,
+        imei: str,
+        hour_iso: str,
+        tmat: float | None = -20.0,
+        batt_soc: float | None = 80.0,
+        uplink: str = "gsm",
+        collected_at: str | None = None,
+    ) -> None:
+        conn.execute(
+            """INSERT OR REPLACE INTO reading
+               (imei, hour_iso, tmat_cm, batt_soc, rtt_ms, uplink_mode, collected_at)
+               VALUES (?, ?, ?, ?, 40.0, ?, ?)""",
+            (imei, hour_iso, tmat, batt_soc, uplink, collected_at or hour_iso),
+        )
+
+    def test_cold_start_tanpa_tabel_wa_state_aman(self):
+        conn = open_db(CONTOH_DB)
+        try:
+            self.assertEqual(muat_wa_state(conn), [])
+            stasiun = muat_stasiun(conn)
+            sekarang = datetime(2026, 12, 26, 16, 30, tzinfo=timezone.utc)
+            self.assertEqual(daftar_kembali_normal(conn, stasiun, sekarang), [])
+        finally:
+            conn.close()
+
+    def test_pulih_upload_gap_nyata_dan_backfill(self):
+        conn = _buat_db()
+        try:
+            self._tambah_stasiun(conn, "101", "THIP EBO - 01")
+            self._tambah_stasiun(conn, "102", "THIP EBO - 02")
+            self._tambah_stasiun(conn, "103", "THIP EBO - 03")
+            # 101: terakhir kirim 27 Des 05:00Z (12:00 WIB) -> Tidak kirim di siklus 1
+            self._tambah_reading(
+                conn, "101", "2026-12-27T05:00:00Z", collected_at="2026-12-27T05:10:00Z"
+            )
+            # 102: terakhir kirim 27 Des 05:00Z -> nanti ter-backfill penuh
+            self._tambah_reading(
+                conn, "102", "2026-12-27T05:00:00Z", collected_at="2026-12-27T05:10:00Z"
+            )
+            # 103: belum ada data sama sekali di siklus 1
+
+            t_siklus1 = datetime(2026, 12, 29, 0, 15, tzinfo=timezone.utc)  # 07.15 WIB
+            st1 = muat_stasiun(conn)
+            perlu1 = daftar_perlu_dicek(conn, st1, t_siklus1, "", "THIP")
+            self.assertEqual(len(perlu1), 3)
+            tersimpan = simpan_wa_state_pt(conn, st1, perlu1, "THIP", t_siklus1)
+            self.assertEqual(tersimpan, 3)
+
+            # 101 pulih dengan gap nyata: data masuk kontinu mulai 29 Des 02:00Z (09.00 WIB)
+            for jam_utc in range(2, 9):
+                self._tambah_reading(
+                    conn,
+                    "101",
+                    f"2026-12-29T{jam_utc:02d}:00:00Z",
+                    collected_at=f"2026-12-29T{jam_utc:02d}:10:00Z",
+                )
+            # 102 pulih tetapi semua jam 27 Des 06:00Z..29 Des 08:00Z ter-backfill saat 29 Des 02:10Z
+            cur = datetime(2026, 12, 27, 6, 0, tzinfo=timezone.utc)
+            end = datetime(2026, 12, 29, 8, 0, tzinfo=timezone.utc)
+            while cur <= end:
+                h_iso = cur.strftime("%Y-%m-%dT%H:%M:%SZ")
+                c_iso = (
+                    "2026-12-29T02:10:00Z"
+                    if cur <= datetime(2026, 12, 29, 2, 0, tzinfo=timezone.utc)
+                    else (cur + timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%SZ")
+                )
+                self._tambah_reading(conn, "102", h_iso, collected_at=c_iso)
+                cur += timedelta(hours=1)
+            # 103 mulai mengirim data pertama kali pada 29 Des 07:00Z (14.00 WIB)
+            self._tambah_reading(
+                conn, "103", "2026-12-29T07:00:00Z", collected_at="2026-12-29T07:10:00Z"
+            )
+
+            t_siklus2 = datetime(2026, 12, 29, 9, 15, tzinfo=timezone.utc)  # 16.15 WIB
+            st2 = muat_stasiun(conn)
+            perlu2 = daftar_perlu_dicek(conn, st2, t_siklus2, "", "THIP")
+            pulih2 = daftar_kembali_normal(conn, st2, t_siklus2, "", "THIP")
+            self.assertEqual(perlu2, [])
+            self.assertEqual(len(pulih2), 3)
+
+            by_imei = {d["s"]["imei"]: d["pulih"][0] for d in pulih2}
+            # 101: gap nyata -> hour_iso 02:00Z = 29/12/26 09.00 WIB
+            self.assertEqual(by_imei["101"]["pulih_iso"], "2026-12-29T02:00:00Z")
+            self.assertFalse(by_imei["101"]["dari_backfill"])
+            self.assertIn("Kembali kirim sejak 29/12/26 09.00 WIB", by_imei["101"]["teks"])
+            self.assertIn("sebelumnya tidak kirim 1 hari", by_imei["101"]["teks"])
+
+            # 102: backfill penuh -> collected_at 02:10Z = 29/12/26 09.10 WIB + (data susulan)
+            self.assertEqual(by_imei["102"]["pulih_iso"], "2026-12-29T02:10:00Z")
+            self.assertTrue(by_imei["102"]["dari_backfill"])
+            self.assertIn("29/12/26 09.10 WIB (data susulan)", by_imei["102"]["teks"])
+
+            # 103: sebelumnya belum ada data
+            self.assertIn(
+                "Mulai kirim data sejak 29/12/26 14.00 WIB · sebelumnya belum ada data",
+                by_imei["103"]["teks"],
+            )
+
+            # Pesan WA PT THIP dengan 0 masalah aktif tetap memakai header positif
+            pesan = teks_whatsapp(perlu2, len(st2), "", "THIP", t_siklus2, "semua", pulih=pulih2)
+            self.assertIn("✅ *Laporan TMAT — PT THIP*", pesan)
+            self.assertIn("Semua 3 alat di PT THIP kini normal (3 alat baru kembali normal).", pesan)
+            self.assertIn("✅ *Kembali normal (3 alat)*", pesan)
+
+            # Paket WA menyertakan PT dengan jumlah_perlu=0 dan jumlah_pulih=3
+            paket = daftar_paket_wa(st2, perlu2, t_siklus2, pulih=pulih2)
+            self.assertEqual(len(paket["per_pt"]), 1)
+            self.assertEqual(paket["per_pt"][0]["jumlah_perlu"], 0)
+            self.assertEqual(paket["per_pt"][0]["jumlah_pulih"], 3)
+        finally:
+            conn.close()
+
+    def test_pulih_baterai_waspada_normal_dan_parsial(self):
+        conn = _buat_db()
+        try:
+            self._tambah_stasiun(conn, "201", "THIP BAT - Normal")
+            self._tambah_stasiun(conn, "202", "THIP BAT - Waspada")
+            self._tambah_stasiun(conn, "203", "THIP DUAL - Parsial")
+            # 201: baterai lemah sejak 28 Des 18:00Z (01.00 WIB)
+            self._tambah_reading(conn, "201", "2026-12-28T17:00:00Z", batt_soc=55.0)
+            self._tambah_reading(conn, "201", "2026-12-28T18:00:00Z", batt_soc=26.0)
+            self._tambah_reading(conn, "201", "2026-12-29T00:00:00Z", batt_soc=24.0)
+            # 202: baterai lemah sejak 28 Des 22:00Z
+            self._tambah_reading(conn, "202", "2026-12-28T21:00:00Z", batt_soc=40.0)
+            self._tambah_reading(conn, "202", "2026-12-28T22:00:00Z", batt_soc=28.0)
+            self._tambah_reading(conn, "202", "2026-12-29T00:00:00Z", batt_soc=25.0)
+            # 203: kena dua masalah sekaligus (tidak kirim + baterai lemah)
+            self._tambah_reading(conn, "203", "2026-12-27T05:00:00Z", batt_soc=22.0)
+
+            t_siklus1 = datetime(2026, 12, 29, 0, 15, tzinfo=timezone.utc)
+            st1 = muat_stasiun(conn)
+            perlu1 = daftar_perlu_dicek(conn, st1, t_siklus1, "", "THIP")
+            simpan_wa_state_pt(conn, st1, perlu1, "THIP", t_siklus1)
+
+            # 201 naik ke 68% (Normal) mulai 29 Des 04:00Z (11.00 WIB)
+            self._tambah_reading(conn, "201", "2026-12-29T04:00:00Z", batt_soc=42.0)
+            self._tambah_reading(conn, "201", "2026-12-29T08:00:00Z", batt_soc=68.0)
+            # 202 naik ke 42% (Waspada > 30%) mulai 29 Des 05:00Z (12.00 WIB)
+            self._tambah_reading(conn, "202", "2026-12-29T05:00:00Z", batt_soc=36.0)
+            self._tambah_reading(conn, "202", "2026-12-29T08:00:00Z", batt_soc=42.0)
+            # 203 kembali kirim di 29 Des 08:00Z, tetapi baterai masih 25% (Lemah)
+            self._tambah_reading(conn, "203", "2026-12-29T08:00:00Z", batt_soc=25.0)
+
+            t_siklus2 = datetime(2026, 12, 29, 9, 15, tzinfo=timezone.utc)
+            st2 = muat_stasiun(conn)
+            perlu2 = daftar_perlu_dicek(conn, st2, t_siklus2, "", "THIP")
+            pulih2 = daftar_kembali_normal(conn, st2, t_siklus2, "", "THIP")
+
+            # 203 masih bermasalah di kategori baterai, tapi upload-nya masuk pulih
+            self.assertEqual([d["s"]["imei"] for d in perlu2], ["203"])
+            by_imei = {d["s"]["imei"]: d["pulih"] for d in pulih2}
+            self.assertIn("201", by_imei)
+            self.assertIn("202", by_imei)
+            self.assertIn("203", by_imei)
+
+            self.assertIn("Baterai normal 68% sejak 29/12/26 11.00 WIB", by_imei["201"][0]["teks"])
+            self.assertIn("sebelumnya lemah 10 jam", by_imei["201"][0]["teks"])
+            self.assertIn(
+                "Baterai membaik 42% (Waspada) sejak 29/12/26 12.00 WIB",
+                by_imei["202"][0]["teks"],
+            )
+            self.assertEqual(by_imei["203"][0]["kategori"], "tidak-upload")
+            self.assertIn("Kembali kirim sejak 29/12/26 15.00 WIB", by_imei["203"][0]["teks"])
+
+            pesan = teks_whatsapp(perlu2, len(st2), "", "THIP", t_siklus2, "semua", pulih=pulih2)
+            self.assertIn("⚠️ *Laporan TMAT — PT THIP*", pesan)
+            self.assertIn("1 alat perlu dicek dan 3 alat kembali normal:", pesan)
+            self.assertIn("🔋 *Baterai lemah (1 alat)*", pesan)
+            self.assertIn("✅ *Kembali normal (3 alat)*", pesan)
+
+            # Filter kategori baterai hanya menampilkan pulih baterai (201 & 202), bukan 203
+            pesan_bat = teks_whatsapp(perlu2, len(st2), "", "THIP", t_siklus2, "baterai", pulih=pulih2)
+            self.assertIn("THIP BAT - Normal", pesan_bat)
+            self.assertIn("THIP BAT - Waspada", pesan_bat)
+            self.assertIn("Kembali normal (2 alat)", pesan_bat)
+            # Filter kategori tidak-upload menampilkan 203 saja dengan header positif
+            pesan_up = teks_whatsapp(
+                perlu2, len(st2), "", "THIP", t_siklus2, "tidak-upload", pulih=pulih2
+            )
+            self.assertIn("✅ *TMAT kembali kirim data — PT THIP*", pesan_up)
+            self.assertIn("THIP DUAL - Parsial", pesan_up)
+        finally:
+            conn.close()
+
+    def test_cli_wa_harian_catat_terkirim(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "cli_state.db"
+            conn = open_db_rw(db_path)
+            conn.executescript(SCHEMA)
+            now = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
+            old_iso = (now - timedelta(days=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            self._tambah_stasiun(conn, "301", "THIP CLI - 01")
+            self._tambah_reading(conn, "301", old_iso)
+            conn.commit()
+            conn.close()
+
+            env = {**os.environ, "TMAT_DB": str(db_path)}
+            r_save = subprocess.run(
+                [sys.executable, "wa_harian.py", "catat-terkirim", "THIP"],
+                cwd=PROJECT_ROOT,
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r_save.returncode, 0, msg=r_save.stderr)
+            self.assertIn("1 masalah aktif", r_save.stdout)
+
+            r_bad = subprocess.run(
+                [sys.executable, "wa_harian.py", "catat-terkirim", "PT_TIDAK_ADA"],
+                cwd=PROJECT_ROOT,
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r_bad.returncode, 2)
 
 
 if __name__ == "__main__":

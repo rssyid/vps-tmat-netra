@@ -81,6 +81,18 @@ CREATE TABLE IF NOT EXISTS backfill_state (
     last_gap_to     TEXT,
     empty_attempts  INTEGER NOT NULL DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS wa_state (
+    imei               TEXT NOT NULL,
+    kategori           TEXT NOT NULL,
+    pt                 TEXT NOT NULL,
+    status_terakhir    TEXT NOT NULL,
+    sejak_iso          TEXT,
+    terakhir_kirim_iso TEXT,
+    batt_soc_terakhir  REAL,
+    dilaporkan_pada    TEXT NOT NULL,
+    PRIMARY KEY (imei, kategori)
+);
+CREATE INDEX IF NOT EXISTS wa_state_pt ON wa_state (pt);
 """
 
 

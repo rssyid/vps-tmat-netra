@@ -32,6 +32,7 @@ from aturan import (
     WIB,
     AturanAmbang,
     baca_batas_basi,
+    daftar_kembali_normal,
     daftar_paket_wa,
     daftar_perlu_dicek,
     durasi,
@@ -98,6 +99,7 @@ __all__ = [
     "Handler",
     "build_matriks_payload",
     "build_stasiun_payload",
+    "daftar_kembali_normal",
     "daftar_paket_wa",
     "daftar_perlu_dicek",
     "durasi",
@@ -602,7 +604,10 @@ def build_matriks_payload(
 
     area_list = _daftar_area(stasiun)
     pt_list = sorted({s["pt"] for s in stasiun if s["pt"]})
-    paket_wa = daftar_paket_wa(stasiun, daftar_perlu_raw, sekarang, "", "", a)
+    daftar_pulih_raw = daftar_kembali_normal(conn, stasiun, sekarang, "", "", a)
+    paket_wa = daftar_paket_wa(
+        stasiun, daftar_perlu_raw, sekarang, "", "", a, pulih=daftar_pulih_raw
+    )
     kesegaran = status_kesegaran_arsip(conn, sekarang, baca_batas_basi())
 
     return {
@@ -1010,8 +1015,8 @@ def render_dashboard_overlays() -> str:
         '<div class="modal-head">'
         '<div><h2 id="wa-modal-title">Pesan WhatsApp</h2>'
         '<p class="card-sub">Setiap PT dikirim dalam satu pesan yang mengelompokkan '
-        "alat tidak kirim data dan baterai lemah. "
-        "Baterai waspada dan sinyal lemah tetap di dasbor.</p></div>"
+        "alat tidak kirim data, baterai lemah, serta alat yang baru kembali normal "
+        "sejak laporan terakhir. Baterai waspada dan sinyal lemah tetap di dasbor.</p></div>"
         f'<button type="button" class="btn btn-icon btn-sm" id="wa-modal-close" aria-label="Tutup">{IKON_TUTUP}</button>'
         "</div>"
         '<div class="modal-body">'

@@ -2,11 +2,12 @@
 """Cetak teks WhatsApp TMAT ke stdout. Dipakai cron dan plugin iot-netra.
 
 Tanpa argumen: satu pesan gabungan semua PT (untuk menu).
-"daftar": satu baris per PT yang perlu dicek, satu bubble per PT.
+"daftar": satu baris per PT yang perlu dicek atau punya alat baru kembali normal.
 "<PT>": satu pesan gabungan (1 bubble) untuk PT tersebut.
 "<kategori> <PT>": teks pesan kategori itu untuk PT tersebut (kompatibel mundur).
+"catat-terkirim <PT>": simpan snapshot masalah aktif PT ke tabel wa_state setelah kirim sukses.
 
-Keluar dengan kode 1 kalau tidak ada yang perlu dicek, supaya cron tidak mengirim
+Keluar dengan kode 1 kalau tidak ada yang perlu dikirim, supaya cron tidak mengirim
 pesan kosong.
 """
 
@@ -24,11 +25,15 @@ if str(ROOT) not in sys.path:
 from aturan import (  # noqa: E402
     KATEGORI_WA,
     baca_batas_basi,
+    daftar_kembali_normal,
     daftar_perlu_dicek,
     muat_aturan,
     muat_env,
     muat_stasiun,
+    muat_wa_state,
     open_db,
+    open_db_rw,
+    simpan_wa_state_pt,
     status_kesegaran_arsip,
     teks_whatsapp,
 )
@@ -43,10 +48,48 @@ def main() -> int:
     if not db.exists():
         print("Arsip belum ada di " + str(db), file=sys.stderr)
         return 2
+    sekarang = datetime.now(timezone.utc)
+    arg = sys.argv[1:]
+
+    if arg and arg[0] == "catat-terkirim":
+        if len(arg) != 2 or not arg[1].strip():
+            print(
+                "Pemakaian: wa_harian.py catat-terkirim <PT|--semua>",
+                file=sys.stderr,
+            )
+            return 2
+        target_pt = arg[1].strip()
+        conn_rw = open_db_rw(db)
+        try:
+            stasiun = muat_stasiun(conn_rw)
+            daftar = daftar_perlu_dicek(conn_rw, stasiun, sekarang, "", "", aturan)
+            semua_pt = sorted(
+                {s["pt"] for s in stasiun if s["pt"]}
+                | {r["pt"] for r in muat_wa_state(conn_rw) if r["pt"]}
+            )
+            if target_pt == "--semua":
+                total_tersimpan = 0
+                for pt_item in semua_pt:
+                    total_tersimpan += simpan_wa_state_pt(
+                        conn_rw, stasiun, daftar, pt_item, sekarang
+                    )
+                print(
+                    f"OK: wa_state diperbarui untuk {len(semua_pt)} PT ({total_tersimpan} masalah aktif)"
+                )
+                return 0
+            if target_pt not in semua_pt:
+                print(f"PT tidak ditemukan: {target_pt}", file=sys.stderr)
+                return 2
+            tersimpan = simpan_wa_state_pt(
+                conn_rw, stasiun, daftar, target_pt, sekarang
+            )
+            print(f"OK: wa_state PT {target_pt} diperbarui ({tersimpan} masalah aktif)")
+            return 0
+        finally:
+            conn_rw.close()
+
     conn = open_db(db)
     try:
-        sekarang = datetime.now(timezone.utc)
-        arg = sys.argv[1:]
         if arg == ["cek-segar"]:
             info = status_kesegaran_arsip(conn, sekarang, baca_batas_basi())
             if info["segar"]:
@@ -59,10 +102,19 @@ def main() -> int:
             return 3
         stasiun = muat_stasiun(conn)
         daftar = daftar_perlu_dicek(conn, stasiun, sekarang, "", "", aturan)
+        pulih = daftar_kembali_normal(conn, stasiun, sekarang, "", "", aturan)
         per_pt: dict[str, list[dict]] = {}
         for d in daftar:
             per_pt.setdefault(d["s"]["pt"], []).append(d)
-        total_pt = {pt: sum(1 for s in stasiun if s["pt"] == pt) for pt in per_pt}
+        pulih_per_pt: dict[str, list[dict]] = {}
+        for d in pulih:
+            pulih_per_pt.setdefault(d["s"]["pt"], []).append(d)
+        semua_pt_relevan = set(per_pt) | set(pulih_per_pt)
+        total_pt: dict[str, int] = {}
+        for s in stasiun:
+            pt_s = s["pt"]
+            if pt_s:
+                total_pt[pt_s] = total_pt.get(pt_s, 0) + 1
 
         def teks(pt: str, kategori: str) -> str:
             return teks_whatsapp(
@@ -73,18 +125,19 @@ def main() -> int:
                 sekarang,
                 kategori,
                 aturan,
+                pulih=pulih_per_pt.get(pt, []),
             )
 
         if not arg:
             gabungan = teks_whatsapp(
-                daftar, len(stasiun), "", "", sekarang, "semua", aturan
+                daftar, len(stasiun), "", "", sekarang, "semua", aturan, pulih=pulih
             )
             if not gabungan:
                 return 1
             print(gabungan)
             return 0
         if arg == ["daftar"]:
-            baris = [pt for pt in sorted(per_pt) if teks(pt, "semua")]
+            baris = [pt for pt in sorted(semua_pt_relevan) if teks(pt, "semua")]
             if not baris:
                 return 1
             print("\n".join(baris))

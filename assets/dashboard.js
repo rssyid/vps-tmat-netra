@@ -2265,9 +2265,19 @@
       }
       perArea.forEach(function (item) {
         var nm = String(item.area || '').trim();
-        var lbl = typeof item.jumlah_perlu === 'number'
-          ? 'Area ' + nm + ' (' + item.jumlah_perlu + ' perlu dicek dari ' + item.total + ' alat)'
-          : 'Area ' + nm + ' (' + item.total + ')';
+        var nPerlu = typeof item.jumlah_perlu === 'number' ? item.jumlah_perlu : 0;
+        var nPulih = typeof item.jumlah_pulih === 'number' ? item.jumlah_pulih : 0;
+        var rincian = '';
+        if (nPerlu > 0 && nPulih > 0) {
+          rincian = nPerlu + ' perlu dicek, ' + nPulih + ' pulih dari ' + item.total + ' alat';
+        } else if (nPulih > 0) {
+          rincian = nPulih + ' kembali normal dari ' + item.total + ' alat';
+        } else if (typeof item.jumlah_perlu === 'number') {
+          rincian = nPerlu + ' perlu dicek dari ' + item.total + ' alat';
+        } else {
+          rincian = String(item.total);
+        }
+        var lbl = 'Area ' + nm + ' (' + rincian + ')';
         html.push('<option value="' + esc(WA_AREA_PREFIX + nm) + '">' + esc(lbl) + '</option>');
       });
       html.push('</optgroup>');
@@ -2282,9 +2292,18 @@
       perPt.forEach(function (item) {
         var nama = String(item.pt || '').trim();
         var labelPt = /^PT\s+/i.test(nama) ? nama : 'PT ' + nama;
-        var label = typeof item.jumlah_perlu === 'number'
-          ? labelPt + ' (' + item.jumlah_perlu + ' perlu dicek dari ' + item.total + ' alat)'
-          : nama + ' (' + item.total + ')';
+        var nPerlu = typeof item.jumlah_perlu === 'number' ? item.jumlah_perlu : 0;
+        var nPulih = typeof item.jumlah_pulih === 'number' ? item.jumlah_pulih : 0;
+        var label = '';
+        if (nPerlu > 0 && nPulih > 0) {
+          label = labelPt + ' (' + nPerlu + ' perlu dicek, ' + nPulih + ' pulih dari ' + item.total + ' alat)';
+        } else if (nPulih > 0) {
+          label = labelPt + ' (' + nPulih + ' kembali normal dari ' + item.total + ' alat)';
+        } else if (typeof item.jumlah_perlu === 'number') {
+          label = labelPt + ' (' + nPerlu + ' perlu dicek dari ' + item.total + ' alat)';
+        } else {
+          label = nama + ' (' + item.total + ')';
+        }
         html.push('<option value="' + esc(item.pt) + '">' + esc(label) + '</option>');
       });
       html.push('</optgroup>');

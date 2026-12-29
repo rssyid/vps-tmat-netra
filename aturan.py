@@ -507,12 +507,40 @@ def kategori_masalah(teks: str) -> str:
     return "baterai"
 
 
+SCHEMA_WA_STATE = """
+CREATE TABLE IF NOT EXISTS wa_state (
+    imei               TEXT NOT NULL,
+    kategori           TEXT NOT NULL,
+    pt                 TEXT NOT NULL,
+    status_terakhir    TEXT NOT NULL,
+    sejak_iso          TEXT,
+    terakhir_kirim_iso TEXT,
+    batt_soc_terakhir  REAL,
+    dilaporkan_pada    TEXT NOT NULL,
+    PRIMARY KEY (imei, kategori)
+);
+CREATE INDEX IF NOT EXISTS wa_state_pt ON wa_state (pt);
+"""
+
+
 def open_db(path: Path) -> sqlite3.Connection:
     """Buka database arsip SQLite dalam mode baca-saja."""
     uri = f"{Path(path).resolve().as_uri()}?mode=ro"
     conn = sqlite3.connect(uri, uri=True, timeout=10)
     conn.execute("PRAGMA busy_timeout=10000")
     conn.row_factory = sqlite3.Row
+    return conn
+
+
+def open_db_rw(path: Path) -> sqlite3.Connection:
+    """Buka database arsip SQLite dalam mode baca-tulis dan pastikan tabel wa_state tersedia."""
+    conn = sqlite3.connect(path, timeout=30)
+    conn.execute("PRAGMA busy_timeout=30000")
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    conn.row_factory = sqlite3.Row
+    conn.executescript(SCHEMA_WA_STATE)
+    conn.commit()
     return conn
 
 
@@ -569,12 +597,352 @@ def daftar_perlu_dicek(
     return hasil
 
 
+def muat_wa_state(conn: sqlite3.Connection, pt: str = "") -> list[sqlite3.Row]:
+    """Muat snapshot laporan WA terakhir; kembalikan [] bila tabel wa_state belum ada."""
+    try:
+        if pt:
+            return conn.execute(
+                """SELECT imei, kategori, pt, status_terakhir, sejak_iso,
+                          terakhir_kirim_iso, batt_soc_terakhir, dilaporkan_pada
+                   FROM wa_state
+                   WHERE pt = ?""",
+                (pt,),
+            ).fetchall()
+        return conn.execute(
+            """SELECT imei, kategori, pt, status_terakhir, sejak_iso,
+                      terakhir_kirim_iso, batt_soc_terakhir, dilaporkan_pada
+               FROM wa_state"""
+        ).fetchall()
+    except sqlite3.OperationalError:
+        return []
+
+
+def simpan_wa_state_pt(
+    conn: sqlite3.Connection,
+    stasiun: Sequence[sqlite3.Row],
+    daftar_perlu: Sequence[dict[str, Any]],
+    pt: str,
+    sekarang: datetime,
+) -> int:
+    """Perbarui snapshot masalah aktif di tabel wa_state untuk satu PT secara atomik."""
+    conn.executescript(SCHEMA_WA_STATE)
+    sekarang_utc = (
+        sekarang.replace(tzinfo=timezone.utc)
+        if sekarang.tzinfo is None
+        else sekarang.astimezone(timezone.utc)
+    )
+    dilaporkan_pada = sekarang_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+    imeis_pt = [str(s["imei"]) for s in stasiun if s["pt"] == pt]
+
+    baris_baru: list[tuple[Any, ...]] = []
+    for d in daftar_perlu:
+        s = d["s"]
+        if s["pt"] != pt:
+            continue
+        imei = str(s["imei"])
+        terakhir_kirim = str(s["terakhir"] or "")
+        for teks, _kelas, _waktu, _sejak, sejak_iso in d["masalah"]:
+            if teks.startswith(KATEGORI_TIDAK_UPLOAD):
+                if teks == "Tidak ada data":
+                    status_lbl = "Tidak ada data"
+                elif teks.startswith("Terlambat"):
+                    status_lbl = "Terlambat"
+                else:
+                    status_lbl = "Tidak kirim"
+                baris_baru.append(
+                    (
+                        imei,
+                        "tidak-upload",
+                        pt,
+                        status_lbl,
+                        sejak_iso or "",
+                        terakhir_kirim,
+                        None,
+                        dilaporkan_pada,
+                    )
+                )
+            elif teks.startswith("Baterai lemah"):
+                baris_baru.append(
+                    (
+                        imei,
+                        "baterai",
+                        pt,
+                        "Baterai lemah",
+                        sejak_iso or "",
+                        terakhir_kirim,
+                        float(s["batt_soc"]) if s["batt_soc"] is not None else None,
+                        dilaporkan_pada,
+                    )
+                )
+
+    with conn:
+        conn.execute("DELETE FROM wa_state WHERE pt = ?", (pt,))
+        if imeis_pt:
+            tanda = ",".join("?" for _ in imeis_pt)
+            conn.execute(f"DELETE FROM wa_state WHERE imei IN ({tanda})", imeis_pt)
+        if baris_baru:
+            conn.executemany(
+                """INSERT OR REPLACE INTO wa_state
+                   (imei, kategori, pt, status_terakhir, sejak_iso,
+                    terakhir_kirim_iso, batt_soc_terakhir, dilaporkan_pada)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                baris_baru,
+            )
+    return len(baris_baru)
+
+
+def _parse_iso_aman(iso_teks: str | None) -> datetime | None:
+    if not iso_teks:
+        return None
+    try:
+        return parse_hour(iso_teks)
+    except ValueError:
+        return None
+
+
+def _pilih_collected_pemulihan(
+    rows: Sequence[sqlite3.Row], prev_dilaporkan: str
+) -> str:
+    """Pilih waktu collected_at paling awal saat data hasil backfill mulai masuk arsip."""
+    kandidat_sesudah: list[tuple[datetime, str]] = []
+    kandidat_semua: list[tuple[datetime, str]] = []
+    batas_dt = _parse_iso_aman(prev_dilaporkan)
+    for r in rows:
+        c_iso = str(r["collected_at"] or "")
+        c_dt = _parse_iso_aman(c_iso)
+        if c_dt is None:
+            continue
+        kandidat_semua.append((c_dt, c_iso))
+        if batas_dt is not None and c_dt >= batas_dt:
+            kandidat_sesudah.append((c_dt, c_iso))
+    if kandidat_sesudah:
+        return min(kandidat_sesudah, key=lambda item: item[0])[1]
+    if kandidat_semua:
+        return min(kandidat_semua, key=lambda item: item[0])[1]
+    return str(rows[0]["hour_iso"])
+
+
+def _deteksi_waktu_pulih_upload(
+    conn: sqlite3.Connection,
+    s: sqlite3.Row | Mapping[str, Any],
+    prev: sqlite3.Row | Mapping[str, Any],
+    sekarang: datetime,
+    aturan: AturanAmbang,
+) -> dict[str, Any] | None:
+    """Deteksi apakah alat pulih dari gangguan kirim data beserta waktu mulainya."""
+    _status, _lama, kelas = status_pengiriman(s["terakhir"], sekarang, aturan)
+    if kelas != "s-aktif" or not s["terakhir"]:
+        return None
+
+    prev_status = str(prev["status_terakhir"] or "")
+    prev_terakhir = str(prev["terakhir_kirim_iso"] or "")
+    prev_dilaporkan = str(prev["dilaporkan_pada"] or "")
+
+    rows = conn.execute(
+        """SELECT hour_iso, collected_at
+           FROM reading
+           WHERE imei = ? AND tmat_cm IS NOT NULL AND hour_iso > ?
+           ORDER BY hour_iso ASC""",
+        (s["imei"], prev_terakhir),
+    ).fetchall()
+    if not rows:
+        return None
+
+    batas_gap = timedelta(hours=aturan.aktif_maks_jam)
+    dari_backfill = False
+
+    if not prev_terakhir:
+        first_h = _parse_iso_aman(rows[0]["hour_iso"])
+        first_c = _parse_iso_aman(rows[0]["collected_at"])
+        if (
+            first_h is not None
+            and first_c is not None
+            and (first_c - first_h) > timedelta(hours=aturan.aktif_maks_jam + 1.0)
+        ):
+            dari_backfill = True
+            pulih_iso = _pilih_collected_pemulihan(rows, prev_dilaporkan)
+        else:
+            pulih_iso = str(rows[0]["hour_iso"])
+        ket_bf = " (data susulan)" if dari_backfill else ""
+        teks = (
+            f"Mulai kirim data sejak {waktu_ringkas(pulih_iso)}{ket_bf}"
+            " · sebelumnya belum ada data"
+        )
+        return {
+            "kategori": "tidak-upload",
+            "teks": teks,
+            "pulih_iso": pulih_iso,
+            "dari_backfill": dari_backfill,
+        }
+
+    prev_dt = _parse_iso_aman(prev_terakhir)
+    if prev_dt is None:
+        pulih_iso = str(rows[0]["hour_iso"])
+        return {
+            "kategori": "tidak-upload",
+            "teks": f"Kembali kirim sejak {waktu_ringkas(pulih_iso)}",
+            "pulih_iso": pulih_iso,
+            "dari_backfill": False,
+        }
+
+    last_gap_end_row: sqlite3.Row | None = None
+    cur_prev_dt = prev_dt
+    for r in rows:
+        r_dt = _parse_iso_aman(r["hour_iso"])
+        if r_dt is None:
+            continue
+        if (r_dt - cur_prev_dt) > batas_gap:
+            last_gap_end_row = r
+        cur_prev_dt = r_dt
+
+    if last_gap_end_row is not None:
+        pulih_iso = str(last_gap_end_row["hour_iso"])
+        dari_backfill = False
+    else:
+        pulih_iso = _pilih_collected_pemulihan(rows, prev_dilaporkan)
+        dari_backfill = True
+
+    pulih_dt = _parse_iso_aman(pulih_iso)
+    jam_gangguan = (
+        max(0.0, (pulih_dt - prev_dt).total_seconds() / 3600.0)
+        if pulih_dt is not None
+        else 0.0
+    )
+    if jam_gangguan > aturan.terlambat_maks_jam:
+        label_prev = "tidak kirim"
+    elif prev_status == "Terlambat":
+        label_prev = "terlambat"
+    else:
+        label_prev = "tidak kirim"
+
+    ket_bf = " (data susulan)" if dari_backfill else ""
+    ket_lama = (
+        f" · sebelumnya {label_prev} {durasi(jam_gangguan)}"
+        if jam_gangguan >= 1.0
+        else f" · sebelumnya {label_prev}"
+    )
+    teks = f"Kembali kirim sejak {waktu_ringkas(pulih_iso)}{ket_bf}{ket_lama}"
+    return {
+        "kategori": "tidak-upload",
+        "teks": teks,
+        "pulih_iso": pulih_iso,
+        "dari_backfill": dari_backfill,
+    }
+
+
+def _deteksi_waktu_pulih_baterai(
+    conn: sqlite3.Connection,
+    s: sqlite3.Row | Mapping[str, Any],
+    prev: sqlite3.Row | Mapping[str, Any],
+    aturan: AturanAmbang,
+) -> dict[str, Any] | None:
+    """Deteksi apakah alat pulih dari baterai lemah (> BATTERY_LOW_MAX) dan sejak kapan."""
+    soc = s["batt_soc"]
+    if soc is None or float(soc) <= aturan.baterai_lemah_maks:
+        return None
+
+    last_low = conn.execute(
+        """SELECT MAX(hour_iso) AS h FROM reading
+           WHERE imei = ? AND batt_soc IS NOT NULL AND batt_soc <= ?""",
+        (s["imei"], aturan.baterai_lemah_maks),
+    ).fetchone()["h"]
+    pulih_iso = conn.execute(
+        """SELECT MIN(hour_iso) AS h FROM reading
+           WHERE imei = ? AND batt_soc IS NOT NULL AND batt_soc > ?
+             AND hour_iso > COALESCE(?, '')""",
+        (s["imei"], aturan.baterai_lemah_maks, last_low),
+    ).fetchone()["h"]
+    if not pulih_iso:
+        pulih_iso = s["terakhir_telemetri"] or s["terakhir"] or ""
+
+    _label_b, kelas_b = status_baterai(soc, aturan)
+    soc_teks = f"{num(soc, 0)}%"
+    if kelas_b == "s-aktif":
+        awalan = f"Baterai normal {soc_teks}"
+    else:
+        awalan = f"Baterai membaik {soc_teks} (Waspada)"
+
+    sejak_teks = f" sejak {waktu_ringkas(pulih_iso)}" if pulih_iso else ""
+    prev_sejak = str(prev["sejak_iso"] or "")
+    prev_sejak_dt = _parse_iso_aman(prev_sejak)
+    pulih_dt = _parse_iso_aman(pulih_iso)
+    ket_lama = ""
+    if prev_sejak_dt is not None and pulih_dt is not None:
+        jam_lemah = max(0.0, (pulih_dt - prev_sejak_dt).total_seconds() / 3600.0)
+        if jam_lemah >= 1.0:
+            ket_lama = f" · sebelumnya lemah {durasi(jam_lemah)}"
+        elif prev["batt_soc_terakhir"] is not None:
+            ket_lama = f" · sebelumnya lemah ({num(prev['batt_soc_terakhir'], 0)}%)"
+        else:
+            ket_lama = " · sebelumnya lemah"
+    elif prev["batt_soc_terakhir"] is not None:
+        ket_lama = f" · sebelumnya lemah ({num(prev['batt_soc_terakhir'], 0)}%)"
+
+    return {
+        "kategori": "baterai",
+        "teks": f"{awalan}{sejak_teks}{ket_lama}",
+        "pulih_iso": str(pulih_iso or ""),
+        "dari_backfill": False,
+    }
+
+
+def daftar_kembali_normal(
+    conn: sqlite3.Connection,
+    stasiun: Sequence[sqlite3.Row],
+    sekarang: datetime,
+    area: str = "",
+    pt: str = "",
+    aturan: AturanAmbang | None = None,
+) -> list[dict[str, Any]]:
+    """Daftar alat yang sebelumnya tercatat bermasalah di wa_state dan kini sudah pulih."""
+    a = aturan if aturan is not None else muat_aturan()
+    state_rows = muat_wa_state(conn)
+    if not state_rows:
+        return []
+
+    stasiun_by_imei = {str(s["imei"]): s for s in stasiun}
+    state_by_imei: dict[str, list[sqlite3.Row]] = {}
+    for row in state_rows:
+        state_by_imei.setdefault(str(row["imei"]), []).append(row)
+
+    urutan_kat = {"tidak-upload": 0, "baterai": 1}
+    hasil: list[dict[str, Any]] = []
+    for imei, prev_list in state_by_imei.items():
+        s = stasiun_by_imei.get(imei)
+        if s is None:
+            continue
+        if area and s["region"] != area:
+            continue
+        if pt and s["pt"] != pt:
+            continue
+        item_pulih: list[dict[str, Any]] = []
+        for prev in sorted(prev_list, key=lambda r: urutan_kat.get(str(r["kategori"]), 9)):
+            kat = str(prev["kategori"])
+            if kat == "tidak-upload":
+                det = _deteksi_waktu_pulih_upload(conn, s, prev, sekarang, a)
+            elif kat == "baterai":
+                det = _deteksi_waktu_pulih_baterai(conn, s, prev, a)
+            else:
+                det = None
+            if det is not None:
+                item_pulih.append(det)
+        if item_pulih:
+            hasil.append({"s": s, "pulih": item_pulih})
+    return hasil
+
+
 def _masuk_kategori(teks: str, kategori: str) -> bool:
     if kategori == "tidak-upload":
         return teks.startswith(KATEGORI_TIDAK_UPLOAD)
     if kategori == "baterai":
         return teks.startswith("Baterai lemah")
     return teks.startswith(KATEGORI_TIDAK_UPLOAD) or teks.startswith("Baterai lemah")
+
+
+def _masuk_kategori_pulih(item_kat: str, kategori: str) -> bool:
+    if kategori == "semua":
+        return item_kat in KATEGORI_WA
+    return item_kat == kategori
 
 
 def _nama_pt(pt: str) -> str:
@@ -624,6 +992,23 @@ def _kunci_urut_baterai(item: dict[str, Any]) -> tuple[int, float, float, str, s
     return (0, ts, soc, nama_pt, nama)
 
 
+def _kunci_urut_pulih(item: dict[str, Any]) -> tuple[int, float, str, str]:
+    s = item["s"]
+    awal: float | None = None
+    for p in item["pulih"]:
+        dt = _parse_iso_aman(p.get("pulih_iso"))
+        if dt is None:
+            continue
+        ts = dt.timestamp()
+        if awal is None or ts < awal:
+            awal = ts
+    nama_pt = str(s["pt"] or "").lower()
+    nama = str(s["name"] or "").lower()
+    if awal is None:
+        return (1, float("inf"), nama_pt, nama)
+    return (0, awal, nama_pt, nama)
+
+
 def teks_whatsapp(
     daftar: list[dict[str, Any]],
     total: int,
@@ -632,10 +1017,12 @@ def teks_whatsapp(
     sekarang: datetime,
     kategori: str = "semua",
     aturan: AturanAmbang | None = None,
+    pulih: Sequence[dict[str, Any]] | None = None,
 ) -> str:
     """Teks WhatsApp 1 bubble per PT. kategori: semua, tidak-upload, atau baterai.
 
     Sinyal lemah dan baterai waspada tidak pernah masuk pesan; keduanya hanya di dashboard.
+    Parameter opsional pulih menampilkan alat yang baru kembali normal sejak laporan terakhir.
     """
     a = aturan if aturan is not None else muat_aturan()
     saring: list[dict[str, Any]] = []
@@ -643,7 +1030,16 @@ def teks_whatsapp(
         masalah = [m for m in d["masalah"] if _masuk_kategori(m[0], kategori)]
         if masalah:
             saring.append({"s": d["s"], "masalah": masalah})
-    if not saring:
+
+    kelompok_pulih: list[dict[str, Any]] = []
+    for d in pulih or ():
+        item_p = [
+            p for p in d.get("pulih", ()) if _masuk_kategori_pulih(str(p.get("kategori", "")), kategori)
+        ]
+        if item_p:
+            kelompok_pulih.append({"s": d["s"], "pulih": item_p})
+
+    if not saring and not kelompok_pulih:
         return ""
 
     kelompok_tidak_kirim: list[dict[str, Any]] = []
@@ -658,12 +1054,48 @@ def teks_whatsapp(
 
     kelompok_tidak_kirim.sort(key=_kunci_urut_tidak_kirim)
     kelompok_baterai.sort(key=_kunci_urut_baterai)
+    kelompok_pulih.sort(key=_kunci_urut_pulih)
 
     nama_pt = _nama_pt(pt)
     tempat = f" di {nama_pt}" if nama_pt else ""
     batas_bat = num(a.baterai_lemah_maks, 0)
+    n_pulih = len(kelompok_pulih)
 
-    if kategori == "semua":
+    if not saring:
+        # Tidak ada masalah aktif, tetapi ada alat yang baru kembali normal.
+        if kategori == "semua":
+            judul = (
+                f"✅ *Laporan TMAT — {nama_pt}*"
+                if nama_pt
+                else "✅ *Laporan TMAT — semua PT*"
+            )
+            ringkasan = (
+                f"Semua {total} alat{tempat} kini normal ({n_pulih} alat baru kembali normal)."
+            )
+        elif kategori == "tidak-upload":
+            judul = (
+                f"✅ *TMAT kembali kirim data — {nama_pt}*"
+                if nama_pt
+                else "✅ *TMAT kembali kirim data*"
+            )
+            ringkasan = (
+                f"Semua {total} alat{tempat} kini aktif mengirim data ({n_pulih} alat baru pulih)."
+            )
+        else:
+            judul = (
+                f"✅ *TMAT baterai kembali normal — {nama_pt}*"
+                if nama_pt
+                else "✅ *TMAT baterai kembali normal*"
+            )
+            ringkasan = (
+                f"Semua {total} alat{tempat} kini tidak baterai lemah ({n_pulih} alat baru pulih)."
+            )
+        baris = [judul, label_waktu(sekarang)]
+        if area:
+            saringan = f"Area {area}, {nama_pt}" if nama_pt else f"Area {area}"
+            baris.append(f"Filter: {saringan}")
+        baris += ["", ringkasan]
+    elif kategori == "semua":
         judul = (
             f"⚠️ *Laporan TMAT — {nama_pt}*"
             if nama_pt
@@ -675,30 +1107,53 @@ def teks_whatsapp(
             baris.append(f"Filter: {saringan}")
         baris.append("")
         if kelompok_tidak_kirim and kelompok_baterai:
-            baris += [
-                f"Dari {total} alat{tempat}, {len(saring)} alat perlu dicek:",
-                f"• Tidak kirim data: {len(kelompok_tidak_kirim)} alat",
-                f"• Baterai lemah ({batas_bat}% ke bawah): {len(kelompok_baterai)} alat",
-            ]
+            if n_pulih:
+                baris += [
+                    f"Dari {total} alat{tempat}, {len(saring)} alat perlu dicek dan {n_pulih} alat kembali normal:",
+                    f"• Tidak kirim data: {len(kelompok_tidak_kirim)} alat",
+                    f"• Baterai lemah ({batas_bat}% ke bawah): {len(kelompok_baterai)} alat",
+                    f"• Kembali normal: {n_pulih} alat",
+                ]
+            else:
+                baris += [
+                    f"Dari {total} alat{tempat}, {len(saring)} alat perlu dicek:",
+                    f"• Tidak kirim data: {len(kelompok_tidak_kirim)} alat",
+                    f"• Baterai lemah ({batas_bat}% ke bawah): {len(kelompok_baterai)} alat",
+                ]
         elif kelompok_tidak_kirim:
-            baris.append(
-                f"Dari {total} alat{tempat}, {len(kelompok_tidak_kirim)} alat tidak kirim data."
-            )
+            if n_pulih:
+                baris += [
+                    f"Dari {total} alat{tempat}, {len(kelompok_tidak_kirim)} alat perlu dicek dan {n_pulih} alat kembali normal:",
+                    f"• Tidak kirim data: {len(kelompok_tidak_kirim)} alat",
+                    f"• Kembali normal: {n_pulih} alat",
+                ]
+            else:
+                baris.append(
+                    f"Dari {total} alat{tempat}, {len(kelompok_tidak_kirim)} alat tidak kirim data."
+                )
         else:
-            baris.append(
-                f"Dari {total} alat{tempat}, {len(kelompok_baterai)} alat baterai lemah ({batas_bat}% ke bawah)."
-            )
+            if n_pulih:
+                baris += [
+                    f"Dari {total} alat{tempat}, {len(kelompok_baterai)} alat perlu dicek dan {n_pulih} alat kembali normal:",
+                    f"• Baterai lemah ({batas_bat}% ke bawah): {len(kelompok_baterai)} alat",
+                    f"• Kembali normal: {n_pulih} alat",
+                ]
+            else:
+                baris.append(
+                    f"Dari {total} alat{tempat}, {len(kelompok_baterai)} alat baterai lemah ({batas_bat}% ke bawah)."
+                )
     elif kategori == "tidak-upload":
         judul = (
             f"📵 *TMAT tidak kirim data — {nama_pt}*"
             if nama_pt
             else "📵 *TMAT tidak kirim data*"
         )
+        ket_pulih = f", dan {n_pulih} alat kembali kirim" if n_pulih else ""
         baris = [
             judul,
             label_waktu(sekarang),
             "",
-            f"Dari {total} alat{tempat}, {len(kelompok_tidak_kirim)} alat tidak kirim data.",
+            f"Dari {total} alat{tempat}, {len(kelompok_tidak_kirim)} alat tidak kirim data{ket_pulih}.",
         ]
     else:
         judul = (
@@ -706,11 +1161,12 @@ def teks_whatsapp(
             if nama_pt
             else "🔋 *TMAT baterai lemah*"
         )
+        ket_pulih = f", dan {n_pulih} alat baterai membaik" if n_pulih else ""
         baris = [
             judul,
             label_waktu(sekarang),
             "",
-            f"Dari {total} alat{tempat}, {len(kelompok_baterai)} alat baterai lemah ({batas_bat}% ke bawah).",
+            f"Dari {total} alat{tempat}, {len(kelompok_baterai)} alat baterai lemah ({batas_bat}% ke bawah){ket_pulih}.",
         ]
 
     if kelompok_tidak_kirim:
@@ -782,6 +1238,32 @@ def teks_whatsapp(
             if i < len(kelompok_baterai):
                 baris.append("")
 
+    if kelompok_pulih:
+        baris += [
+            "",
+            PEMISAH_WA,
+            f"✅ *Kembali normal ({len(kelompok_pulih)} alat)*",
+            "",
+        ]
+        for i, d in enumerate(kelompok_pulih, 1):
+            s = d["s"]
+            lokasi = " · ".join(
+                x
+                for x in (
+                    "" if pt else s["pt"],
+                    s["region"],
+                    (s["uplink_mode"] or "").upper(),
+                )
+                if x
+            )
+            baris.append(f"{i}. *{s['name']}*")
+            if lokasi:
+                baris.append(f"   {lokasi}")
+            for p in d["pulih"]:
+                baris.append(f"   {p['teks']}")
+            if i < len(kelompok_pulih):
+                baris.append("")
+
     return "\n".join(baris).rstrip()
 
 
@@ -792,6 +1274,7 @@ def daftar_paket_wa(
     area: str = "",
     pt: str = "",
     aturan: AturanAmbang | None = None,
+    pulih: Sequence[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Bangun paket teks WhatsApp gabungan, per-area, dan per-PT untuk web dan CLI."""
     a = aturan if aturan is not None else muat_aturan()
@@ -805,24 +1288,40 @@ def daftar_paket_wa(
         for d in daftar
         if (not area or d["s"]["region"] == area) and (not pt or d["s"]["pt"] == pt)
     ]
+    pulih_terfilter = [
+        d
+        for d in (pulih or ())
+        if (not area or d["s"]["region"] == area) and (not pt or d["s"]["pt"] == pt)
+    ]
     total = len(stasiun_terfilter)
     per_pt_daftar: dict[str, list[dict[str, Any]]] = {}
+    per_pt_pulih: dict[str, list[dict[str, Any]]] = {}
     per_area_daftar: dict[str, list[dict[str, Any]]] = {}
+    per_area_pulih: dict[str, list[dict[str, Any]]] = {}
     for d in daftar_terfilter:
         per_pt_daftar.setdefault(d["s"]["pt"], []).append(d)
         reg = d["s"]["region"] or ""
         if reg:
             per_area_daftar.setdefault(reg, []).append(d)
+    for d in pulih_terfilter:
+        per_pt_pulih.setdefault(d["s"]["pt"], []).append(d)
+        reg = d["s"]["region"] or ""
+        if reg:
+            per_area_pulih.setdefault(reg, []).append(d)
+
     per_pt: list[dict[str, Any]] = []
-    for nama_pt in sorted(per_pt_daftar):
+    for nama_pt in sorted(set(per_pt_daftar) | set(per_pt_pulih)):
         total_pt = sum(1 for s in stasiun_terfilter if s["pt"] == nama_pt)
-        item_pt = per_pt_daftar[nama_pt]
-        semua_pt = teks_whatsapp(item_pt, total_pt, area, nama_pt, sekarang, "semua", a)
+        item_pt = per_pt_daftar.get(nama_pt, [])
+        pulih_pt = per_pt_pulih.get(nama_pt, [])
+        semua_pt = teks_whatsapp(
+            item_pt, total_pt, area, nama_pt, sekarang, "semua", a, pulih=pulih_pt
+        )
         tidak_upload_pt = teks_whatsapp(
-            item_pt, total_pt, area, nama_pt, sekarang, "tidak-upload", a
+            item_pt, total_pt, area, nama_pt, sekarang, "tidak-upload", a, pulih=pulih_pt
         )
         baterai_pt = teks_whatsapp(
-            item_pt, total_pt, area, nama_pt, sekarang, "baterai", a
+            item_pt, total_pt, area, nama_pt, sekarang, "baterai", a, pulih=pulih_pt
         )
         if not (semua_pt or tidak_upload_pt or baterai_pt):
             continue
@@ -831,23 +1330,32 @@ def daftar_paket_wa(
                 "pt": nama_pt,
                 "total": total_pt,
                 "jumlah_perlu": len(item_pt),
+                "jumlah_pulih": len(pulih_pt),
                 "semua": semua_pt,
                 "tidak_upload": tidak_upload_pt,
                 "baterai": baterai_pt,
             }
         )
     per_area: list[dict[str, Any]] = []
-    for nama_area in sorted(per_area_daftar):
+    for nama_area in sorted(set(per_area_daftar) | set(per_area_pulih)):
         total_area = sum(1 for s in stasiun_terfilter if s["region"] == nama_area)
-        item_area = per_area_daftar[nama_area]
+        item_area = per_area_daftar.get(nama_area, [])
+        pulih_area = per_area_pulih.get(nama_area, [])
         semua_area = teks_whatsapp(
-            item_area, total_area, nama_area, "", sekarang, "semua", a
+            item_area, total_area, nama_area, "", sekarang, "semua", a, pulih=pulih_area
         )
         tidak_upload_area = teks_whatsapp(
-            item_area, total_area, nama_area, "", sekarang, "tidak-upload", a
+            item_area,
+            total_area,
+            nama_area,
+            "",
+            sekarang,
+            "tidak-upload",
+            a,
+            pulih=pulih_area,
         )
         baterai_area = teks_whatsapp(
-            item_area, total_area, nama_area, "", sekarang, "baterai", a
+            item_area, total_area, nama_area, "", sekarang, "baterai", a, pulih=pulih_area
         )
         if not (semua_area or tidak_upload_area or baterai_area):
             continue
@@ -856,18 +1364,35 @@ def daftar_paket_wa(
                 "area": nama_area,
                 "total": total_area,
                 "jumlah_perlu": len(item_area),
+                "jumlah_pulih": len(pulih_area),
                 "semua": semua_area,
                 "tidak_upload": tidak_upload_area,
                 "baterai": baterai_area,
             }
         )
     return {
-        "semua": teks_whatsapp(daftar_terfilter, total, area, pt, sekarang, "semua", a),
+        "semua": teks_whatsapp(
+            daftar_terfilter, total, area, pt, sekarang, "semua", a, pulih=pulih_terfilter
+        ),
         "tidak_upload": teks_whatsapp(
-            daftar_terfilter, total, area, pt, sekarang, "tidak-upload", a
+            daftar_terfilter,
+            total,
+            area,
+            pt,
+            sekarang,
+            "tidak-upload",
+            a,
+            pulih=pulih_terfilter,
         ),
         "baterai": teks_whatsapp(
-            daftar_terfilter, total, area, pt, sekarang, "baterai", a
+            daftar_terfilter,
+            total,
+            area,
+            pt,
+            sekarang,
+            "baterai",
+            a,
+            pulih=pulih_terfilter,
         ),
         "per_pt": per_pt,
         "per_area": per_area,

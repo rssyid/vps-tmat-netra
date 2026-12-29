@@ -1138,6 +1138,76 @@ class SecurityAndUxHardeningTest(unittest.TestCase):
                 self.assertIn(mk, body, msg=f"{path} missing {mk}")
             self.assertNotIn("—", strip_json_scripts(body), msg=f"{path} contains em-dash")
 
+    def test_matriks_paket_wa_menyertakan_alat_kembali_normal(self):
+        import tempfile
+        import aturan
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "pulih.db"
+            conn_rw = aturan.open_db_rw(db_path)
+            conn_rw.executescript(
+                """
+                CREATE TABLE station (
+                    imei TEXT PRIMARY KEY, name TEXT NOT NULL, region TEXT, pt TEXT,
+                    estate TEXT, block TEXT, seen_at TEXT NOT NULL
+                );
+                CREATE TABLE reading (
+                    imei TEXT NOT NULL, hour_iso TEXT NOT NULL, tmat_cm REAL, rain_mm REAL,
+                    soil_pct REAL, lat REAL, lon REAL, sat INTEGER, batt_v REAL, batt_soc REAL,
+                    batt_cur REAL, batt_temp REAL, rtt_ms REAL, uplink_mode TEXT,
+                    collected_at TEXT NOT NULL, PRIMARY KEY (imei, hour_iso)
+                );
+                CREATE TABLE run (
+                    run_at TEXT PRIMARY KEY, window_from TEXT NOT NULL, window_to TEXT NOT NULL,
+                    status TEXT NOT NULL, reading_count INTEGER NOT NULL, payload_json TEXT
+                );
+                """
+            )
+            t0 = datetime(2026, 12, 27, 0, 0, tzinfo=timezone.utc)
+            t1 = datetime(2026, 12, 29, 9, 0, tzinfo=timezone.utc)
+            conn_rw.execute(
+                "INSERT INTO station VALUES (?,?,?,?,?,?,?)",
+                ("9001", "BAS UJI - 01", "Riau", "BAS", "UJI", "01", "2026-12-29T09:00:00Z"),
+            )
+            conn_rw.execute(
+                """INSERT INTO reading
+                   (imei, hour_iso, tmat_cm, batt_soc, rtt_ms, uplink_mode, collected_at)
+                   VALUES (?,?,?,?,?,?,?)""",
+                ("9001", "2026-12-27T00:00:00Z", -22.0, 80.0, 60.0, "gsm", "2026-12-27T00:10:00Z"),
+            )
+            stasiun_t0 = aturan.muat_stasiun(conn_rw)
+            perlu_t0 = aturan.daftar_perlu_dicek(
+                conn_rw, stasiun_t0, t0 + timedelta(hours=30), "", "BAS"
+            )
+            aturan.simpan_wa_state_pt(conn_rw, stasiun_t0, perlu_t0, "BAS", t0 + timedelta(hours=30))
+
+            conn_rw.execute(
+                """INSERT INTO reading
+                   (imei, hour_iso, tmat_cm, batt_soc, rtt_ms, uplink_mode, collected_at)
+                   VALUES (?,?,?,?,?,?,?)""",
+                ("9001", "2026-12-29T08:00:00Z", -21.0, 81.0, 55.0, "gsm", "2026-12-29T08:10:00Z"),
+            )
+            conn_rw.execute(
+                "INSERT INTO run VALUES (?,?,?,?,?,?)",
+                ("2026-12-29T08:10:00Z", "2026-12-29T06:00:00Z", "2026-12-29T09:00:00Z", "ok", 1, None),
+            )
+            conn_rw.commit()
+            conn_rw.close()
+
+            conn_ro = aturan.open_db(db_path)
+            try:
+                payload = self.serve_mod.build_matriks_payload(conn_ro, sekarang=t1)
+            finally:
+                conn_ro.close()
+
+            paket = payload["paket_wa"]
+            self.assertIn("Kembali normal (1 alat)", paket["semua"])
+            self.assertEqual(len(paket["per_pt"]), 1)
+            self.assertEqual(paket["per_pt"][0]["pt"], "BAS")
+            self.assertEqual(paket["per_pt"][0]["jumlah_perlu"], 0)
+            self.assertEqual(paket["per_pt"][0]["jumlah_pulih"], 1)
+            self.assertIn("✅ *Laporan TMAT — PT BAS*", paket["per_pt"][0]["semua"])
+
 
 if __name__ == "__main__":
     unittest.main()

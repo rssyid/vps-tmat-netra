@@ -178,6 +178,131 @@ class KirimWaScriptTest(unittest.TestCase):
             self.assertEqual(r.returncode, 0, msg=r.stderr)
             self.assertIn("=== PT THIP ===", r.stdout)
             self.assertFalse(log.exists())
+            # WA_DRY=1 tidak boleh membuat atau mengubah tabel wa_state
+            conn = sqlite3.connect(db)
+            ada = conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='wa_state'"
+            ).fetchone()
+            conn.close()
+            self.assertIsNone(ada)
+
+    def test_multi_cycle_recovery_and_cleared_state(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            db = t / "tmat.db"
+            log = t / "hermes.log"
+            hermes = t / "hermes"
+            env_file = t / "hermes.env"
+            env_file.write_text("WHATSAPP_ALLOWED_USERS=628111\n", encoding="utf-8")
+            _write_mock_hermes(hermes, log)
+            _create_db(db, run_offset_hours=0.5, run_status="ok")
+
+            env = self._base_env(t, db, hermes, env_file)
+            env["WA_DRY"] = "0"
+            env["WA_RETRY_JEDA"] = "0"
+
+            # Siklus 1: alat tidak kirim -> kirim laporan bermasalah & catat wa_state
+            r1 = subprocess.run(
+                ["bash", str(PROJECT_ROOT / "kirim_wa.sh")],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r1.returncode, 0, msg=r1.stderr)
+            conn = sqlite3.connect(db)
+            rows1 = conn.execute("SELECT imei, kategori, pt FROM wa_state").fetchall()
+            self.assertEqual(rows1, [("1", "tidak-upload", "THIP")])
+
+            # Alat kembali aktif mengirim data 1 jam lalu
+            now = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
+            baru_iso = (now - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            run_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            conn.execute(
+                """INSERT OR REPLACE INTO reading
+                   (imei, hour_iso, tmat_cm, batt_soc, rtt_ms, uplink_mode, collected_at)
+                   VALUES (?,?,?,?,?,?,?)""",
+                ("1", baru_iso, -20.0, 82.0, 40.0, "gsm", run_iso),
+            )
+            conn.execute(
+                "INSERT OR REPLACE INTO run VALUES (?,?,?,?,?,?)",
+                (run_iso, baru_iso, run_iso, "ok", 1, None),
+            )
+            conn.commit()
+            conn.close()
+
+            # Siklus 2: semua alat PT THIP normal -> tetap kirim 1 pesan positif berisi Kembali normal
+            log.unlink()
+            r2 = subprocess.run(
+                ["bash", str(PROJECT_ROOT / "kirim_wa.sh")],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r2.returncode, 0, msg=r2.stderr)
+            logged2 = log.read_text(encoding="utf-8")
+            self.assertIn("✅ *Laporan TMAT — PT THIP*", logged2)
+            self.assertIn("Kembali normal (1 alat)", logged2)
+            self.assertIn("Kembali kirim sejak", logged2)
+
+            conn = sqlite3.connect(db)
+            rows2 = conn.execute("SELECT imei, kategori FROM wa_state").fetchall()
+            conn.close()
+            self.assertEqual(rows2, [])
+
+            # Siklus 3: tidak ada masalah dan tidak ada yang baru pulih -> tidak kirim
+            log.unlink()
+            r3 = subprocess.run(
+                ["bash", str(PROJECT_ROOT / "kirim_wa.sh")],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r3.returncode, 0, msg=r3.stderr)
+            self.assertFalse(log.exists())
+
+    def test_partial_recipient_failure_holds_wa_state(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            db = t / "tmat.db"
+            log = t / "hermes.log"
+            hermes = t / "hermes"
+            env_file = t / "hermes.env"
+            env_file.write_text('WHATSAPP_ALLOWED_USERS="628111,628999"\n', encoding="utf-8")
+            hermes.write_text(
+                f"""#!/usr/bin/env bash
+PAYLOAD="$(cat)"
+echo "---CALL $*---" >> "{log}"
+if [[ "$*" == *"whatsapp:628111"* ]]; then
+    echo '{{"success": true}}'
+    exit 0
+fi
+if [[ "$*" == *"whatsapp:628999"* ]]; then
+    echo '{{"success": false, "error": "timeout"}}'
+    exit 1
+fi
+exit 0
+""",
+                encoding="utf-8",
+            )
+            hermes.chmod(0o755)
+            _create_db(db, run_offset_hours=0.5, run_status="ok")
+
+            env = self._base_env(t, db, hermes, env_file)
+            env["WA_DRY"] = "0"
+            env["WA_RETRY_JEDA"] = "0"
+            r = subprocess.run(
+                ["bash", str(PROJECT_ROOT / "kirim_wa.sh")],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r.returncode, 1)
+            conn = sqlite3.connect(db)
+            ada = conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='wa_state'"
+            ).fetchone()
+            conn.close()
+            self.assertIsNone(ada)
 
 
 @unittest.skipUnless(shutil.which("node"), "node tidak terpasang")
