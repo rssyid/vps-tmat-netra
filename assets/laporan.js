@@ -88,6 +88,30 @@
     return fallbackSampai || '-';
   }
 
+  function formatJamWibSekarang() {
+    var now = new Date();
+    try {
+      var parts = new Intl.DateTimeFormat('en-GB', {
+        timeZone: 'Asia/Jakarta',
+        hour: '2-digit',
+        minute: '2-digit',
+        hourCycle: 'h23'
+      }).formatToParts(now);
+      var map = {};
+      parts.forEach(function (p) { map[p.type] = p.value; });
+      if (map.hour && map.minute) return map.hour + ':' + map.minute + ' WIB';
+    } catch (e) { /* gunakan fallback UTC+7 */ }
+    var wib = new Date(now.getTime() + 7 * 3600000);
+    var hh = String(wib.getUTCHours()).padStart(2, '0');
+    var mm = String(wib.getUTCMinutes()).padStart(2, '0');
+    return hh + ':' + mm + ' WIB';
+  }
+
+  function formatPembaruanDenganJam(lastUpdEyd) {
+    var tgl = lastUpdEyd || '-';
+    return tgl + ' ' + formatJamWibSekarang();
+  }
+
   function bermasalahHtml(perluDicek, rincian) {
     var n = Number(perluDicek) || 0;
     if (n <= 0) return '<span class="nilai-aman">0 alat</span>';
@@ -866,7 +890,7 @@
     return {
       tema: 'laporan-merah',
       tampilFooterCatatan: false,
-      catatanAtas: 'Pembaruan terakhir: ' + lastUpdEyd + (state.area ? (' · Area: ' + state.area) : ''),
+      catatanAtas: 'Pembaruan terakhir: ' + formatPembaruanDenganJam(lastUpdEyd) + (state.area ? (' · Area: ' + state.area) : ''),
       catatanBawah: d.catatan_ambang || '',
       headers: [
         { label: 'PT', minW: 66 },
@@ -992,7 +1016,7 @@
   function buildBermasalahChartSpec(d, items, g) {
     var lastUpdEyd = g.last_update_eyd || d.last_update_eyd || g.last_update_tanggal || '-';
     return {
-      catatanAtas: 'Pembaruan terakhir: ' + lastUpdEyd + (state.area ? (' · Area: ' + state.area) : ''),
+      catatanAtas: 'Pembaruan terakhir: ' + formatPembaruanDenganJam(lastUpdEyd) + (state.area ? (' · Area: ' + state.area) : ''),
       judul: 'Alat bermasalah',
       totalAlat: g.total,
       items: items,
@@ -1071,7 +1095,7 @@
       var spec = {
         tema: 'laporan-merah',
         tampilFooterCatatan: false,
-        catatanAtas: 'Pembaruan terakhir: ' + lastUpdEyd + (filterInfo.length ? (' · ' + filterInfo.join(', ')) : ''),
+        catatanAtas: 'Pembaruan terakhir: ' + formatPembaruanDenganJam(lastUpdEyd) + (filterInfo.length ? (' · ' + filterInfo.join(', ')) : ''),
         headers: [
           { label: 'Alat', minW: 135, maxW: 220 },
           { label: 'PT', minW: 64 },

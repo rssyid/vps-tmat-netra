@@ -3450,6 +3450,8 @@ class Handler(BaseHTTPRequestHandler):
                     or payload_l.get("last_update_tanggal")
                     or ""
                 )
+                if last_upd:
+                    last_upd = f"{last_upd} {datetime.now(WIB).strftime('%H:%M WIB')}"
                 catatan_ambang = payload_l.get("catatan_ambang") or ""
                 bermasalah_rows = [
                     x for x in (payload_l.get("alat_bermasalah") or [])

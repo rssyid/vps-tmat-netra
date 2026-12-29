@@ -863,7 +863,9 @@ class ServerHttpTest(unittest.TestCase):
                 self.assertEqual(wb.sheetnames, expected_sheets)
                 for ws_name in expected_sheets:
                     ws = wb[ws_name]
-                    self.assertTrue(str(ws["A1"].value).startswith("Pembaruan terakhir: "))
+                    a1_val = str(ws["A1"].value)
+                    self.assertTrue(a1_val.startswith("Pembaruan terakhir: "))
+                    self.assertIsNotNone(re.search(r" \d{2}:\d{2} WIB$", a1_val), a1_val)
                     self.assertTrue(str(ws["A2"].fill.fgColor.rgb).endswith("A61414"))
                 if "Ringkasan per PT" in expected_sheets:
                     self.assertEqual(wb["Ringkasan per PT"].max_column, 9)
@@ -873,6 +875,9 @@ class ServerHttpTest(unittest.TestCase):
                     ws_b = wb["Alat bermasalah"]
                     self.assertEqual(ws_b.max_column, 14)
                     self.assertEqual(ws_b["E2"].value, "Uplink")
+
+        _, _, lap_js = self._get("/assets/laporan.js")
+        self.assertIn("formatJamWibSekarang", lap_js)
 
         # /analisis + API + 2 Excel + 404
         status_ana, _, body_ana = self._get("/analisis")
