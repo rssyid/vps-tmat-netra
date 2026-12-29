@@ -328,6 +328,40 @@ console.log('OK');
         self.assertEqual(r.returncode, 0, msg=r.stderr)
         self.assertEqual(r.stdout.strip(), "OK")
 
+    def test_safe_external_url_and_svg_threshold_css(self):
+        script = r"""
+const fs = require('fs');
+const src = fs.readFileSync('assets/dashboard.js', 'utf8');
+const m = src.match(/function safeExternalUrl\(raw\) \{[\s\S]*?\n  \}/);
+if (!m) throw new Error('safeExternalUrl not found');
+const fn = new Function('window', m[0] + '\nreturn safeExternalUrl;');
+const safeUrl = fn({ location: { origin: 'http://127.0.0.1:3002' } });
+if (safeUrl('https://datalab.netra360.id/d/x') !== 'https://datalab.netra360.id/d/x') {
+  throw new Error('HTTPS URL rejected');
+}
+if (safeUrl('http://localhost:3002/a') !== 'http://localhost:3002/a') {
+  throw new Error('HTTP URL rejected');
+}
+for (const bad of ['javascript:alert(1)', 'data:text/html,<script>', 'vbscript:msgbox']) {
+  if (safeUrl(bad) !== '') throw new Error('Unsafe URL allowed: ' + bad);
+}
+console.log('OK');
+"""
+        r = subprocess.run(
+            ["node", "-e", script],
+            cwd=PROJECT_ROOT,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(r.returncode, 0, msg=r.stderr)
+        self.assertEqual(r.stdout.strip(), "OK")
+
+        css_src = (PROJECT_ROOT / "assets" / "app.css").read_text(encoding="utf-8")
+        self.assertRegex(css_src, r"\.grafik\s+\.g-batas-baterai-waspada\s*\{\s*stroke:\s*var\(--warn\);")
+        self.assertRegex(css_src, r"\.grafik\s+\.g-batas-rtt-baik\s*\{\s*stroke:\s*var\(--ok\);")
+        for selector in (".skip-link", ".offline-banner", ".filter-primary", ".filter-more-btn", ".active-filters", ".filter-pill", ".skeleton", ".is-busy"):
+            self.assertIn(selector, css_src, msg=f"Missing CSS rule {selector}")
+
 
 if __name__ == "__main__":
     unittest.main()

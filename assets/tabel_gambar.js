@@ -563,14 +563,30 @@
       btnCloseFoot: document.getElementById('img-copy-close-foot'),
       originEl: document.getElementById('img-copy-origin'),
       btnCopyOrigin: document.getElementById('img-copy-origin-btn'),
-      originStatus: document.getElementById('img-copy-origin-status')
+      originStatus: document.getElementById('img-copy-origin-status'),
+      httpGuide: document.getElementById('img-copy-http-guide')
     };
+  }
+
+  function lepasScrollBody() {
+    var ids = ['cmd-overlay', 'drawer-overlay', 'wa-modal-overlay', 'img-copy-modal-overlay'];
+    var masihTerbuka = document.body.classList.contains('sidebar-open');
+    if (!masihTerbuka) {
+      for (var i = 0; i < ids.length; i += 1) {
+        var el = document.getElementById(ids[i]);
+        if (el && !el.hidden) {
+          masihTerbuka = true;
+          break;
+        }
+      }
+    }
+    document.body.classList.toggle('overlay-locked', masihTerbuka);
   }
 
   function tutupModal() {
     var els = getModalEls();
     if (els.overlay) els.overlay.hidden = true;
-    document.body.style.overflow = '';
+    lepasScrollBody();
     if (lastTriggerEl && typeof lastTriggerEl.focus === 'function') {
       try { lastTriggerEl.focus(); } catch (e) { /* abaikan */ }
     }
@@ -627,9 +643,30 @@
       });
     }
     document.addEventListener('keydown', function (e) {
-      if (e.key === 'Escape' && els.overlay && !els.overlay.hidden) {
+      if (!els.overlay || els.overlay.hidden) return;
+      if (e.key === 'Escape') {
         e.stopPropagation();
         tutupModal();
+        return;
+      }
+      if (e.key === 'Tab' && els.modal) {
+        var nodes = Array.prototype.slice.call(
+          els.modal.querySelectorAll('a[href], button:not([disabled]), summary, input:not([disabled]), [tabindex]:not([tabindex="-1"])')
+        ).filter(function (node) {
+          return node.offsetParent !== null && !node.closest('[hidden]');
+        });
+        if (!nodes.length) return;
+        var first = nodes[0];
+        var last = nodes[nodes.length - 1];
+        if (e.shiftKey) {
+          if (document.activeElement === first || document.activeElement === els.modal || !els.modal.contains(document.activeElement)) {
+            e.preventDefault();
+            last.focus();
+          }
+        } else if (document.activeElement === last || !els.modal.contains(document.activeElement)) {
+          e.preventDefault();
+          first.focus();
+        }
       }
     });
   }
@@ -669,10 +706,11 @@
     }
     if (els.originEl) els.originEl.textContent = window.location.origin;
     if (els.originStatus) els.originStatus.textContent = '';
+    if (els.httpGuide) els.httpGuide.hidden = Boolean(window.isSecureContext);
     els.preview.src = lastObjectUrl;
     els.preview.alt = opsi.judul || 'Pratinjau gambar tabel';
     els.overlay.hidden = false;
-    document.body.style.overflow = 'hidden';
+    document.body.classList.add('overlay-locked');
     if (els.modal && typeof els.modal.focus === 'function') {
       try { els.modal.focus(); } catch (e) { /* abaikan */ }
     }

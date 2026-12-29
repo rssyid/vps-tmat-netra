@@ -15,16 +15,16 @@ colors:
   primary: "#9DE500"
   primary-hover: "#8FD100"
   primary-ink: "#2B4408"
-  ok: "#008A38"
+  ok: "#006B2B"
   ok-dot: "#00A544"
-  warn: "#B85D00"
+  warn: "#9A4D00"
   warn-dot: "#DD7400"
   danger: "#CC0012"
   danger-dot: "#E40014"
-  info: "#0070AD"
+  info: "#005E94"
   dry: "#B43C09"
   dry-bg: "#FFF4ED"
-  dry-bar: "#EA580C"
+  dry-bar: "#C2410C"
   wet: "#1D4ED8"
   wet-bg: "#EFF6FF"
   wet-bar: "#2563EB"
@@ -103,10 +103,11 @@ Antarmuka (`serve.py`, `assets/app.css`, `assets/dashboard.js`, `assets/grafik.j
 ## Komponen Utama
 
 - **Kartu ringkasan interaktif** (`.overview-grid`, 2 kolom): `Status pengiriman` dan `Kondisi gambut (KPN)` dengan batang distribusi bertumpuk (`.stacked-bar`/`.sb-seg`) dan baris rincian yang dapat diklik sebagai filter cepat.
-- **Bilah filter dan matriks 24 jam**: Pencarian, filter Area/PT/status/zona/uplink, chip `Hanya perlu dicek`, `Baterai waspada`, dan `Sinyal lemah`, serta pengurutan instan di sisi klien tersinkron ke URL dan tautan ekspor Excel. Header matriks sticky 2 baris (`top: 32px` untuk baris kedua).
-- **Layar HP (`<= 900px`)**: Matriks berubah menjadi daftar datar 3 kolom (TMAT, baterai, jaringan `ms`) dengan pita 24 ruas warna zona (`.pita-24`). Seluruh tombol, chip, baris filter distribusi (`.dist-row`), select, dan input memiliki tinggi sentuh minimum `44px`.
-- **Overlay**: Tooltip sel matriks adaptif (`#matriks-tip` dengan `.tip-head` dan `.tip-grid`), laci detail cepat 3 hari (`#station-drawer` dengan `.drawer-kpis` dan grafik SVG mini), modal pratinjau WhatsApp (`#wa-modal` dengan `#wa-preview` setinggi `280px`), dan Command Palette global (`Ctrl+K` / `Cmd+K` / `/`).
-- **Grafik 3 tab stasiun (`/stasiun/<imei>`)**: `TMAT & hujan`, `Baterai` (SOC, tegangan, suhu), dan `Jaringan` (RTT ms) dengan garis ambang dinamis dari `aturan.py`, zoom, tooltip sentuh/kursor, ekspor PNG 2x sesuai tema aktif, serta sort dan paginasi tabel jam.
+- **Bilah filter dan matriks 24 jam**: Pencarian, filter Area/PT/status/zona/uplink, chip `Hanya perlu dicek`, `Baterai waspada`, dan `Sinyal lemah`, serta pengurutan instan di sisi klien tersinkron ke URL dan tautan ekspor Excel. Chip filter aktif (`.active-filters`) memudahkan penghapusan per kriteria maupun `Hapus semua`. Header matriks sticky 2 baris (`top: 32px` untuk baris kedua).
+- **Layar HP (`<= 900px`)**: Matriks berubah menjadi daftar datar 3 kolom (TMAT, baterai, jaringan `ms`) dengan pita 24 ruas warna zona (`.pita-24`). Filter lanjutan terlipat di balik tombol `Filter lanjutan` (`.filter-advanced`). Seluruh tombol, chip, baris filter distribusi (`.dist-row`), select, dan input memiliki tinggi sentuh minimum `44px`, dan input memakai `font-size: 16px` agar iOS Safari tidak melakukan zoom otomatis.
+- **Aksesibilitas & keandalan antarmuka**: Skip link (`.skip-link`) ke `#main-content`, banner luring (`#offline-banner`), dan kerangka muat (`.skeleton`) pada laci detail stasiun.
+- **Overlay**: Tooltip sel matriks adaptif (`#matriks-tip` dengan `.tip-head`, `.tip-grid`, dan tombol `Ringkasan alat` saat disematkan), laci detail cepat 3 hari (`#station-drawer` dengan `.drawer-kpis` dan grafik SVG mini), modal pratinjau WhatsApp (`#wa-modal` dengan `#wa-preview` setinggi `280px`), dan Command Palette global (`Ctrl+K` / `Cmd+K` / `/`) dengan dukungan ARIA combobox.
+- **Grafik 3 tab stasiun (`/stasiun/<imei>`)**: `TMAT & hujan`, `Baterai` (SOC, tegangan, suhu), dan `Jaringan` (RTT ms) dengan garis ambang dinamis dari `aturan.py`, zoom via seret / tombol `+/−` / `Ctrl+gulir`, salin IMEI cepat, tooltip sentuh/kursor, ekspor PNG 2x sesuai tema aktif, serta sort dan paginasi tabel jam.
 
 ## Prinsip Jaga Mutu
 

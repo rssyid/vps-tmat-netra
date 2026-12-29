@@ -7,17 +7,21 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import gzip
+import hashlib
 import html
 import json
 import os
 import re
 import sqlite3
+import threading
+import time
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, quote, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlparse
 
 from aturan import (
     BULAN,
@@ -57,6 +61,7 @@ from aturan import (
     teks_info,
     teks_ringkasan,
     teks_whatsapp,
+    validasi_url_http,
     waktu_ringkas,
     wib,
     zona,
@@ -140,26 +145,81 @@ NETRA_SINGLE = (
 AREA = ["Kalbar", "Riau"]
 
 
-def _netra_single_base() -> str:
-    base = (os.getenv("NETRA_BASE_URL", "https://datalab.netra360.id") or "").strip().rstrip("/")
-    if not base:
-        base = "https://datalab.netra360.id"
-    org_id = (os.getenv("NETRA_ORG_ID", "19") or "19").strip()
-    return f"{base}/d/tmat-kpn-single/tmat-single-view?orgId={quote(org_id)}&var-station="
+MAX_URL_LENGTH = 2048
+MAX_QUERY_LEN = 120
+_IMEI_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+_LOG_CTRL_RE = re.compile(r"[\r\n\x00-\x1f\x7f]+")
 
-ANTI_FOUC_HEAD = (
-    "<script>(function(){try{"
+
+def _env_int(nama: str, bawaan: int, minimum: int = 0, maksimum: int = 100000) -> int:
+    mentah = (os.getenv(nama, "") or "").strip()
+    if not mentah:
+        return bawaan
+    try:
+        nilai = int(mentah)
+    except ValueError:
+        return bawaan
+    return max(minimum, min(maksimum, nilai))
+
+
+def _env_bool(nama: str, bawaan: bool = False) -> bool:
+    mentah = (os.getenv(nama, "") or "").strip().lower()
+    if not mentah:
+        return bawaan
+    return mentah in ("1", "true", "ya", "yes", "on")
+
+
+def _valid_imei(mentah: str) -> str:
+    bersih = unquote(mentah or "").strip()
+    if not _IMEI_RE.match(bersih):
+        return ""
+    return bersih
+
+
+def _netra_single_base() -> str:
+    raw = os.getenv("NETRA_BASE_URL", "https://datalab.netra360.id")
+    base = validasi_url_http(raw, "https://datalab.netra360.id")
+    org_id = (os.getenv("NETRA_ORG_ID", "19") or "19").strip()
+    if not re.match(r"^[A-Za-z0-9_-]{1,32}$", org_id):
+        org_id = "19"
+    return f"{base}/d/tmat-kpn-single/tmat-single-view?orgId={quote(org_id, safe='')}&var-station="
+
+
+def _csp_script_hash(kode_js: str) -> str:
+    digest = hashlib.sha256(kode_js.encode("utf-8")).digest()
+    return "'sha256-" + base64.b64encode(digest).decode("ascii") + "'"
+
+
+_ANTI_FOUC_HEAD_JS = (
+    "(function(){try{"
     "var t=localStorage.getItem('tmat-theme');"
     "document.documentElement.dataset.theme=t==='dark'?'dark':'light';"
-    "}catch(e){}})();</script>"
+    "}catch(e){}})();"
 )
-ANTI_FOUC_BODY = (
-    "<script>(function(){try{"
+_ANTI_FOUC_BODY_JS = (
+    "(function(){try{"
     "if(window.innerWidth>960&&localStorage.getItem('tmat-sidebar')==='collapsed'){"
     "document.body.classList.add('sidebar-collapsed');"
     "}"
-    "}catch(e){}})();</script>"
+    "}catch(e){}})();"
 )
+ANTI_FOUC_HEAD = f"<script>{_ANTI_FOUC_HEAD_JS}</script>"
+ANTI_FOUC_BODY = f"<script>{_ANTI_FOUC_BODY_JS}</script>"
+
+CSP_HTML = (
+    "default-src 'none'; "
+    "base-uri 'self'; "
+    "form-action 'self'; "
+    "frame-ancestors 'none'; "
+    "object-src 'none'; "
+    f"script-src 'self' {_csp_script_hash(_ANTI_FOUC_HEAD_JS)} {_csp_script_hash(_ANTI_FOUC_BODY_JS)}; "
+    "style-src 'self' 'unsafe-inline'; "
+    "style-src-elem 'self'; "
+    "font-src 'self'; "
+    "img-src 'self' data: blob:; "
+    "connect-src 'self'"
+)
+CSP_SVG = "default-src 'none'; style-src 'unsafe-inline'; sandbox"
 FAVICON_DATA = (
     "data:image/svg+xml,"
     "%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E"
@@ -500,7 +560,7 @@ def build_matriks_payload(
                 "estate": s["estate"] or "",
                 "block": s["block"] or "",
                 "uplink": (s["uplink_mode"] or ""),
-                "netra_url": f"{_netra_single_base()}{imei}",
+                "netra_url": f"{_netra_single_base()}{quote(str(imei), safe='')}",
                 "terakhir": s["terakhir"],
                 "terakhir_jam": label_jam(s["terakhir"]) if s["terakhir"] else "",
                 "terakhir_label": label_lengkap(s["terakhir"]) if s["terakhir"] else "",
@@ -653,7 +713,7 @@ def build_stasiun_payload(
             "estate": s["estate"] or "",
             "block": s["block"] or "",
             "uplink": s["uplink_mode"] or "",
-            "netra_url": f"{_netra_single_base()}{s['imei']}",
+            "netra_url": f"{_netra_single_base()}{quote(str(s['imei']), safe='')}",
         },
         "status": {
             "label": status_lbl,
@@ -743,6 +803,7 @@ def render_sidebar(
         area_links.append(
             f'<a class="nav-link{cls_a}" href="/{qs(area=a_name)}"'
             f'{" data-nav-area=\"" + esc(a_name) + "\"" if is_dashboard else ""}'
+            f' title="{esc(f"Area {a_name} ({cnt_a} alat)")}"'
             f"{aria_a}>"
             f'<span class="nav-ico">{IKON_AREA}</span>'
             f'<span class="nav-label">{esc(a_name)}</span>'
@@ -768,6 +829,7 @@ def render_sidebar(
         pt_links.append(
             f'<a class="nav-link{cls_p}" href="/{qs(area=area, pt=pt_name)}"'
             f'{" data-nav-pt=\"" + esc(pt_name) + "\"" if is_dashboard else ""}'
+            f' title="{esc(f"PT {pt_name}: {badge_title}")}"'
             f"{aria_p}>"
             f'<span class="nav-ico"><i class="dot {dot_cls}" aria-hidden="true"></i></span>'
             f'<span class="nav-label">{esc(pt_name)}</span>'
@@ -776,13 +838,13 @@ def render_sidebar(
         )
 
     wa_item = (
-        f'<button type="button" class="nav-link" id="nav-open-wa">'
+        f'<button type="button" class="nav-link" id="nav-open-wa" title="Pesan WhatsApp">'
         f'<span class="nav-ico">{IKON_WA}</span>'
         '<span class="nav-label">Pesan WhatsApp</span>'
         "</button>"
         if is_dashboard
         else (
-            f'<a class="nav-link" href="/#seksi-perlu-dicek">'
+            f'<a class="nav-link" href="/#seksi-perlu-dicek" title="Pesan WhatsApp">'
             f'<span class="nav-ico">{IKON_WA}</span>'
             '<span class="nav-label">Pesan WhatsApp</span>'
             "</a>"
@@ -800,7 +862,7 @@ def render_sidebar(
 
     return (
         '<aside class="sidebar" id="sidebar" aria-label="Navigasi utama">'
-        '<a class="sidebar-brand" href="/">'
+        '<a class="sidebar-brand" href="/" title="Arsip TMAT">'
         f'<span class="brand-mark">{IKON_BRAND}</span>'
         '<span class="brand-text"><b>Arsip TMAT</b><small>Pemantauan gambut</small></span>'
         "</a>"
@@ -808,27 +870,30 @@ def render_sidebar(
         '<div class="nav-group">'
         '<div class="nav-group-label">Menu</div>'
         f'<a class="nav-link{cls_semua}" href="/"'
-        f'{" data-nav-filter=\"semua\"" if is_dashboard else ""}{aria_semua}>'
+        f'{" data-nav-filter=\"semua\"" if is_dashboard else ""}'
+        f' title="Ringkasan ({total} alat)"{aria_semua}>'
         f'<span class="nav-ico">{IKON_RINGKASAN}</span>'
         '<span class="nav-label">Ringkasan</span>'
         f'<span class="nav-badge" data-nav-badge="semua">{total}</span>'
         "</a>"
         f'<a class="nav-link{cls_masalah}" href="/?masalah=1#seksi-perlu-dicek"'
-        f'{" data-nav-filter=\"masalah\"" if is_dashboard else ""}{aria_masalah}>'
+        f'{" data-nav-filter=\"masalah\"" if is_dashboard else ""}'
+        f' title="Perlu dicek ({total_masalah} alat)"{aria_masalah}>'
         f'<span class="nav-ico">{IKON_PERINGATAN}</span>'
         '<span class="nav-label">Perlu dicek</span>'
         f'<span class="nav-badge{badge_masalah_cls}" data-nav-badge="masalah">{total_masalah}</span>'
         "</a>"
         f'<a class="nav-link" href="/#seksi-matriks"'
-        f'{" data-nav-filter=\"matriks\"" if is_dashboard else ""}>'
+        f'{" data-nav-filter=\"matriks\"" if is_dashboard else ""}'
+        ' title="Matriks 24 jam">'
         f'<span class="nav-ico">{IKON_MATRIKS}</span>'
         '<span class="nav-label">Matriks 24 jam</span>'
         "</a>"
-        f'<a class="nav-link{cls_laporan}" href="/laporan"{aria_laporan}>'
+        f'<a class="nav-link{cls_laporan}" href="/laporan" title="Laporan ketersediaan data"{aria_laporan}>'
         f'<span class="nav-ico">{IKON_LAPORAN}</span>'
         '<span class="nav-label">Laporan</span>'
         "</a>"
-        f'<a class="nav-link{cls_analisis}" href="/analisis"{aria_analisis}>'
+        f'<a class="nav-link{cls_analisis}" href="/analisis" title="Analisis sensor"{aria_analisis}>'
         f'<span class="nav-ico">{IKON_ANALISIS}</span>'
         '<span class="nav-label">Analisis sensor</span>'
         "</a>"
@@ -841,7 +906,7 @@ def render_sidebar(
         + '<div class="nav-group">'
         '<div class="nav-group-label">Alat bantu</div>'
         + wa_item
-        + f'<a class="nav-link" id="nav-xlsx" href="{xlsx_href}">'
+        + f'<a class="nav-link" id="nav-xlsx" href="{xlsx_href}" title="Unduh Excel">'
         f'<span class="nav-ico">{IKON_UNDUH}</span>'
         '<span class="nav-label">Unduh Excel</span>'
         "</a>"
@@ -878,7 +943,7 @@ def render_topbar(
         '<header class="topbar"><div class="topbar-inner">'
         f'<button type="button" class="btn btn-icon" id="btn-sidebar-toggle" '
         f'aria-expanded="true" aria-label="Ciutkan navigasi" title="Ciutkan navigasi">{IKON_SIDEBAR}</button>'
-        f'<div class="crumb">{jejak}<span>{esc(judul)}</span></div>'
+        f'<div class="crumb">{jejak}<span aria-current="page">{esc(judul)}</span></div>'
         f'<button type="button" class="cmd-trigger" id="btn-cmd-open" '
         f'aria-label="Cari alat atau perintah">{IKON_CARI}'
         '<span>Cari alat atau perintah...</span><kbd>Ctrl K</kbd></button>'
@@ -898,7 +963,9 @@ def render_cmd_overlay() -> str:
         'aria-label="Palet perintah">'
         '<div class="cmd-input-wrap">'
         f"{IKON_CARI}"
-        '<input type="text" id="cmd-input" placeholder="Cari nama alat, PT, area, atau perintah..." '
+        '<input type="text" id="cmd-input" role="combobox" aria-expanded="false" '
+        'aria-controls="cmd-results" aria-autocomplete="list" '
+        'placeholder="Cari nama alat, PT, area, atau perintah..." '
         'autocomplete="off" spellcheck="false" aria-label="Cari perintah">'
         f'<button type="button" class="btn btn-icon btn-sm" id="cmd-close" aria-label="Tutup">{IKON_TUTUP}</button>'
         "</div>"
@@ -970,7 +1037,7 @@ def render_image_preview_modal() -> str:
         '<div class="img-preview-stage">'
         '<img id="img-copy-preview" alt="Pratinjau gambar tabel" />'
         "</div>"
-        '<details class="img-copy-guide">'
+        '<details class="img-copy-guide" id="img-copy-http-guide">'
         '<summary>Cara aktifkan salin 1 klik di Chrome atau Edge (akses HTTP)</summary>'
         '<p>Buka <code>chrome://flags/#unsafely-treat-insecure-origin-as-secure</code>, '
         'lalu masukkan alamat berikut, pilih <b>Enabled</b>, dan mulai ulang browser:</p>'
@@ -979,6 +1046,7 @@ def render_image_preview_modal() -> str:
         '<button type="button" class="btn btn-sm" id="img-copy-origin-btn">Salin alamat</button>'
         '<span class="catatan" id="img-copy-origin-status" role="status" aria-live="polite"></span>'
         "</div>"
+        '<p class="catatan">Gunakan pengaturan ini hanya untuk alamat jaringan internal tepercaya.</p>'
         '<p class="catatan">Untuk semua pengguna sekaligus tanpa pengaturan browser, gunakan HTTPS lewat domain dan reverse proxy (Caddy atau Nginx).</p>'
         "</details>"
         "</div>"
@@ -1007,9 +1075,12 @@ def render(
         f"{ANTI_FOUC_HEAD}"
         f'<link rel="stylesheet" href="{css_href}">'
         f"</head><body>{ANTI_FOUC_BODY}"
+        '<a class="skip-link" href="#main-content">Langsung ke konten utama</a>'
         f'<div class="app-shell">{sidebar_html}'
         f'<div class="app-main">{topbar_html}'
-        f'<main class="content-wrap">{isi}</main>'
+        '<div class="offline-banner" id="offline-banner" role="status" aria-live="polite" hidden>'
+        'Koneksi terputus. Menampilkan data terakhir yang tersimpan di halaman.</div>'
+        f'<main class="content-wrap" id="main-content" tabindex="-1">{isi}</main>'
         f"</div></div>"
         f"{overlays_html}{scripts_html}</body></html>"
     )
@@ -1102,7 +1173,7 @@ def blok_perlu_dicek(
         lokasi = " · ".join(
             x for x in (s["pt"], s["region"], (s["uplink_mode"] or "").upper()) if x
         )
-        tautan_netra = f"{_netra_single_base()}{s['imei']}"
+        tautan_netra = f"{_netra_single_base()}{quote(str(s['imei']), safe='')}"
         detail_href = f"/stasiun/{esc(s['imei'])}{qs(area=area, pt=pt)}"
         baris.append(
             f'<li class="isu-item">'
@@ -1318,7 +1389,7 @@ def halaman_matriks(
         '<span class="dist-label">Tidak kirim</span>'
         f'<span class="dist-val">{c_tidak}</span><span class="dist-pct">{p_tidak}%</span></button>'
         '<button type="button" class="dist-row" data-quick-status="Tidak ada data" aria-pressed="false">'
-        '<i class="dot" style="background:var(--border-strong)" aria-hidden="true"></i>'
+        '<i class="dot dot-muted" aria-hidden="true"></i>'
         '<span class="dist-label">Tidak ada data</span>'
         f'<span class="dist-val">{c_kosong_data}</span><span class="dist-pct">{p_kosong_data}%</span></button>'
         '<div class="dist-total" data-dist-total="status">'
@@ -1364,7 +1435,7 @@ def halaman_matriks(
         f'<span class="dist-label">Sangat dangkal (&gt; {dangkal_batas} cm)</span>'
         f'<span class="dist-val">{c_dangkal}</span><span class="dist-pct">{p_dangkal}%</span></button>'
         '<button type="button" class="dist-row" data-quick-zona="kosong" aria-pressed="false">'
-        '<i class="dot" style="background:var(--border-strong)" aria-hidden="true"></i>'
+        '<i class="dot dot-muted" aria-hidden="true"></i>'
         '<span class="dist-label">Tanpa angka</span>'
         f'<span class="dist-val">{c_zona_kosong}</span><span class="dist-pct">{p_zona_kosong}%</span></button>'
         '<div class="dist-total" data-dist-total="zona">'
@@ -1382,7 +1453,7 @@ def halaman_matriks(
         f'<a href="/{qs(area=k, pt=pt, masalah="1" if hanya_masalah else "")}"'
         f' data-area="{esc(k)}"'
         f' class="{"is-active" if k == area else ""}"'
-        f'{" aria-current=page" if k == area else ""}>{esc(k or "Semua area")}</a>'
+        f'{" aria-current=\"page\"" if k == area else ""}>{esc(k or "Semua area")}</a>'
         for k in [""] + area_list
     )
     opt_pt = "".join(
@@ -1395,9 +1466,18 @@ def halaman_matriks(
     )
     filter_bar = (
         '<div class="filter-bar" role="search" aria-label="Saring matriks">'
+        '<div class="filter-primary">'
         f'<div class="search-box">{IKON_CARI}'
         '<input type="search" id="filter-search" placeholder="Cari alat, PT, estate, IMEI..." '
         'autocomplete="off" aria-label="Cari alat"></div>'
+        f'<button type="button" class="chip-btn{" is-active" if hanya_masalah else ""}" '
+        f'id="btn-hanya-masalah" aria-pressed="{"true" if hanya_masalah else "false"}">'
+        f"{IKON_FILTER} Hanya perlu dicek</button>"
+        '<button type="button" class="btn btn-sm filter-more-btn" id="btn-filter-more" '
+        'aria-expanded="false" aria-controls="filter-advanced-matriks">'
+        f'{IKON_FILTER} Filter lanjutan <span class="filter-more-cnt" id="filter-more-cnt" hidden>0</span></button>'
+        "</div>"
+        '<div class="filter-advanced" id="filter-advanced-matriks">'
         f'<span class="seg" id="filter-area" role="group" aria-label="Area">{chip_area}</span>'
         f'<select class="select" id="filter-pt" aria-label="Pilih PT">{opt_pt}</select>'
         '<select class="select" id="filter-status" aria-label="Pilih status pengiriman">'
@@ -1425,9 +1505,6 @@ def halaman_matriks(
         '<option value="baterai-asc">Baterai terendah dulu</option>'
         '<option value="rtt-desc">Jaringan terlambat dulu</option>'
         "</select>"
-        f'<button type="button" class="chip-btn{" is-active" if hanya_masalah else ""}" '
-        f'id="btn-hanya-masalah" aria-pressed="{"true" if hanya_masalah else "false"}">'
-        f"{IKON_FILTER} Hanya perlu dicek</button>"
         '<button type="button" class="chip-btn" data-filter-perhatian="baterai-waspada" '
         'aria-pressed="false">Baterai waspada</button>'
         '<button type="button" class="chip-btn" data-filter-perhatian="sinyal-lemah" '
@@ -1436,6 +1513,8 @@ def halaman_matriks(
         f'{"disabled aria-disabled=\"true\"" if not (area or pt or hanya_masalah) else ""}>'
         f"{IKON_RESET} Hapus filter</button>"
         "</div>"
+        "</div>"
+        '<div class="active-filters" id="dashboard-active-filters" aria-live="polite" hidden></div>'
     )
 
     kepala_band = "".join(
@@ -1577,7 +1656,7 @@ Pilih nama alat untuk membuka ringkasan cepat atau halaman detail.</p>
     dateline = (
         f'<span class="angka">{len(tampil)} alat</span> · '
         f'<span class="angka">{esc(latest_label)}</span> · '
-        f"{area_text}"
+        f"{esc(area_text)}"
     )
     return isi, dateline, "Arsip TMAT per jam"
 
@@ -1662,7 +1741,7 @@ def halaman_stasiun(
         if x and x != "-" and (not bagian or bagian[-1] != x):
             bagian.append(x)
     lokasi = " · ".join(bagian)
-    tautan = f"{_netra_single_base()}{imei}"
+    tautan = f"{_netra_single_base()}{quote(str(imei), safe='')}"
     up = (s["uplink_mode"] or "").upper()
     dateline_alat = (
         f"{esc(lokasi)} · {esc(s['region'] or '-')} · "
@@ -1686,13 +1765,15 @@ def halaman_stasiun(
             f"{n} hari</a>"
         )
     form_rentang = (
-        f'<form class="filter-bar" method="get" action="/stasiun/{esc(imei)}">'
+        f'<form class="rentang-bar" method="get" action="/stasiun/{esc(imei)}">'
         f'<input type="hidden" name="pt" value="{esc(pt)}">'
         f'<input type="hidden" name="area" value="{esc(area)}">'
-        f'<span class="seg" role="group" aria-label="Preset rentang">{"".join(preset_items)}</span>'
-        f'<input class="tanggal" type="date" name="dari" value="{dari_s}" aria-label="Dari tanggal">'
-        f'<input class="tanggal" type="date" name="sampai" value="{sampai_s}" aria-label="Sampai tanggal">'
-        '<button class="btn btn-primary" type="submit">Terapkan</button>'
+        f'<div class="preset-group"><span class="seg" role="group" aria-label="Preset rentang">{"".join(preset_items)}</span></div>'
+        '<div class="date-group">'
+        f'<label>Dari <input class="tanggal" type="date" name="dari" value="{dari_s}" aria-label="Dari tanggal"></label>'
+        f'<label>Sampai <input class="tanggal" type="date" name="sampai" value="{sampai_s}" aria-label="Sampai tanggal"></label>'
+        '<button class="btn btn-primary btn-sm" type="submit">Terapkan</button>'
+        "</div>"
         "</form>"
     )
 
@@ -1721,6 +1802,7 @@ def halaman_stasiun(
         f'<p class="page-subtitle">{dateline_alat}</p>'
         "</div>"
         '<div class="page-head-actions">'
+        f'<button type="button" class="btn btn-sm" id="btn-salin-imei" data-imei="{esc(s["imei"])}">{IKON_SALIN} Salin IMEI</button>'
         f'<a class="btn" href="{kembali}">{IKON_KEMBALI} Semua alat</a>'
         f'<a class="btn" href="{esc(tautan)}" rel="noopener noreferrer" target="_blank">Buka Netra360 {IKON_LUAR}</a>'
         "</div></section>"
@@ -1813,6 +1895,8 @@ Arsip menyimpan data mulai {label_lengkap(awal) if awal else '-'}.</p>
         "</span>"
         '<span class="grafik-tombol">'
         f'<button class="btn btn-primary btn-sm" type="button" id="grafik-salin">{IKON_SALIN} Salin gambar</button>'
+        '<button class="btn btn-sm btn-zoom" type="button" id="grafik-zoom-in" aria-label="Perbesar grafik" title="Perbesar grafik">+</button>'
+        '<button class="btn btn-sm btn-zoom" type="button" id="grafik-zoom-out" aria-label="Perkecil grafik" title="Perkecil grafik">−</button>'
         '<button class="btn btn-sm" type="button" id="grafik-reset">Kembalikan tampilan</button>'
         "</span>"
         "</figcaption>"
@@ -1882,7 +1966,7 @@ Arsip menyimpan data mulai {label_lengkap(awal) if awal else '-'}.</p>
         )
     per_tautan = "".join(
         f'<a class="btn btn-sm btn-kecil" href="{tautan_tabel(per=n, hal=1)}"'
-        f'{" aria-current=page" if per == n else ""}>{n}</a>'
+        f'{" aria-current=\"page\"" if per == n else ""}>{n}</a>'
         for n in (25, 50, 100)
     )
     pager = (
@@ -1905,9 +1989,9 @@ Arsip menyimpan data mulai {label_lengkap(awal) if awal else '-'}.</p>
 <button type="button" role="tab" aria-selected="false" data-grafik-tab="jaringan">Jaringan</button>
 </div>
 </div>
-<p class="note" id="grafik-catatan">TMAT dan kelembapan tanah memakai panel atas, sedangkan curah hujan memakai
-pita bawah dengan skala sendiri di sisi kanan luar. Seret atau gulir grafik untuk memperbesar, lalu klik dua kali untuk kembali.
-Arahkan kursor atau ketuk grafik untuk melihat angka per jam. Garis putus menandakan data kosong.</p>
+<p class="note" id="grafik-catatan">Sumbu kiri TMAT membentang penuh (minimal -40 hingga 10 cm) dengan bantalan otomatis
+agar garis tidak bertumpuk dengan batang curah hujan di pita bawah. Seret grafik, gunakan tombol + / −,
+atau tahan Ctrl sambil gulir untuk memperbesar; klik dua kali untuk kembali. Arahkan kursor atau ketuk grafik untuk membaca angka per jam.</p>
 {grafik}
 </section>
 <section class="card seksi">
@@ -2228,7 +2312,12 @@ def halaman_laporan(
 </div>
 <p class="note" id="lap-filter-hint">Klik baris PT di tabel atas untuk menyaring detail per PT.</p>
 <div class="filter-bar" role="search" aria-label="Saring detail laporan">
+<div class="filter-primary">
 <div class="search-box">{IKON_CARI}<input type="search" id="lap-search" placeholder="Cari alat, PT, IMEI, masalah..." autocomplete="off" aria-label="Cari alat laporan"></div>
+<button type="button" class="chip-btn{" is-active" if hanya_masalah else ""}" id="lap-btn-masalah" aria-pressed="{"true" if hanya_masalah else "false"}">{IKON_FILTER} Hanya perlu dicek</button>
+<button type="button" class="btn btn-sm filter-more-btn" id="lap-btn-filter-more" aria-expanded="false" aria-controls="filter-advanced-lap">{IKON_FILTER} Filter lanjutan <span class="filter-more-cnt" id="lap-filter-more-cnt" hidden>0</span></button>
+</div>
+<div class="filter-advanced" id="filter-advanced-lap">
 <select class="select" id="lap-area" aria-label="Pilih area"><option value="">Semua area</option>{area_opts}</select>
 <select class="select" id="lap-pt" aria-label="Pilih PT"><option value="">Semua PT</option>{pt_opts}</select>
 <select class="select" id="lap-status" aria-label="Pilih status pengiriman">
@@ -2248,9 +2337,10 @@ def halaman_laporan(
 <option value="pt">Urut per PT</option>
 <option value="nama">Nama A sampai Z</option>
 </select>
-<button type="button" class="chip-btn{" is-active" if hanya_masalah else ""}" id="lap-btn-masalah" aria-pressed="{"true" if hanya_masalah else "false"}">{IKON_FILTER} Hanya perlu dicek</button>
 <button type="button" class="btn btn-ghost btn-sm" id="lap-btn-reset" disabled aria-disabled="true">{IKON_RESET} Hapus filter</button>
 </div>
+</div>
+<div class="active-filters" id="lap-active-filters" aria-live="polite" hidden></div>
 <p class="catatan" id="lap-alat-status" role="status" aria-live="polite"></p>
 <div class="tabel-laporan-wrap"><table class="tabel-laporan" id="tabel-lap-alat">
 <caption class="sr-only">Detail ketersediaan data dan status per alat</caption>
@@ -2525,7 +2615,11 @@ def halaman_analisis(
 </div>
 <p class="note">Penilaian dipisah menjadi <b>Respons hidrologi</b> (berbasis median dan konsistensi episode hujan) serta <b>Kesehatan sensor</b> (indikator <b>H</b> hujan, <b>T</b> TMAT, <b>K</b> kelembapan tanah). Outlier fisik, spike sesaat, dan glitch 0% disaring otomatis sebelum perhitungan; klik baris alat untuk membuka rincian dan grafik di bawah.</p>
 <div class="filter-bar" role="search" aria-label="Saring analisis sensor">
+<div class="filter-primary">
 <div class="search-box">{IKON_CARI}<input type="search" id="ana-search" placeholder="Cari alat, PT, atau temuan sensor..." autocomplete="off" aria-label="Cari alat analisis"></div>
+<button type="button" class="btn btn-sm filter-more-btn" id="ana-btn-filter-more" aria-expanded="false" aria-controls="filter-advanced-ana">{IKON_FILTER} Filter lanjutan <span class="filter-more-cnt" id="ana-filter-more-cnt" hidden>0</span></button>
+</div>
+<div class="filter-advanced" id="filter-advanced-ana">
 <select class="select" id="ana-area" aria-label="Pilih area"><option value="">Semua area</option>{area_opts}</select>
 <select class="select" id="ana-pt" aria-label="Pilih PT"><option value="">Semua PT</option>{pt_opts}</select>
 <select class="select" id="ana-health" aria-label="Pilih kesehatan sensor">
@@ -2553,6 +2647,8 @@ def halaman_analisis(
 </select>
 <button type="button" class="btn btn-ghost btn-sm" id="ana-btn-reset" disabled aria-disabled="true">{IKON_RESET} Hapus filter</button>
 </div>
+</div>
+<div class="active-filters" id="ana-active-filters" aria-live="polite" hidden></div>
 <p class="catatan" id="ana-ringkasan-status" role="status" aria-live="polite"></p>
 <div class="tabel-laporan-wrap"><table class="tabel-laporan" id="tabel-ana-ringkasan">
 <caption class="sr-only">Ringkasan respons hidrologi dan kesehatan sensor hujan, TMAT, dan kelembapan tanah per alat</caption>
@@ -2637,42 +2733,295 @@ def halaman_analisis(
     return isi, "Analisis sensor · Arsip TMAT"
 
 
+class _RateLimiter:
+    """Pembatas laju permintaan per IP berbasis jendela 60 detik (thread-safe)."""
+
+    def __init__(
+        self,
+        general_rpm: int | None = None,
+        heavy_rpm: int | None = None,
+        asset_rpm: int | None = None,
+        window_seconds: int = 60,
+        max_keys: int = 4096,
+    ) -> None:
+        gen = (
+            _env_int("WEB_RATE_LIMIT_RPM", 120, 0, 100000)
+            if general_rpm is None
+            else max(0, int(general_rpm))
+        )
+        hvy = (
+            _env_int("WEB_HEAVY_RATE_LIMIT_RPM", 25, 0, 100000)
+            if heavy_rpm is None
+            else max(0, int(heavy_rpm))
+        )
+        ast = (
+            (max(360, gen * 3) if gen > 0 else 0)
+            if asset_rpm is None
+            else max(0, int(asset_rpm))
+        )
+        self.limits = {"general": gen, "heavy": hvy, "asset": ast}
+        self.window = max(1, int(window_seconds))
+        self.max_keys = max(64, int(max_keys))
+        self._lock = threading.Lock()
+        self._buckets: dict[tuple[str, str], tuple[float, int]] = {}
+
+    def _prune(self, now: float) -> None:
+        expired = [k for k, (reset_at, _) in self._buckets.items() if now >= reset_at]
+        for k in expired:
+            self._buckets.pop(k, None)
+        if len(self._buckets) >= self.max_keys:
+            # Hapus entri paling dekat kedaluwarsa agar memori tetap terbatas
+            urut = sorted(self._buckets.items(), key=lambda kv: kv[1][0])
+            buang = max(1, len(self._buckets) - self.max_keys + 1)
+            for k, _ in urut[:buang]:
+                self._buckets.pop(k, None)
+
+    def allow(self, ip: str, bucket: str = "general") -> tuple[bool, int]:
+        limit = self.limits.get(bucket, self.limits["general"])
+        if limit <= 0:
+            return True, 0
+        now = time.monotonic()
+        key = (bucket, ip or "unknown")
+        with self._lock:
+            entry = self._buckets.get(key)
+            if entry is None or now >= entry[0]:
+                if len(self._buckets) >= self.max_keys:
+                    self._prune(now)
+                self._buckets[key] = (now + self.window, 1)
+                return True, 0
+            reset_at, count = entry
+            if count >= limit:
+                retry = max(1, int(reset_at - now) + 1)
+                return False, retry
+            self._buckets[key] = (reset_at, count + 1)
+            return True, 0
+
+
 class ServerTMAT(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
     request_queue_size = 32
 
+    def __init__(
+        self,
+        server_address: tuple[str, int],
+        RequestHandlerClass: type[BaseHTTPRequestHandler],
+        *,
+        max_concurrent: int | None = None,
+        rate_limiter: _RateLimiter | None = None,
+    ) -> None:
+        cap = (
+            _env_int("WEB_MAX_CONCURRENT", 32, 1, 512)
+            if max_concurrent is None
+            else max(1, int(max_concurrent))
+        )
+        self._req_sem = threading.BoundedSemaphore(cap)
+        self.rate_limiter = rate_limiter if rate_limiter is not None else _RateLimiter()
+        super().__init__(server_address, RequestHandlerClass)
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        if not self._req_sem.acquire(blocking=False):
+            try:
+                body = b"Server sedang sibuk. Coba lagi beberapa detik lagi.\n"
+                head = (
+                    b"HTTP/1.1 503 Service Unavailable\r\n"
+                    b"Content-Type: text/plain; charset=utf-8\r\n"
+                    b"Retry-After: 5\r\n"
+                    b"X-Content-Type-Options: nosniff\r\n"
+                    b"Connection: close\r\n"
+                    + f"Content-Length: {len(body)}\r\n\r\n".encode("ascii")
+                )
+                request.sendall(head + body)
+            except OSError:
+                pass
+            self.shutdown_request(request)
+            return
+        super().process_request(request, client_address)
+
+    def process_request_thread(self, request: Any, client_address: Any) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._req_sem.release()
+
 
 class Handler(BaseHTTPRequestHandler):
     db_path: Path = DEFAULT_DB
-    server_version = "arsip-tmat/2.0"
+    server_version = "tmat"
+    sys_version = ""
     protocol_version = "HTTP/1.1"
     timeout = 15
+
+    def version_string(self) -> str:
+        return "tmat"
+
+    def _client_ip(self) -> str:
+        ip = self.client_address[0] if self.client_address else "unknown"
+        if _env_bool("TRUST_PROXY", False):
+            xff = (self.headers.get("X-Forwarded-For") or "").strip()
+            if xff:
+                first = xff.split(",", 1)[0].strip()
+                if first:
+                    return first
+        return ip
+
+    def _is_https(self) -> bool:
+        if _env_bool("WEB_HSTS", False):
+            return True
+        if _env_bool("TRUST_PROXY", False):
+            proto = (self.headers.get("X-Forwarded-Proto") or "").split(",", 1)[0].strip().lower()
+            return proto == "https"
+        return False
+
+    def _kirim_header_keamanan(self, *, is_html: bool = False, is_svg: bool = False) -> None:
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "same-origin")
+        self.send_header(
+            "Permissions-Policy",
+            "camera=(), microphone=(), geolocation=(), payment=(), usb=()",
+        )
+        self.send_header("Cross-Origin-Opener-Policy", "same-origin")
+        self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+        if is_html:
+            self.send_header("Content-Security-Policy", CSP_HTML)
+        elif is_svg:
+            self.send_header("Content-Security-Policy", CSP_SVG)
+        if self._is_https():
+            self.send_header(
+                "Strict-Transport-Security", "max-age=31536000; includeSubDomains"
+            )
+
+    def _kirim_error_ringkas(
+        self,
+        kode: int,
+        pesan: str,
+        *,
+        is_api: bool = False,
+        extra_headers: dict[str, str] | None = None,
+    ) -> None:
+        if is_api:
+            data = json.dumps({"error": pesan}, ensure_ascii=False).encode("utf-8")
+            ctype = "application/json; charset=utf-8"
+        else:
+            data = (pesan + "\n").encode("utf-8")
+            ctype = "text/plain; charset=utf-8"
+        self.send_response(kode)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Cache-Control", "no-store")
+        if extra_headers:
+            for k, v in extra_headers.items():
+                self.send_header(k, v)
+        self._kirim_header_keamanan(is_html=False)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self._tulis_body(data)
+
+    def send_error(self, code: int, message: str | None = None, explain: str | None = None) -> None:
+        _ = message, explain
+        teks = {
+            400: "Permintaan tidak valid.",
+            404: "Halaman tidak ditemukan.",
+            405: "Metode tidak diizinkan.",
+            414: "Alamat URL terlalu panjang.",
+            429: "Terlalu banyak permintaan. Coba lagi sebentar lagi.",
+            501: "Metode tidak didukung.",
+        }.get(code, "Permintaan tidak dapat diproses.")
+        is_api = (getattr(self, "path", "") or "").startswith("/api/")
+        self._kirim_error_ringkas(code, teks, is_api=is_api)
+
+    def _tolak_metode(self) -> None:
+        is_api = (self.path or "").startswith("/api/")
+        self._kirim_error_ringkas(
+            405,
+            "Metode tidak diizinkan. Gunakan GET atau HEAD.",
+            is_api=is_api,
+            extra_headers={"Allow": "GET, HEAD"},
+        )
+
+    def do_POST(self) -> None:  # noqa: N802
+        self._tolak_metode()
+
+    def do_PUT(self) -> None:  # noqa: N802
+        self._tolak_metode()
+
+    def do_DELETE(self) -> None:  # noqa: N802
+        self._tolak_metode()
+
+    def do_PATCH(self) -> None:  # noqa: N802
+        self._tolak_metode()
+
+    def do_OPTIONS(self) -> None:  # noqa: N802
+        self._tolak_metode()
+
+    def do_TRACE(self) -> None:  # noqa: N802
+        self._tolak_metode()
 
     def do_HEAD(self) -> None:  # noqa: N802
         self.do_GET()
 
     def do_GET(self) -> None:  # noqa: N802
-        url = urlparse(self.path)
-        q = parse_qs(url.query)
-        area = (q.get("area", [""])[0] or "").strip()
-        pt = (q.get("pt", [""])[0] or "").strip()
-        masalah = q.get("masalah", ["0"])[0] == "1"
-        q_cari = (q.get("q", [""])[0] or "").strip()
-        status_f = (q.get("status", [""])[0] or "").strip()
-        zona_f = (q.get("zona", [""])[0] or "").strip()
-        uplink_f = (q.get("uplink", [""])[0] or "").strip()
-        perhatian_f = (q.get("perhatian", [""])[0] or "").strip()
-        avail_f = (q.get("avail", [""])[0] or "").strip()
-        resp_f = (q.get("resp", [""])[0] or "").strip()
-        health_f = (q.get("health", [""])[0] or "").strip()
-        imei_q = (q.get("imei", [""])[0] or "").strip()
-        sort_f = (q.get("sort", ["default"])[0] or "default").strip()
+        if len(self.path) > MAX_URL_LENGTH:
+            self._kirim_error_ringkas(414, "Alamat URL terlalu panjang.", is_api=self.path.startswith("/api/"))
+            return
 
-        dari = (q.get("dari", [""])[0] or "").strip()
-        sampai = (q.get("sampai", [""])[0] or "").strip()
-        urut = (q.get("urut", ["waktu"])[0] or "waktu").strip()
-        arah = (q.get("arah", ["desc"])[0] or "desc").strip()
+        try:
+            self._handle_get()
+        except (BrokenPipeError, ConnectionResetError, TimeoutError):
+            pass
+        except Exception:
+            self.log_message("galat internal pada %s", self.path[:120])
+            if not getattr(self, "_headers_buffer", None):
+                try:
+                    self._kirim_error_ringkas(
+                        500,
+                        "Terjadi gangguan di server. Coba muat ulang beberapa saat lagi.",
+                        is_api=(self.path or "").startswith("/api/"),
+                    )
+                except OSError:
+                    pass
+
+    def _handle_get(self) -> None:
+        url = urlparse(self.path)
+        path = url.path
+
+        limiter = getattr(self.server, "rate_limiter", None)
+        if limiter is not None:
+            if path.startswith("/assets/"):
+                bucket = "asset"
+            elif path.startswith("/unduh/") or path.startswith("/api/analisis"):
+                bucket = "heavy"
+            else:
+                bucket = "general"
+            allowed, retry_after = limiter.allow(self._client_ip(), bucket)
+            if not allowed:
+                self._kirim_error_ringkas(
+                    429,
+                    "Terlalu banyak permintaan. Coba lagi sebentar lagi.",
+                    is_api=path.startswith("/api/"),
+                    extra_headers={"Retry-After": str(retry_after)},
+                )
+                return
+
+        q = parse_qs(url.query)
+        area = (q.get("area", [""])[0] or "").strip()[:MAX_QUERY_LEN]
+        pt = (q.get("pt", [""])[0] or "").strip()[:MAX_QUERY_LEN]
+        masalah = q.get("masalah", ["0"])[0] == "1"
+        q_cari = (q.get("q", [""])[0] or "").strip()[:MAX_QUERY_LEN]
+        status_f = (q.get("status", [""])[0] or "").strip()[:MAX_QUERY_LEN]
+        zona_f = (q.get("zona", [""])[0] or "").strip()[:MAX_QUERY_LEN]
+        uplink_f = (q.get("uplink", [""])[0] or "").strip()[:MAX_QUERY_LEN]
+        perhatian_f = (q.get("perhatian", [""])[0] or "").strip()[:MAX_QUERY_LEN]
+        avail_f = (q.get("avail", [""])[0] or "").strip()[:MAX_QUERY_LEN]
+        resp_f = (q.get("resp", [""])[0] or "").strip()[:MAX_QUERY_LEN]
+        health_f = (q.get("health", [""])[0] or "").strip()[:MAX_QUERY_LEN]
+        imei_q = _valid_imei(q.get("imei", [""])[0] or "")
+        sort_f = (q.get("sort", ["default"])[0] or "default").strip()[:MAX_QUERY_LEN]
+
+        dari = (q.get("dari", [""])[0] or "").strip()[:20]
+        sampai = (q.get("sampai", [""])[0] or "").strip()[:20]
+        urut = (q.get("urut", ["waktu"])[0] or "waktu").strip()[:20]
+        arah = (q.get("arah", ["desc"])[0] or "desc").strip()[:10]
         try:
             hal = max(1, int(q.get("hal", ["1"])[0]))
         except ValueError:
@@ -2690,8 +3039,8 @@ class Handler(BaseHTTPRequestHandler):
         hari_lap = hari_num or 7
         hari_ana = hari_num or 14
 
-        if url.path.startswith("/assets/"):
-            self.kirim_aset(url.path[len("/assets/") :], versioned=("v" in q))
+        if path.startswith("/assets/"):
+            self.kirim_aset(path[len("/assets/") :], versioned=("v" in q))
             return
 
         aturan = muat_aturan()
@@ -2701,7 +3050,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             conn = open_db(self.db_path)
         except sqlite3.Error:
-            if url.path == "/healthz":
+            if path == "/healthz":
                 self.kirim_json(
                     503,
                     {
@@ -2711,7 +3060,7 @@ class Handler(BaseHTTPRequestHandler):
                     },
                 )
                 return
-            if url.path.startswith("/api/"):
+            if path.startswith("/api/"):
                 self.kirim_json(503, {"error": "Arsip sedang tidak bisa dibuka."})
                 return
             self.kirim(
@@ -2729,7 +3078,7 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         try:
-            if url.path == "/healthz":
+            if path == "/healthz":
                 kesegaran = status_kesegaran_arsip(conn, sekarang, baca_batas_basi())
                 station_count = conn.execute("SELECT COUNT(*) FROM station").fetchone()[0]
                 strict = q.get("strict", ["0"])[0] == "1"
@@ -2743,9 +3092,9 @@ class Handler(BaseHTTPRequestHandler):
                         **kesegaran,
                     },
                 )
-            elif url.path == "/api/matriks.json":
+            elif path == "/api/matriks.json":
                 self.kirim_json(200, build_matriks_payload(conn, sekarang, aturan))
-            elif url.path == "/api/laporan.json":
+            elif path == "/api/laporan.json":
                 self.kirim_json(
                     200,
                     build_laporan_payload(
@@ -2753,7 +3102,7 @@ class Handler(BaseHTTPRequestHandler):
                         sekarang=sekarang, aturan=aturan,
                     ),
                 )
-            elif url.path == "/api/analisis.json":
+            elif path == "/api/analisis.json":
                 self.kirim_json(
                     200,
                     build_analisis_payload(
@@ -2762,8 +3111,11 @@ class Handler(BaseHTTPRequestHandler):
                         aturan_analisis=aturan_analisis,
                     ),
                 )
-            elif url.path.startswith("/api/analisis/") and url.path.endswith(".json"):
-                imei = url.path[len("/api/analisis/") : -len(".json")].strip("/")
+            elif path.startswith("/api/analisis/") and path.endswith(".json"):
+                imei = _valid_imei(path[len("/api/analisis/") : -len(".json")])
+                if not imei:
+                    self.kirim_json(404, {"error": "Alat tidak ditemukan"})
+                    return
                 payload_a = build_analisis_stasiun_payload(
                     conn, imei, dari=dari, sampai=sampai, hari=hari_ana,
                     sekarang=sekarang, aturan=aturan,
@@ -2773,8 +3125,11 @@ class Handler(BaseHTTPRequestHandler):
                     self.kirim_json(404, {"error": "Alat tidak ditemukan", "imei": imei})
                 else:
                     self.kirim_json(200, payload_a)
-            elif url.path.startswith("/api/stasiun/") and url.path.endswith(".json"):
-                imei = url.path[len("/api/stasiun/") : -len(".json")].strip("/")
+            elif path.startswith("/api/stasiun/") and path.endswith(".json"):
+                imei = _valid_imei(path[len("/api/stasiun/") : -len(".json")])
+                if not imei:
+                    self.kirim_json(404, {"error": "Alat tidak ditemukan"})
+                    return
                 payload = build_stasiun_payload(
                     conn, imei, dari=dari, sampai=sampai, hari=hari,
                     sekarang=sekarang, aturan=aturan,
@@ -2783,7 +3138,7 @@ class Handler(BaseHTTPRequestHandler):
                     self.kirim_json(404, {"error": "Alat tidak ditemukan", "imei": imei})
                 else:
                     self.kirim_json(200, payload)
-            elif url.path == "/":
+            elif path == "/":
                 payload = build_matriks_payload(conn, sekarang, aturan)
                 stasiun, area_cnt, pt_cnt, pt_masalah, total_masalah = (
                     _sidebar_counts_from_payload(payload)
@@ -2809,7 +3164,7 @@ class Handler(BaseHTTPRequestHandler):
                         scripts,
                     ),
                 )
-            elif url.path == "/laporan":
+            elif path == "/laporan":
                 stasiun, area_cnt, pt_cnt, pt_masalah, total_masalah = _sidebar_counts(
                     conn, sekarang, aturan
                 )
@@ -2837,7 +3192,7 @@ class Handler(BaseHTTPRequestHandler):
                         scripts,
                     ),
                 )
-            elif url.path == "/analisis":
+            elif path == "/analisis":
                 stasiun, area_cnt, pt_cnt, pt_masalah, total_masalah = _sidebar_counts(
                     conn, sekarang, aturan
                 )
@@ -2868,7 +3223,7 @@ class Handler(BaseHTTPRequestHandler):
                         scripts,
                     ),
                 )
-            elif url.path in (
+            elif path in (
                 "/unduh/laporan-pt.xlsx",
                 "/unduh/laporan-alat.xlsx",
                 "/unduh/laporan-lengkap.xlsx",
@@ -2896,10 +3251,10 @@ class Handler(BaseHTTPRequestHandler):
                     g_l["baterai_lemah"] = sum(r["baterai_lemah"] for r in pt_rows)
                     g_l["perlu_dicek"] = sum(r["perlu_dicek"] for r in pt_rows)
                     g_l["ketersediaan_pct"] = round((tot_j / tot_t) * 100.0, 1) if tot_t > 0 else 0.0
-                if url.path == "/unduh/laporan-pt.xlsx":
+                if path == "/unduh/laporan-pt.xlsx":
                     data = xlsx_laporan_pt(pt_rows, g_l)
                     nama_xlsx = f"laporan-pt-{payload_l['sampai']}.xlsx"
-                elif url.path == "/unduh/laporan-alat.xlsx":
+                elif path == "/unduh/laporan-alat.xlsx":
                     data = xlsx_laporan_alat(alat_rows)
                     nama_xlsx = f"laporan-alat-{payload_l['sampai']}.xlsx"
                 else:
@@ -2910,7 +3265,7 @@ class Handler(BaseHTTPRequestHandler):
                     "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                     nama_xlsx,
                 )
-            elif url.path == "/unduh/analisis.xlsx":
+            elif path == "/unduh/analisis.xlsx":
                 payload_a = build_analisis_payload(
                     conn, dari=dari, sampai=sampai, hari=hari_ana,
                     sekarang=sekarang, aturan=aturan,
@@ -2927,15 +3282,18 @@ class Handler(BaseHTTPRequestHandler):
                     "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                     f"analisis-sensor-{payload_a['sampai']}.xlsx",
                 )
-            elif url.path.startswith("/unduh/analisis/") and url.path.endswith(".xlsx"):
-                imei = url.path[len("/unduh/analisis/") : -len(".xlsx")].strip("/")
+            elif path.startswith("/unduh/analisis/") and path.endswith(".xlsx"):
+                imei = _valid_imei(path[len("/unduh/analisis/") : -len(".xlsx")])
+                if not imei:
+                    self._kirim_error_ringkas(404, "Alat tidak ditemukan.")
+                    return
                 payload_a = build_analisis_stasiun_payload(
                     conn, imei, dari=dari, sampai=sampai, hari=hari_ana,
                     sekarang=sekarang, aturan=aturan,
                     aturan_analisis=aturan_analisis,
                 )
                 if payload_a is None:
-                    self.kirim(404, "alat tidak ditemukan")
+                    self._kirim_error_ringkas(404, "Alat tidak ditemukan.")
                     return
                 rk_a = payload_a["ringkasan"]
                 aman = re.sub(r"[^A-Za-z0-9._-]+", "-", str(rk_a["name"])).strip("-") or imei
@@ -2945,13 +3303,16 @@ class Handler(BaseHTTPRequestHandler):
                     "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                     f"kejadian-hujan-{aman}-{payload_a['sampai']}.xlsx",
                 )
-            elif url.path.startswith("/unduh/stasiun/") and url.path.endswith(".xlsx"):
-                imei = url.path[len("/unduh/stasiun/") : -len(".xlsx")]
+            elif path.startswith("/unduh/stasiun/") and path.endswith(".xlsx"):
+                imei = _valid_imei(path[len("/unduh/stasiun/") : -len(".xlsx")])
+                if not imei:
+                    self._kirim_error_ringkas(404, "Alat tidak ditemukan.")
+                    return
                 s = conn.execute(
                     "SELECT name FROM station WHERE imei = ?", (imei,)
                 ).fetchone()
                 if s is None:
-                    self.kirim(404, "alat tidak ditemukan")
+                    self._kirim_error_ringkas(404, "Alat tidak ditemukan.")
                     return
                 dari_iso, sampai_iso, dari_s, sampai_s = rentang_hari(dari, sampai)
                 data = xlsx_stasiun(conn, imei, dari_iso, sampai_iso)
@@ -2961,7 +3322,7 @@ class Handler(BaseHTTPRequestHandler):
                     "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                     f"tmat-{aman}-{dari_s}-{sampai_s}.xlsx",
                 )
-            elif url.path == "/unduh/matriks.xlsx":
+            elif path == "/unduh/matriks.xlsx":
                 self.kirim_matriks_xlsx(
                     conn,
                     area,
@@ -2976,14 +3337,19 @@ class Handler(BaseHTTPRequestHandler):
                     perhatian_f=perhatian_f,
                     sort_f=sort_f,
                 )
-            elif url.path.startswith("/stasiun/"):
-                imei = url.path.rsplit("/", 1)[-1]
+            elif path.startswith("/stasiun/"):
+                sisa_st = path[len("/stasiun/") :]
+                imei = _valid_imei(sisa_st) if "/" not in sisa_st else ""
                 stasiun, area_cnt, pt_cnt, pt_masalah, total_masalah = _sidebar_counts(
                     conn, sekarang, aturan
                 )
-                hasil = halaman_stasiun(
-                    conn, imei, area, pt, sekarang=sekarang, dari=dari, sampai=sampai,
-                    urut=urut, arah=arah, hal=hal, per=per, aturan=aturan,
+                hasil = (
+                    halaman_stasiun(
+                        conn, imei, area, pt, sekarang=sekarang, dari=dari, sampai=sampai,
+                        urut=urut, arah=arah, hal=hal, per=per, aturan=aturan,
+                    )
+                    if imei
+                    else None
                 )
                 if hasil is None:
                     self.kirim(
@@ -3060,10 +3426,25 @@ class Handler(BaseHTTPRequestHandler):
         )
 
     def kirim_aset(self, jalur: str, versioned: bool = False) -> None:
+        jalur_decoded = unquote(jalur or "")
+        for kandidat in (jalur or "", jalur_decoded):
+            if (
+                not kandidat
+                or kandidat.startswith("/")
+                or "\x00" in kandidat
+                or "\\" in kandidat
+                or ".." in kandidat.split("/")
+            ):
+                self._kirim_error_ringkas(404, "Aset tidak ditemukan.")
+                return
         akar = ASET.resolve()
-        berkas = (akar / jalur).resolve()
+        try:
+            berkas = (akar / jalur_decoded).resolve()
+        except (OSError, ValueError):
+            self._kirim_error_ringkas(404, "Aset tidak ditemukan.")
+            return
         if akar not in berkas.parents or not berkas.is_file():
-            self.kirim(404, "tidak ada")
+            self._kirim_error_ringkas(404, "Aset tidak ditemukan.")
             return
         ext = berkas.suffix.lower()
         tipe = {
@@ -3088,6 +3469,7 @@ class Handler(BaseHTTPRequestHandler):
             "Cache-Control",
             "public, max-age=31536000, immutable" if versioned else "public, max-age=86400",
         )
+        self._kirim_header_keamanan(is_html=False, is_svg=(ext == ".svg"))
         if bisa_gzip:
             self.send_header("Vary", "Accept-Encoding")
         if pakai_gzip:
@@ -3097,10 +3479,12 @@ class Handler(BaseHTTPRequestHandler):
         self._tulis_body(data)
 
     def kirim_berkas(self, data: bytes, tipe: str, nama: str) -> None:
-        nama_aman = re.sub(r'["\r\n]+', "", nama)
+        nama_aman = re.sub(r"[^A-Za-z0-9._-]+", "-", str(nama or "")).strip("-") or "unduhan.xlsx"
         self.send_response(200)
         self.send_header("Content-Type", tipe)
         self.send_header("Content-Disposition", f'attachment; filename="{nama_aman}"')
+        self.send_header("Cache-Control", "no-store")
+        self._kirim_header_keamanan(is_html=False)
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self._tulis_body(data)
@@ -3110,6 +3494,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(kode)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Cache-Control", "no-store")
+        self._kirim_header_keamanan(is_html=False)
         self.send_header("Vary", "Accept-Encoding")
         if "gzip" in (self.headers.get("Accept-Encoding") or ""):
             data = gzip.compress(data, 6)
@@ -3273,6 +3658,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(kode)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Cache-Control", "private, max-age=60")
+        self._kirim_header_keamanan(is_html=True)
         self.send_header("Vary", "Accept-Encoding")
         if "gzip" in (self.headers.get("Accept-Encoding") or ""):
             data = gzip.compress(data, 6)
@@ -3282,7 +3668,9 @@ class Handler(BaseHTTPRequestHandler):
         self._tulis_body(data)
 
     def log_message(self, fmt: str, *args: object) -> None:
-        print(f"{self.address_string()} {fmt % args}", flush=True)
+        pesan = _LOG_CTRL_RE.sub(" ", fmt % args)
+        ip = _LOG_CTRL_RE.sub(" ", self.address_string())
+        print(f"{ip} {pesan}", flush=True)
 
 
 def main() -> None:

@@ -901,5 +901,200 @@ class ServerHttpTest(unittest.TestCase):
             self.assertEqual(status_js, 200)
 
 
+class SecurityAndUxHardeningTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        import serve as serve_mod
+
+        cls.serve_mod = serve_mod
+        cls.db_path = PROJECT_ROOT / "contoh" / "tmat.db"
+        cls.handler_cls = type(
+            "SecHandler",
+            (serve_mod.Handler,),
+            {"db_path": str(cls.db_path), "db_uri": ""},
+        )
+        cls.server = serve_mod.ServerTMAT(
+            ("127.0.0.1", 0),
+            cls.handler_cls,
+            max_concurrent=16,
+            rate_limiter=serve_mod._RateLimiter(general_rpm=0, heavy_rpm=0, asset_rpm=0),
+        )
+        cls.port = cls.server.server_address[1]
+        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
+        cls.thread.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+
+    def _raw_request(self, method: str, path: str, headers: dict[str, str] | None = None, port: int | None = None):
+        import http.client
+
+        conn = http.client.HTTPConnection("127.0.0.1", port or self.port, timeout=10)
+        try:
+            conn.request(method, path, headers=headers or {})
+            resp = conn.getresponse()
+            body = resp.read().decode("utf-8", errors="replace")
+            hdrs = {k.lower(): v for k, v in resp.getheaders()}
+            return resp.status, hdrs, body
+        finally:
+            conn.close()
+
+    def test_security_headers_and_strict_hash_csp(self):
+        import base64
+        import hashlib
+
+        status, hdrs, api_body = self._raw_request("GET", "/api/matriks.json")
+        self.assertEqual(status, 200)
+        imei = json.loads(api_body)["stations"][0]["imei"]
+
+        for path in ("/", "/laporan", "/analisis", f"/stasiun/{imei}", "/api/matriks.json", "/assets/app.css", "/assets/dashboard.js"):
+            st, h, body = self._raw_request("GET", path)
+            self.assertEqual(st, 200, msg=path)
+            self.assertEqual(h.get("x-content-type-options"), "nosniff", msg=path)
+            self.assertEqual(h.get("x-frame-options"), "DENY", msg=path)
+            self.assertEqual(h.get("referrer-policy"), "same-origin", msg=path)
+            self.assertIn("permissions-policy", h, msg=path)
+            self.assertEqual(h.get("cross-origin-opener-policy"), "same-origin", msg=path)
+            self.assertEqual(h.get("cross-origin-resource-policy"), "same-origin", msg=path)
+            self.assertEqual(h.get("server"), "tmat", msg=path)
+            self.assertNotIn("strict-transport-security", h, msg=path)
+
+            if path in ("/", "/laporan", "/analisis", f"/stasiun/{imei}"):
+                csp = h.get("content-security-policy", "")
+                m_script = re.search(r"script-src\s+([^;]+)", csp)
+                self.assertIsNotNone(m_script, msg=f"{path}: {csp}")
+                script_src = m_script.group(1)
+                self.assertIn("'self'", script_src)
+                self.assertIn("'sha256-", script_src)
+                self.assertNotIn("'unsafe-inline'", script_src)
+
+                # Verify every inline non-JSON script matches a sha256 hash in CSP
+                inline_scripts = re.findall(r"<script([^>]*)>([\s\S]*?)</script>", body, re.I)
+                checked = 0
+                for attrs, content in inline_scripts:
+                    attrs_l = attrs.lower()
+                    if "src=" in attrs_l or 'type="application/json"' in attrs_l:
+                        continue
+                    digest = base64.b64encode(hashlib.sha256(content.encode("utf-8")).digest()).decode("ascii")
+                    self.assertIn(f"'sha256-{digest}'", script_src, msg=f"{path}: inline script hash missing")
+                    checked += 1
+                self.assertGreaterEqual(checked, 1, msg=path)
+
+    def test_conditional_hsts(self):
+        from unittest.mock import patch
+
+        with patch.dict("os.environ", {"TRUST_PROXY": "1", "WEB_HSTS": "0"}):
+            st, h, _ = self._raw_request("GET", "/", headers={"X-Forwarded-Proto": "https"})
+            self.assertEqual(st, 200)
+            self.assertIn("max-age=", h.get("strict-transport-security", ""))
+
+        with patch.dict("os.environ", {"TRUST_PROXY": "0", "WEB_HSTS": "1"}):
+            st, h, _ = self._raw_request("GET", "/")
+            self.assertEqual(st, 200)
+            self.assertIn("max-age=", h.get("strict-transport-security", ""))
+
+    def test_method_enforcement_405(self):
+        for method, path in (("POST", "/"), ("DELETE", "/api/matriks.json"), ("OPTIONS", "/")):
+            st, h, _ = self._raw_request(method, path)
+            self.assertEqual(st, 405, msg=f"{method} {path}")
+            self.assertEqual(h.get("allow"), "GET, HEAD")
+
+    def test_oversized_url_414_and_path_traversal_and_invalid_imei(self):
+        st_long, _, _ = self._raw_request("GET", "/" + ("a" * 2100))
+        self.assertEqual(st_long, 414)
+
+        for trav in ("/assets/..%2fserve.py", "/assets/%2e%2e/serve.py"):
+            st, _, body = self._raw_request("GET", trav)
+            self.assertIn(st, (400, 404), msg=trav)
+            self.assertNotIn("def main(", body)
+
+        for bad_imei_path in ("/stasiun/a/b", "/api/stasiun/bad%20imei!.json", "/unduh/stasiun/..xlsx"):
+            st, _, _ = self._raw_request("GET", bad_imei_path)
+            self.assertEqual(st, 404, msg=bad_imei_path)
+
+    def test_rate_limiter_and_trust_proxy(self):
+        from unittest.mock import patch
+
+        serve_mod = self.serve_mod
+        rl = serve_mod._RateLimiter(general_rpm=3, heavy_rpm=2, asset_rpm=10)
+        srv = serve_mod.ServerTMAT(("127.0.0.1", 0), self.handler_cls, max_concurrent=8, rate_limiter=rl)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            p = srv.server_address[1]
+            with patch.dict("os.environ", {"TRUST_PROXY": "0"}):
+                statuses = [
+                    self._raw_request("GET", "/healthz", headers={"X-Forwarded-For": f"10.0.0.{i}"}, port=p)[0]
+                    for i in range(1, 4)
+                ]
+                self.assertEqual(statuses, [200, 200, 200])
+                st4, h4, _ = self._raw_request("GET", "/healthz", headers={"X-Forwarded-For": "10.0.0.99"}, port=p)
+                self.assertEqual(st4, 429)
+                self.assertTrue(h4.get("retry-after", "").isdigit())
+
+            with patch.dict("os.environ", {"TRUST_PROXY": "1"}):
+                st_ok, _, _ = self._raw_request("GET", "/healthz", headers={"X-Forwarded-For": "203.0.113.7"}, port=p)
+                self.assertEqual(st_ok, 200)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_malicious_netra_url_and_sejak_masalah_allowlist(self):
+        from unittest.mock import patch
+        import aturan
+
+        self.assertEqual(aturan.validasi_url_http("javascript:alert(1)", "https://ok.example"), "https://ok.example")
+        self.assertEqual(aturan.validasi_url_http("data:text/html,hi", ""), "")
+        self.assertEqual(aturan.validasi_url_http("https://datalab.netra360.id/"), "https://datalab.netra360.id")
+
+        with patch.dict("os.environ", {"NETRA_BASE_URL": "javascript:alert(1)"}):
+            _, _, body_html = self._raw_request("GET", "/")
+            _, _, body_api = self._raw_request("GET", "/api/matriks.json")
+            self.assertNotIn("javascript:", body_html.lower())
+            self.assertNotIn("javascript:", body_api.lower())
+
+        conn = sqlite3.connect(":memory:")
+        try:
+            with self.assertRaises(ValueError):
+                aturan.sejak_masalah(conn, "123", "1=1; DROP TABLE reading;--", 0)
+        finally:
+            conn.close()
+
+    def test_log_crlf_scrubbing(self):
+        import io
+        from unittest.mock import patch
+
+        dummy = object.__new__(self.serve_mod.Handler)
+        dummy.client_address = ("127.0.0.1", 5555)
+        buf = io.StringIO()
+        with patch.object(sys, "stdout", buf):
+            dummy.log_message('"%s" %s %s', "GET /\r\nFAKE LOG\x00INJECT HTTP/1.1", "200", "-")
+        out = buf.getvalue()
+        self.assertIn("FAKE LOG", out)
+        # Only the trailing newline added by print/write should exist
+        self.assertEqual(len(out.rstrip("\n").splitlines()), 1)
+        self.assertNotIn("\r", out)
+        self.assertNotIn("\x00", out)
+
+    def test_ssr_ux_a11y_markers_and_no_emdash(self):
+        _, _, api_body = self._raw_request("GET", "/api/matriks.json")
+        imei = json.loads(api_body)["stations"][0]["imei"]
+
+        checks = {
+            "/": ['class="skip-link"', 'id="main-content"', 'id="offline-banner"', 'id="btn-filter-more"', 'id="dashboard-active-filters"'],
+            "/laporan": ['class="skip-link"', 'id="main-content"', 'id="offline-banner"', 'id="lap-btn-filter-more"', 'id="lap-active-filters"'],
+            "/analisis": ['class="skip-link"', 'id="main-content"', 'id="offline-banner"', 'id="ana-btn-filter-more"', 'id="ana-active-filters"'],
+            f"/stasiun/{imei}": ['class="skip-link"', 'id="main-content"', 'id="offline-banner"', 'id="btn-salin-imei"', 'id="grafik-zoom-in"', 'id="grafik-zoom-out"'],
+        }
+        for path, markers in checks.items():
+            st, _, body = self._raw_request("GET", path)
+            self.assertEqual(st, 200, msg=path)
+            for mk in markers:
+                self.assertIn(mk, body, msg=f"{path} missing {mk}")
+            self.assertNotIn("—", strip_json_scripts(body), msg=f"{path} contains em-dash")
+
+
 if __name__ == "__main__":
     unittest.main()

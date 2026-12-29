@@ -437,6 +437,37 @@ class AnalisisSensorTest(unittest.TestCase):
         self.assertGreaterEqual(wb_kej.active.max_row, 2)
         conn.close()
 
+    def test_rentang_kustom_dibatasi_90_hari(self):
+        from laporan import MAX_RANGE_DAYS, rentang_efektif
+
+        _awal_iso, _akhir_iso, dari_s, sampai_s, _jam_target = rentang_efektif(
+            None, dari="2025-01-01", sampai="2026-12-31"
+        )
+        awal_dt = datetime.fromisoformat(dari_s)
+        akhir_dt = datetime.fromisoformat(sampai_s)
+        rentang_hari = (akhir_dt - awal_dt).days + 1
+        self.assertLessEqual(rentang_hari, MAX_RANGE_DAYS)
+        self.assertEqual(sampai_s, "2026-12-31")
+
+    def test_netralisasi_rumus_excel(self):
+        from ekspor import _aman_excel, _tulis_sheet
+        from openpyxl import Workbook
+
+        for berbahaya in ("=SUM(A1)", "+cmd|' /C calc'!A0", "-1+1", "@SUM(1)", "\t=1", "\r=1"):
+            self.assertEqual(_aman_excel(berbahaya), "'" + berbahaya)
+
+        self.assertEqual(_aman_excel("-"), "-")
+        self.assertEqual(_aman_excel("–"), "–")
+        self.assertEqual(_aman_excel(-42.5), -42.5)
+        self.assertEqual(_aman_excel(12), 12)
+
+        wb = Workbook()
+        ws = wb.active
+        _tulis_sheet(ws, [("Nama", 16, None), ("Nilai", 10, "0.0")], [["=1+1", -42.5], ["-", 0.0]])
+        self.assertEqual(ws["A2"].value, "'=1+1")
+        self.assertEqual(ws["B2"].value, -42.5)
+        self.assertEqual(ws["A3"].value, "-")
+
 
 if __name__ == "__main__":
     unittest.main()

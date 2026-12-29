@@ -203,6 +203,44 @@
     }
   }
 
+  function safeExternalUrl(raw) {
+    if (!raw) return '';
+    try {
+      var u = new URL(String(raw), window.location.origin);
+      if (u.protocol === 'http:' || u.protocol === 'https:') {
+        return u.href;
+      }
+    } catch (e) { /* abaikan */ }
+    return '';
+  }
+
+  function prefersReducedMotion() {
+    try {
+      return Boolean(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function scrollBehavior() {
+    return prefersReducedMotion() ? 'auto' : 'smooth';
+  }
+
+  function syncOverlayLock() {
+    var ids = ['cmd-overlay', 'drawer-overlay', 'wa-modal-overlay', 'img-copy-modal-overlay'];
+    var anyOpen = document.body.classList.contains('sidebar-open');
+    if (!anyOpen) {
+      for (var i = 0; i < ids.length; i += 1) {
+        var el = document.getElementById(ids[i]);
+        if (el && !el.hidden) {
+          anyOpen = true;
+          break;
+        }
+      }
+    }
+    document.body.classList.toggle('overlay-locked', anyOpen);
+  }
+
   function svgEl(name, attrs, text) {
     var node = document.createElementNS('http://www.w3.org/2000/svg', name);
     for (var k in attrs) {
@@ -217,8 +255,23 @@
   // ---- Shell global: sidebar, tema, palet perintah -------------------------
 
   var btnSidebar = document.getElementById('btn-sidebar-toggle');
+  var sidebarEl = document.getElementById('sidebar');
   var sidebarBackdrop = document.getElementById('sidebar-backdrop');
   var btnTheme = document.getElementById('btn-theme-toggle');
+  var offlineBanner = document.getElementById('offline-banner');
+
+  function syncOfflineBanner() {
+    if (!offlineBanner) return;
+    offlineBanner.hidden = navigator.onLine !== false;
+  }
+  syncOfflineBanner();
+  window.addEventListener('offline', syncOfflineBanner);
+  window.addEventListener('online', function () {
+    syncOfflineBanner();
+    if (dashboardApi && typeof dashboardApi.refresh === 'function') {
+      dashboardApi.refresh(false);
+    }
+  });
 
   function isDesktop() {
     return window.innerWidth > 960;
@@ -244,9 +297,26 @@
   }
   syncSidebarAria();
 
-  function closeMobileSidebar() {
+  function openMobileSidebar() {
+    document.body.classList.add('sidebar-open');
+    syncSidebarAria();
+    syncOverlayLock();
+    if (sidebarEl) {
+      var list = getFocusable(sidebarEl);
+      if (list.length) {
+        setTimeout(function () { list[0].focus(); }, 20);
+      }
+    }
+  }
+
+  function closeMobileSidebar(restoreFocus) {
+    var wasOpen = document.body.classList.contains('sidebar-open');
     document.body.classList.remove('sidebar-open');
     syncSidebarAria();
+    syncOverlayLock();
+    if (wasOpen && restoreFocus && btnSidebar) {
+      btnSidebar.focus();
+    }
   }
 
   if (btnSidebar) {
@@ -257,22 +327,29 @@
           STORAGE_SIDEBAR,
           document.body.classList.contains('sidebar-collapsed') ? 'collapsed' : 'expanded'
         );
+        syncSidebarAria();
+      } else if (document.body.classList.contains('sidebar-open')) {
+        closeMobileSidebar(true);
       } else {
-        document.body.classList.toggle('sidebar-open');
+        openMobileSidebar();
       }
-      syncSidebarAria();
     });
   }
 
   if (sidebarBackdrop) {
-    sidebarBackdrop.addEventListener('click', closeMobileSidebar);
+    sidebarBackdrop.addEventListener('click', function () { closeMobileSidebar(true); });
   }
 
+  var shellResizeTimer = null;
   window.addEventListener('resize', function () {
-    if (isDesktop() && document.body.classList.contains('sidebar-open')) {
-      document.body.classList.remove('sidebar-open');
-    }
-    syncSidebarAria();
+    clearTimeout(shellResizeTimer);
+    shellResizeTimer = setTimeout(function () {
+      if (isDesktop() && document.body.classList.contains('sidebar-open')) {
+        document.body.classList.remove('sidebar-open');
+        syncOverlayLock();
+      }
+      syncSidebarAria();
+    }, 150);
   });
 
   function currentTheme() {
@@ -505,6 +582,7 @@
     if (!cmdResults) return;
     if (cmdState.loading) {
       cmdResults.innerHTML = '<div class="cmd-empty">Memuat daftar alat...</div>';
+      if (cmdInput) cmdInput.removeAttribute('aria-activedescendant');
       return;
     }
     var q = cmdInput ? cmdInput.value : '';
@@ -517,6 +595,7 @@
         ? 'Tidak ada perintah cocok. Daftar alat gagal dimuat.'
         : 'Tidak ada hasil untuk "' + esc(q) + '".';
       cmdResults.innerHTML = '<div class="cmd-empty">' + kosongPesan + '</div>';
+      if (cmdInput) cmdInput.removeAttribute('aria-activedescendant');
       return;
     }
 
@@ -530,7 +609,7 @@
       var sel = idx === cmdState.selected;
       var dotHtml = it.dot ? '<i class="dot ' + esc(it.dot) + '" aria-hidden="true"></i>' : '';
       html.push(
-        '<button type="button" class="cmd-item' + (sel ? ' is-selected' : '') + '" ' +
+        '<button type="button" id="cmd-opt-' + idx + '" class="cmd-item' + (sel ? ' is-selected' : '') + '" ' +
         'role="option" aria-selected="' + (sel ? 'true' : 'false') + '" data-cmd-idx="' + idx + '">' +
         '<span class="cmd-item-main">' + dotHtml + '<span class="cmd-item-label">' + esc(it.label) + '</span></span>' +
         (it.meta ? '<span class="cmd-item-meta">' + esc(it.meta) + '</span>' : '') +
@@ -543,6 +622,10 @@
     cmdResults.innerHTML = html.join('');
 
     var activeEl = cmdResults.querySelector('.cmd-item.is-selected');
+    if (cmdInput) {
+      if (activeEl && activeEl.id) cmdInput.setAttribute('aria-activedescendant', activeEl.id);
+      else cmdInput.removeAttribute('aria-activedescendant');
+    }
     if (activeEl && activeEl.scrollIntoView) {
       activeEl.scrollIntoView({ block: 'nearest' });
     }
@@ -576,8 +659,10 @@
     cmdState.open = true;
     cmdState.selected = 0;
     cmdOverlay.hidden = false;
+    syncOverlayLock();
     if (cmdInput) {
       cmdInput.value = '';
+      cmdInput.setAttribute('aria-expanded', 'true');
       setTimeout(function () { cmdInput.focus(); }, 10);
     }
     renderCmdResults();
@@ -588,6 +673,11 @@
     if (!cmdOverlay || !cmdState.open) return;
     cmdState.open = false;
     cmdOverlay.hidden = true;
+    syncOverlayLock();
+    if (cmdInput) {
+      cmdInput.setAttribute('aria-expanded', 'false');
+      cmdInput.removeAttribute('aria-activedescendant');
+    }
     if (cmdState.lastFocus && typeof cmdState.lastFocus.focus === 'function') {
       cmdState.lastFocus.focus();
     }
@@ -729,7 +819,11 @@
     waLastFocus: null,
     autoRefreshTimer: null,
     refreshing: false,
-    pinnedCellKey: ''
+    lastRefreshAt: Date.now(),
+    pinnedCellKey: '',
+    activeTipTd: null,
+    perluExpanded: false,
+    drawerAbortCtrl: null
   };
 
   var cellIndex = {};
@@ -774,6 +868,10 @@
   var elSort = document.getElementById('filter-sort');
   var btnHanyaMasalah = document.getElementById('btn-hanya-masalah');
   var btnResetFilter = document.getElementById('btn-reset-filter');
+  var elActiveFilters = document.getElementById('dashboard-active-filters');
+  var btnFilterMore = document.getElementById('btn-filter-more');
+  var elFilterAdvanced = document.getElementById('filter-advanced-matriks');
+  var elFilterMoreCnt = document.getElementById('filter-more-cnt');
 
   var elListPerlu = document.getElementById('list-perlu-dicek');
   var elCntPerlu = document.getElementById('cnt-perlu-dicek');
@@ -1313,7 +1411,8 @@
     }
 
     var detailQs = queryStr({ area: state.area, pt: state.pt });
-    var items = perlu.map(function (s) {
+    var limit = (!state.perluExpanded && perlu.length > 8) ? 8 : perlu.length;
+    var items = perlu.slice(0, limit).map(function (s) {
       var masalah = s.masalah || [];
       var kritis = masalah.some(function (m) { return m.kelas === 's-tidak'; });
       var dotCls = kritis ? 'dot-danger' : 'dot-warn';
@@ -1340,6 +1439,7 @@
         ? 'TMAT <span class="angka">' + fmtNum(s.tmat_cm, 1) + ' cm</span> (' + esc(s.zona_label || NAMA_ZONA[s.zona] || '') + ')'
         : 'TMAT kosong';
       var lokasi = [s.pt, s.region, s.uplink ? String(s.uplink).toUpperCase() : ''].filter(Boolean).join(' · ');
+      var safeNetra = safeExternalUrl(s.netra_url);
 
       return (
         '<li class="isu-item">' +
@@ -1354,14 +1454,24 @@
           '</div>' +
           '<div class="isu-actions">' +
             '<a class="btn btn-sm btn-ghost" href="/stasiun/' + esc(s.imei) + detailQs + '">Detail</a>' +
-            (s.netra_url
-              ? '<a class="btn btn-sm btn-ghost" href="' + esc(s.netra_url) + '" target="_blank" rel="noopener noreferrer">Netra360 ' + IKON_LUAR + '</a>'
+            (safeNetra
+              ? '<a class="btn btn-sm btn-ghost" href="' + esc(safeNetra) + '" target="_blank" rel="noopener noreferrer">Netra360 ' + IKON_LUAR + '</a>'
               : '') +
           '</div>' +
         '</li>'
       );
     });
-    elListPerlu.innerHTML = '<ul class="isu-list">' + items.join('') + '</ul>';
+    var moreHtml = '';
+    if (perlu.length > 8) {
+      moreHtml = (
+        '<div class="isu-more-wrap">' +
+          '<button type="button" class="btn btn-sm" id="btn-perlu-more" aria-expanded="' + (state.perluExpanded ? 'true' : 'false') + '">' +
+            (state.perluExpanded ? 'Ringkas daftar' : ('Tampilkan semua (' + perlu.length + ' alat)')) +
+          '</button>' +
+        '</div>'
+      );
+    }
+    elListPerlu.innerHTML = '<ul class="isu-list">' + items.join('') + '</ul>' + moreHtml;
   }
 
   // ---- 3. Matriks 24 jam ---------------------------------------------------
@@ -1520,6 +1630,70 @@
     elTbody.innerHTML = rowsHtml.join('');
   }
 
+  function resetAllFilters() {
+    state.search = '';
+    state.area = '';
+    state.pt = '';
+    state.status = '';
+    state.zona = '';
+    state.uplink = '';
+    state.sort = 'default';
+    state.hanyaMasalah = false;
+    state.perhatian = '';
+    state.perluExpanded = false;
+    rebuildPtOptions();
+    renderAll();
+  }
+
+  function renderActiveFilters(visibleLen, totalLen) {
+    var advCount = 0;
+    if (state.status) advCount += 1;
+    if (state.zona) advCount += 1;
+    if (state.uplink) advCount += 1;
+    if (state.sort && state.sort !== 'default') advCount += 1;
+    if (elFilterMoreCnt) {
+      elFilterMoreCnt.textContent = String(advCount);
+      elFilterMoreCnt.hidden = advCount === 0;
+    }
+
+    if (!elActiveFilters) return;
+    var pills = [];
+    if (state.search) pills.push({ key: 'search', label: 'Cari: ' + state.search });
+    if (state.area) pills.push({ key: 'area', label: 'Area: ' + state.area });
+    if (state.pt) pills.push({ key: 'pt', label: 'PT: ' + state.pt });
+    if (state.hanyaMasalah) pills.push({ key: 'masalah', label: 'Hanya perlu dicek' });
+    if (state.status) pills.push({ key: 'status', label: 'Status: ' + state.status });
+    if (state.zona) pills.push({ key: 'zona', label: 'Zona: ' + (NAMA_ZONA[state.zona] || state.zona) });
+    if (state.uplink) pills.push({ key: 'uplink', label: 'Sambungan: ' + state.uplink.toUpperCase() });
+    if (state.perhatian) {
+      var pLabel = state.perhatian.replace(/-/g, ' ');
+      pills.push({ key: 'perhatian', label: 'Perhatian: ' + pLabel });
+    }
+    if (state.sort && state.sort !== 'default') {
+      var sortOpt = elSort && elSort.options ? elSort.options[elSort.selectedIndex] : null;
+      pills.push({ key: 'sort', label: 'Urut: ' + (sortOpt ? sortOpt.text : state.sort) });
+    }
+
+    if (!pills.length) {
+      elActiveFilters.hidden = true;
+      elActiveFilters.innerHTML = '';
+      return;
+    }
+    var html = [
+      '<span class="filter-count">Menampilkan ' + visibleLen + ' dari ' + totalLen + ' alat</span>'
+    ];
+    pills.forEach(function (p) {
+      html.push(
+        '<span class="filter-pill">' + esc(p.label) +
+        '<button type="button" class="filter-pill-x" data-clear-filter="' + esc(p.key) + '" aria-label="Hapus filter ' + esc(p.label) + '">×</button>' +
+        '</span>'
+      );
+    });
+    html.push('<button type="button" class="btn btn-sm btn-ghost" data-clear-filter="all">Hapus semua</button>');
+    elActiveFilters.innerHTML = html.join('');
+    elActiveFilters.hidden = false;
+  }
+
   function renderAll() {
     var all = (state.data && state.data.stations) || [];
     var scoped = all.filter(matchesBaseScope);
@@ -1528,6 +1702,7 @@
     renderPerluDicek(visible);
     renderMatriks(visible);
     syncFilterControls();
+    renderActiveFilters(visible.length, all.length);
     syncUrlAndLinks();
     syncHeaderAndFreshness(visible.length);
     if (state.waOpen) {
@@ -1540,7 +1715,14 @@
 
   function hideTip() {
     state.pinnedCellKey = '';
-    if (elMatriksTip) elMatriksTip.hidden = true;
+    if (state.activeTipTd) {
+      state.activeTipTd.removeAttribute('aria-describedby');
+      state.activeTipTd = null;
+    }
+    if (elMatriksTip) {
+      elMatriksTip.classList.remove('is-pinned');
+      elMatriksTip.hidden = true;
+    }
   }
 
   function positionTip(anchorX, anchorY) {
@@ -1582,6 +1764,17 @@
     var battStr = (c && typeof c.b === 'number') ? fmtNum(c.b, 0) + '%' : '–';
     var rttStr = (c && typeof c.n === 'number') ? fmtNum(c.n, 0) + ' ms' : '–';
 
+    if (state.activeTipTd && state.activeTipTd !== td) {
+      state.activeTipTd.removeAttribute('aria-describedby');
+    }
+    state.activeTipTd = td;
+    td.setAttribute('aria-describedby', 'matriks-tip');
+
+    var isPinned = state.pinnedCellKey === (imei + '|' + hourIso);
+    var footHtml = isPinned
+      ? '<div class="tip-foot"><button type="button" class="btn btn-sm" data-tip-drawer="' + esc(imei) + '">Ringkasan alat</button></div>'
+      : '';
+
     elMatriksTip.innerHTML = (
       '<div class="tip-head"><b>' + esc(name) + '</b><span>' + esc(waktuStr) + '</span></div>' +
       '<dl class="tip-grid">' +
@@ -1590,8 +1783,10 @@
         '<dt>Kelembapan</dt><dd>' + esc(soilStr) + '</dd>' +
         '<dt>Baterai</dt><dd>' + esc(battStr) + '</dd>' +
         '<dt>Jaringan</dt><dd>' + esc(rttStr) + '</dd>' +
-      '</dl>'
+      '</dl>' +
+      footHtml
     );
+    elMatriksTip.classList.toggle('is-pinned', isPinned);
     elMatriksTip.hidden = false;
     var x = clientX;
     var y = clientY;
@@ -1624,6 +1819,7 @@
       if (!state.pinnedCellKey) hideTip();
     });
     elTbody.addEventListener('focusin', function (e) {
+      if (state.pinnedCellKey) return;
       var td = e.target.closest('td.jam[data-imei][data-h]');
       if (!td) return;
       showCellTip(td);
@@ -1641,6 +1837,26 @@
         state.pinnedCellKey = key;
         showCellTip(td, e.clientX, e.clientY);
       }
+    });
+    elTbody.addEventListener('keydown', function (e) {
+      if (e.key !== 'Enter' && e.key !== ' ') return;
+      var td = e.target.closest('td.jam[data-imei][data-h]');
+      if (!td) return;
+      e.preventDefault();
+      var key = td.dataset.imei + '|' + td.dataset.h;
+      if (state.pinnedCellKey === key) {
+        hideTip();
+      } else {
+        state.pinnedCellKey = key;
+        showCellTip(td);
+      }
+    });
+    elMatriksTip.addEventListener('click', function (e) {
+      var btn = e.target.closest('[data-tip-drawer]');
+      if (!btn) return;
+      var imei = btn.dataset.tipDrawer;
+      hideTip();
+      if (imei) openDrawer(imei);
     });
     document.addEventListener('click', function (e) {
       if (!state.pinnedCellKey) return;
@@ -1888,6 +2104,10 @@
   }
 
   function loadDrawerStation(imei) {
+    if (state.drawerAbortCtrl) {
+      try { state.drawerAbortCtrl.abort(); } catch (e) { /* abaikan */ }
+      state.drawerAbortCtrl = null;
+    }
     var cached = state.drawerCache[imei];
     if (cached) {
       state.drawerData = cached;
@@ -1895,28 +2115,52 @@
       return;
     }
     if (drawerBody) {
-      drawerBody.innerHTML = '<div class="empty-state">Memuat data 3 hari terakhir...</div>';
+      drawerBody.setAttribute('aria-busy', 'true');
+      drawerBody.innerHTML = (
+        '<div class="skeleton-kpis" aria-label="Memuat ringkasan stasiun">' +
+          '<div class="skeleton skeleton-kpi"></div>' +
+          '<div class="skeleton skeleton-kpi"></div>' +
+          '<div class="skeleton skeleton-kpi"></div>' +
+          '<div class="skeleton skeleton-kpi"></div>' +
+        '</div>' +
+        '<div class="skeleton skeleton-chart"></div>'
+      );
     }
-    fetch('/api/stasiun/' + encodeURIComponent(imei) + '.json?hari=3&_=' + Date.now(), {
-      headers: { Accept: 'application/json' }
-    })
+    var ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+    state.drawerAbortCtrl = ctrl;
+    var fetchOpts = { headers: { Accept: 'application/json' } };
+    if (ctrl) fetchOpts.signal = ctrl.signal;
+    fetch('/api/stasiun/' + encodeURIComponent(imei) + '.json?hari=3&_=' + Date.now(), fetchOpts)
       .then(function (res) {
         if (!res.ok) throw new Error('HTTP ' + res.status);
         return res.json();
       })
       .then(function (json) {
+        if (state.drawerAbortCtrl === ctrl) state.drawerAbortCtrl = null;
         state.drawerCache[imei] = json;
         if (!state.drawerOpen || state.drawerImei !== imei) return;
         state.drawerData = json;
         if (json.station) {
           if (drawerTitle && json.station.name) drawerTitle.textContent = json.station.name;
-          if (drawerNetraLink && json.station.netra_url) drawerNetraLink.setAttribute('href', json.station.netra_url);
+          if (drawerNetraLink) {
+            var safeNetra = safeExternalUrl(json.station.netra_url);
+            if (safeNetra) {
+              drawerNetraLink.setAttribute('href', safeNetra);
+              drawerNetraLink.hidden = false;
+            } else {
+              drawerNetraLink.hidden = true;
+            }
+          }
         }
+        if (drawerBody) drawerBody.removeAttribute('aria-busy');
         renderDrawerContent(json);
       })
-      .catch(function () {
+      .catch(function (err) {
+        if (err && err.name === 'AbortError') return;
+        if (state.drawerAbortCtrl === ctrl) state.drawerAbortCtrl = null;
         if (!state.drawerOpen || state.drawerImei !== imei) return;
         if (drawerBody) {
+          drawerBody.removeAttribute('aria-busy');
           drawerBody.innerHTML = (
             '<div class="empty-state">' +
               '<p>Gagal memuat rincian alat dari server.</p>' +
@@ -1948,8 +2192,9 @@
       drawerDetailLink.setAttribute('href', '/stasiun/' + encodeURIComponent(imei) + queryStr({ area: state.area, pt: state.pt }));
     }
     if (drawerNetraLink) {
-      if (st.netra_url) {
-        drawerNetraLink.setAttribute('href', st.netra_url);
+      var safeStNetra = safeExternalUrl(st.netra_url);
+      if (safeStNetra) {
+        drawerNetraLink.setAttribute('href', safeStNetra);
         drawerNetraLink.hidden = false;
       } else {
         drawerNetraLink.hidden = true;
@@ -1958,6 +2203,7 @@
 
     drawerOverlay.hidden = false;
     document.body.classList.add('drawer-open');
+    syncOverlayLock();
     setTimeout(function () {
       if (drawerClose) drawerClose.focus();
       else drawerEl.focus();
@@ -1967,11 +2213,16 @@
 
   function closeDrawer() {
     if (!drawerOverlay || !state.drawerOpen) return;
+    if (state.drawerAbortCtrl) {
+      try { state.drawerAbortCtrl.abort(); } catch (e) { /* abaikan */ }
+      state.drawerAbortCtrl = null;
+    }
     state.drawerOpen = false;
     state.drawerImei = '';
     state.drawerData = null;
     drawerOverlay.hidden = true;
     document.body.classList.remove('drawer-open');
+    syncOverlayLock();
     if (state.drawerLastFocus && typeof state.drawerLastFocus.focus === 'function') {
       state.drawerLastFocus.focus();
     }
@@ -2107,6 +2358,7 @@
     rebuildWaPtOptions();
     renderWaPreview();
     waOverlay.hidden = false;
+    syncOverlayLock();
     setTimeout(function () {
       if (waClose) waClose.focus();
       else waModal.focus();
@@ -2117,6 +2369,7 @@
     if (!waOverlay || !state.waOpen) return;
     state.waOpen = false;
     waOverlay.hidden = true;
+    syncOverlayLock();
     if (state.waLastFocus && typeof state.waLastFocus.focus === 'function') {
       state.waLastFocus.focus();
     }
@@ -2146,6 +2399,25 @@
       if (!btn) return;
       state.waKat = btn.dataset.waKat || 'semua';
       renderWaPreview();
+    });
+    waKatTabs.addEventListener('keydown', function (e) {
+      var keys = ['ArrowLeft', 'ArrowRight', 'Home', 'End'];
+      if (keys.indexOf(e.key) === -1) return;
+      var btns = Array.prototype.slice.call(waKatTabs.querySelectorAll('[data-wa-kat]'));
+      if (!btns.length) return;
+      var idx = btns.indexOf(document.activeElement);
+      if (idx === -1) idx = btns.findIndex(function (b) { return b.dataset.waKat === state.waKat; });
+      if (idx === -1) idx = 0;
+      e.preventDefault();
+      var nextIdx = idx;
+      if (e.key === 'ArrowRight') nextIdx = (idx + 1) % btns.length;
+      else if (e.key === 'ArrowLeft') nextIdx = (idx - 1 + btns.length) % btns.length;
+      else if (e.key === 'Home') nextIdx = 0;
+      else if (e.key === 'End') nextIdx = btns.length - 1;
+      var nextBtn = btns[nextIdx];
+      state.waKat = nextBtn.dataset.waKat || 'semua';
+      renderWaPreview();
+      nextBtn.focus();
     });
   }
   if (waPtSelect) {
@@ -2200,7 +2472,7 @@
 
   // ---- 7. Muat ulang JSON langsung & auto-refresh --------------------------
 
-  function refreshData() {
+  function refreshData(isManual) {
     if (state.refreshing) return;
     state.refreshing = true;
     if (btnRefresh) {
@@ -2222,6 +2494,7 @@
       .then(function (json) {
         state.data = json;
         state.drawerCache = {};
+        state.lastRefreshAt = Date.now();
         indexData();
         rebuildPtOptions();
         renderThead();
@@ -2230,10 +2503,13 @@
           rebuildWaPtOptions();
           renderWaPreview();
         }
-        var stamp = fmtWibJam(Date.now());
+        var stamp = fmtWibJam(state.lastRefreshAt);
         if (elSyncLabel) {
           elSyncLabel.textContent = 'Diperbarui ' + stamp;
           elSyncLabel.classList.remove('is-error');
+        }
+        if (isManual && window.TMATGambar && window.TMATGambar.tampilToast) {
+          window.TMATGambar.tampilToast('Data diperbarui.');
         }
         if (state.drawerOpen && state.drawerImei) {
           loadDrawerStation(state.drawerImei);
@@ -2244,6 +2520,9 @@
           elSyncLabel.textContent = 'Gagal memperbarui data. Coba lagi.';
           elSyncLabel.classList.add('is-error');
         }
+        if (isManual && window.TMATGambar && window.TMATGambar.tampilToast) {
+          window.TMATGambar.tampilToast('Gagal memperbarui data.');
+        }
       })
       .finally(function () {
         state.refreshing = false;
@@ -2252,6 +2531,13 @@
           btnRefresh.classList.remove('is-loading');
         }
       });
+  }
+
+  function isAutoRefreshEnabled() {
+    if (!toggleAutorefresh) return false;
+    return toggleAutorefresh.type === 'checkbox'
+      ? toggleAutorefresh.checked
+      : toggleAutorefresh.getAttribute('aria-pressed') === 'true';
   }
 
   function setAutoRefresh(enabled) {
@@ -2269,11 +2555,19 @@
       }
     }
     if (enabled) {
-      state.autoRefreshTimer = setInterval(refreshData, AUTOREFRESH_MS);
+      state.autoRefreshTimer = setInterval(function () {
+        if (!document.hidden) refreshData(false);
+      }, AUTOREFRESH_MS);
     }
   }
 
-  if (btnRefresh) btnRefresh.addEventListener('click', refreshData);
+  document.addEventListener('visibilitychange', function () {
+    if (!document.hidden && isAutoRefreshEnabled() && (Date.now() - state.lastRefreshAt) >= AUTOREFRESH_MS) {
+      refreshData(false);
+    }
+  });
+
+  if (btnRefresh) btnRefresh.addEventListener('click', function () { refreshData(true); });
   if (toggleAutorefresh) {
     var savedAuto = storageGet(STORAGE_AUTOREFRESH) === '1';
     setAutoRefresh(savedAuto);
@@ -2346,23 +2640,64 @@
     });
   }
   if (btnResetFilter) {
-    btnResetFilter.addEventListener('click', function () {
-      state.search = '';
-      state.area = '';
-      state.pt = '';
-      state.status = '';
-      state.zona = '';
-      state.uplink = '';
-      state.sort = 'default';
-      state.hanyaMasalah = false;
-      state.perhatian = '';
-      rebuildPtOptions();
-      renderAll();
+    btnResetFilter.addEventListener('click', resetAllFilters);
+  }
+  if (btnFilterMore && elFilterAdvanced) {
+    btnFilterMore.addEventListener('click', function () {
+      var isOpen = elFilterAdvanced.classList.toggle('is-open');
+      btnFilterMore.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
     });
   }
 
   // Delegasi klik global di dashboard
   document.addEventListener('click', function (e) {
+    // 0a. Hapus filter chip aktif
+    var clearChip = e.target.closest('[data-clear-filter]');
+    if (clearChip) {
+      var key = clearChip.dataset.clearFilter;
+      if (key === 'all') {
+        resetAllFilters();
+      } else if (key === 'search') {
+        state.search = '';
+        renderAll();
+      } else if (key === 'area') {
+        state.area = '';
+        rebuildPtOptions();
+        renderAll();
+      } else if (key === 'pt') {
+        state.pt = '';
+        renderAll();
+      } else if (key === 'masalah') {
+        state.hanyaMasalah = false;
+        renderAll();
+      } else if (key === 'status') {
+        state.status = '';
+        renderAll();
+      } else if (key === 'zona') {
+        state.zona = '';
+        renderAll();
+      } else if (key === 'uplink') {
+        state.uplink = '';
+        renderAll();
+      } else if (key === 'perhatian') {
+        state.perhatian = '';
+        renderAll();
+      } else if (key === 'sort') {
+        state.sort = 'default';
+        renderAll();
+      }
+      return;
+    }
+
+    // 0b. Bentangkan/ringkas daftar perlu dicek
+    var perluMore = e.target.closest('#btn-perlu-more');
+    if (perluMore) {
+      state.perluExpanded = !state.perluExpanded;
+      var allNow = (state.data && state.data.stations) || [];
+      renderPerluDicek(sortStations(allNow.filter(matchesFullFilter)));
+      return;
+    }
+
     // 1. Trigger buka drawer
     var drawerTrigger = e.target.closest('[data-open-drawer]');
     if (drawerTrigger) {
@@ -2442,7 +2777,7 @@
       closeMobileSidebar();
       renderAll();
       var matriksSec = document.getElementById('seksi-matriks');
-      if (matriksSec && matriksSec.scrollIntoView) matriksSec.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      if (matriksSec && matriksSec.scrollIntoView) matriksSec.scrollIntoView({ behavior: scrollBehavior(), block: 'start' });
       return;
     }
 
@@ -2458,7 +2793,7 @@
         state.perhatian = '';
         renderAll();
         var secP = document.getElementById('seksi-perlu-dicek');
-        if (secP && secP.scrollIntoView) secP.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        if (secP && secP.scrollIntoView) secP.scrollIntoView({ behavior: scrollBehavior(), block: 'start' });
       } else if (kind === 'semua') {
         state.hanyaMasalah = false;
         state.area = '';
@@ -2469,10 +2804,10 @@
         state.perhatian = '';
         rebuildPtOptions();
         renderAll();
-        window.scrollTo({ top: 0, behavior: 'smooth' });
+        window.scrollTo({ top: 0, behavior: scrollBehavior() });
       } else if (kind === 'matriks') {
         var secM = document.getElementById('seksi-matriks');
-        if (secM && secM.scrollIntoView) secM.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        if (secM && secM.scrollIntoView) secM.scrollIntoView({ behavior: scrollBehavior(), block: 'start' });
       }
     }
   });
@@ -2504,7 +2839,7 @@
       state.pt = pt;
       renderAll();
       var matriksSec = document.getElementById('seksi-matriks');
-      if (matriksSec && matriksSec.scrollIntoView) matriksSec.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      if (matriksSec && matriksSec.scrollIntoView) matriksSec.scrollIntoView({ behavior: scrollBehavior(), block: 'start' });
     },
     handleEscape: function () {
       if (state.waOpen) { closeWaModal(); return true; }

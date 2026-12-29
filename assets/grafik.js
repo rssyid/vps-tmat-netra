@@ -701,7 +701,7 @@
   };
 
   var TAB_NOTE = {
-    tmat: 'Sumbu kiri TMAT membentang penuh (minimal -40 hingga 10 cm) dengan bantalan otomatis agar garis tidak bertumpuk dengan batang curah hujan di pita bawah. Seret atau gulir grafik untuk memperbesar, lalu klik dua kali untuk kembali. Arahkan kursor atau ketuk grafik untuk membaca angka per jam.',
+    tmat: 'Sumbu kiri TMAT membentang penuh (minimal -40 hingga 10 cm) dengan bantalan otomatis agar garis tidak bertumpuk dengan batang curah hujan di pita bawah. Seret area grafik, pakai tombol +/−, atau Ctrl+gulir untuk memperbesar, lalu klik dua kali untuk kembali. Arahkan kursor atau ketuk grafik untuk membaca angka per jam.',
     baterai: 'Baterai (SOC %) memakai sumbu kiri dan tegangan (V) memakai sumbu kanan. Garis putus menandai batas lemah dan waspada. Aktifkan suhu (°C) pada legenda bila ingin membandingkan tren panas perangkat.',
     jaringan: 'Latensi RTT (ms) dihitung saat pengiriman data. Garis putus menandai batas sambungan baik dan lemah. Arahkan kursor atau ketuk grafik untuk melihat jenis sambungan dan jumlah satelit.'
   };
@@ -734,25 +734,45 @@
   }
 
   var tabsWrap = document.getElementById('grafik-tabs');
+  function aktifkanTabGrafik(next) {
+    if (!next || next === activeTab || !seriesByTab[next]) return;
+    activeTab = next;
+    tabsWrap.querySelectorAll('[data-grafik-tab]').forEach(function (b) {
+      var active = b.dataset.grafikTab === activeTab;
+      b.classList.toggle('is-active', active);
+      b.setAttribute('aria-selected', active ? 'true' : 'false');
+    });
+    var catatan = document.getElementById('grafik-catatan');
+    if (catatan && TAB_NOTE[activeTab]) catatan.textContent = TAB_NOTE[activeTab];
+    hover = null;
+    var tip = document.getElementById('grafik-tip');
+    if (tip) tip.hidden = true;
+    renderLegend();
+    draw();
+  }
+
   if (tabsWrap) {
     tabsWrap.addEventListener('click', function (e) {
       var btn = e.target.closest('[data-grafik-tab]');
       if (!btn) return;
-      var next = btn.dataset.grafikTab;
-      if (!next || next === activeTab || !seriesByTab[next]) return;
-      activeTab = next;
-      tabsWrap.querySelectorAll('[data-grafik-tab]').forEach(function (b) {
-        var active = b.dataset.grafikTab === activeTab;
-        b.classList.toggle('is-active', active);
-        b.setAttribute('aria-selected', active ? 'true' : 'false');
-      });
-      var catatan = document.getElementById('grafik-catatan');
-      if (catatan && TAB_NOTE[activeTab]) catatan.textContent = TAB_NOTE[activeTab];
-      hover = null;
-      var tip = document.getElementById('grafik-tip');
-      if (tip) tip.hidden = true;
-      renderLegend();
-      draw();
+      aktifkanTabGrafik(btn.dataset.grafikTab);
+    });
+    tabsWrap.addEventListener('keydown', function (e) {
+      var keys = ['ArrowLeft', 'ArrowRight', 'Home', 'End'];
+      if (keys.indexOf(e.key) === -1) return;
+      var btns = Array.prototype.slice.call(tabsWrap.querySelectorAll('[data-grafik-tab]'));
+      if (!btns.length) return;
+      var idx = btns.indexOf(document.activeElement);
+      if (idx === -1) idx = btns.findIndex(function (b) { return b.dataset.grafikTab === activeTab; });
+      if (idx === -1) idx = 0;
+      e.preventDefault();
+      var nextIdx = idx;
+      if (e.key === 'ArrowRight') nextIdx = (idx + 1) % btns.length;
+      else if (e.key === 'ArrowLeft') nextIdx = (idx - 1 + btns.length) % btns.length;
+      else if (e.key === 'Home') nextIdx = 0;
+      else if (e.key === 'End') nextIdx = btns.length - 1;
+      aktifkanTabGrafik(btns[nextIdx].dataset.grafikTab);
+      btns[nextIdx].focus();
     });
   }
 
@@ -893,21 +913,41 @@
     return geom.t0 + ratio * (geom.t1 - geom.t0);
   }
 
-  svg.addEventListener('wheel', function (e) {
+  function zoomSekitarTengah(faktor, focusTime) {
     if (!geom) return;
-    e.preventDefault();
-    var focus = xToTime(e.clientX);
-    var faktor = e.deltaY > 0 ? 1.18 : 1 / 1.18;
-    var span = (view.t1 - view.t0) * faktor;
+    var curSpan = view.t1 - view.t0;
     var fullSpan = full.t1 - full.t0;
-    if (span >= fullSpan) { view.t0 = full.t0; view.t1 = full.t1; draw(); return; }
-    if (span < 6 * 3600000) span = 6 * 3600000;
-    var rasio = (focus - view.t0) / (view.t1 - view.t0);
+    if (fullSpan <= 0) return;
+    var focus = typeof focusTime === 'number' ? focusTime : (view.t0 + curSpan / 2);
+    var span = curSpan * faktor;
+    if (span >= fullSpan) {
+      view.t0 = full.t0;
+      view.t1 = full.t1;
+      draw();
+      return;
+    }
+    var minSpan = Math.min(fullSpan, 6 * 3600000);
+    if (span < minSpan) span = minSpan;
+    var rasio = curSpan > 0 ? (focus - view.t0) / curSpan : 0.5;
     view.t0 = focus - rasio * span;
     view.t1 = view.t0 + span;
     if (view.t0 < full.t0) { view.t0 = full.t0; view.t1 = Math.min(full.t1, view.t0 + span); }
     if (view.t1 > full.t1) { view.t1 = full.t1; view.t0 = Math.max(full.t0, view.t1 - span); }
     draw();
+  }
+
+  function batalDrag() {
+    if (!drag) return;
+    drag = null;
+    clearLayer(dragLayer);
+  }
+
+  svg.addEventListener('wheel', function (e) {
+    if (!geom || !(e.ctrlKey || e.altKey)) return;
+    e.preventDefault();
+    var focus = xToTime(e.clientX);
+    var faktor = e.deltaY > 0 ? 1.18 : 1 / 1.18;
+    zoomSekitarTengah(faktor, focus);
   }, { passive: false });
 
   svg.addEventListener('mousedown', function (e) {
@@ -951,16 +991,71 @@
     draw();
   });
 
+  window.addEventListener('blur', batalDrag);
+  window.addEventListener('pointercancel', batalDrag);
+  document.addEventListener('keydown', function (e) {
+    if (e.key === 'Escape') batalDrag();
+  });
+
   svg.addEventListener('dblclick', function () {
     view.t0 = full.t0; view.t1 = full.t1; draw();
   });
 
   bindLegendCheckboxes();
 
+  var btnZoomIn = document.getElementById('grafik-zoom-in');
+  if (btnZoomIn) btnZoomIn.addEventListener('click', function () {
+    zoomSekitarTengah(1 / 1.6);
+  });
+  var btnZoomOut = document.getElementById('grafik-zoom-out');
+  if (btnZoomOut) btnZoomOut.addEventListener('click', function () {
+    zoomSekitarTengah(1.6);
+  });
+
   var reset = document.getElementById('grafik-reset');
   if (reset) reset.addEventListener('click', function () {
     view.t0 = full.t0; view.t1 = full.t1; draw();
   });
+
+  var btnSalinImei = document.getElementById('btn-salin-imei');
+  if (btnSalinImei) {
+    btnSalinImei.addEventListener('click', function () {
+      var imei = btnSalinImei.dataset.imei || '';
+      if (!imei) return;
+      function selesai(ok) {
+        if (window.TMATGambar && window.TMATGambar.tampilToast) {
+          window.TMATGambar.tampilToast(ok ? 'IMEI disalin.' : 'Gagal menyalin IMEI.');
+        }
+      }
+      if (window.isSecureContext && navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(imei).then(function () { selesai(true); }).catch(function () {
+          try {
+            var ta = document.createElement('textarea');
+            ta.value = imei;
+            ta.style.position = 'fixed';
+            ta.style.left = '-9999px';
+            document.body.appendChild(ta);
+            ta.select();
+            var ok = document.execCommand('copy');
+            ta.remove();
+            selesai(ok);
+          } catch (e) { selesai(false); }
+        });
+      } else {
+        try {
+          var ta2 = document.createElement('textarea');
+          ta2.value = imei;
+          ta2.style.position = 'fixed';
+          ta2.style.left = '-9999px';
+          document.body.appendChild(ta2);
+          ta2.select();
+          var ok2 = document.execCommand('copy');
+          ta2.remove();
+          selesai(ok2);
+        } catch (e) { selesai(false); }
+      }
+    });
+  }
 
   var tunda = null;
   window.addEventListener('resize', function () {

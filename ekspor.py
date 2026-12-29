@@ -5,6 +5,7 @@ from __future__ import annotations
 import sqlite3
 from datetime import datetime, timedelta, timezone
 from io import BytesIO
+from typing import Any
 
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font
@@ -45,6 +46,18 @@ def _wib(iso: str) -> datetime:
     return dt.astimezone(WIB).replace(tzinfo=None)
 
 
+_AWALAN_RUMUS = ("=", "+", "-", "@", "\t", "\r")
+
+
+def _aman_excel(v: Any) -> Any:
+    """Cegah spreadsheet formula injection pada nilai string."""
+    if not isinstance(v, str) or not v or v in ("-", "–"):
+        return v
+    if v.lstrip(" ").startswith(_AWALAN_RUMUS):
+        return "'" + v
+    return v
+
+
 def _tulis(ws, kolom: list[tuple[str, int]], baris: list[tuple]) -> None:
     for i, (judul, lebar) in enumerate(kolom, 1):
         sel = ws.cell(row=1, column=i, value=judul)
@@ -54,7 +67,7 @@ def _tulis(ws, kolom: list[tuple[str, int]], baris: list[tuple]) -> None:
     ws.freeze_panes = "A2"
     for r, nilai in enumerate(baris, 2):
         for c, v in enumerate(nilai, 1):
-            sel = ws.cell(row=r, column=c, value=v)
+            sel = ws.cell(row=r, column=c, value=_aman_excel(v))
             if isinstance(v, datetime):
                 sel.number_format = "dd/mm/yyyy hh:mm"
             elif isinstance(v, float):
@@ -84,7 +97,7 @@ def _tulis_sheet(
     ws.freeze_panes = "A2"
     for r, nilai in enumerate(baris, 2):
         for c, v in enumerate(nilai, 1):
-            sel = ws.cell(row=r, column=c, value=v)
+            sel = ws.cell(row=r, column=c, value=_aman_excel(v))
             fmt = kolom[c - 1][2]
             if isinstance(v, datetime):
                 sel.number_format = "dd/mm/yyyy hh:mm"
@@ -95,7 +108,7 @@ def _tulis_sheet(
     if baris_total is not None:
         r_tot = len(baris) + 2
         for c, v in enumerate(baris_total, 1):
-            sel = ws.cell(row=r_tot, column=c, value=v)
+            sel = ws.cell(row=r_tot, column=c, value=_aman_excel(v))
             sel.font = Font(bold=True)
             fmt = kolom[c - 1][2]
             if isinstance(v, datetime):

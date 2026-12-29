@@ -375,6 +375,11 @@ def status_sinyal(
     return "Baik", "s-aktif"
 
 
+_SYARAT_MASALAH_VALID = frozenset(
+    {"batt_soc > ?", "batt_soc <= ?", "rtt_ms <= ?", "rtt_ms > ?"}
+)
+
+
 def sejak_masalah(
     conn: sqlite3.Connection,
     imei: str,
@@ -384,6 +389,11 @@ def sejak_masalah(
     params_masalah: Sequence[Any] = (),
 ) -> str | None:
     """Jam pertama masalah beruntun yang sedang terjadi sekarang."""
+    if (
+        syarat_ok not in _SYARAT_MASALAH_VALID
+        or syarat_masalah not in _SYARAT_MASALAH_VALID
+    ):
+        raise ValueError("Klausa syarat masalah tidak diizinkan.")
     ok = conn.execute(
         f"SELECT MAX(hour_iso) AS h FROM reading WHERE imei = ? AND {syarat_ok}",
         (imei, *params_ok),
@@ -953,18 +963,23 @@ def _bersihkan_cuplikan_wa(teks: str, maks: int = 40) -> str:
     return bersih
 
 
+def validasi_url_http(mentah: str, bawaan: str = "") -> str:
+    """Validasi URL http/https tanpa spasi atau karakter kontrol; kembalikan bawaan bila tidak valid."""
+    teks = str(mentah or "").strip()
+    if not teks or any(ch.isspace() or ord(ch) < 32 for ch in teks):
+        return bawaan
+    if not teks.startswith(("http://", "https://")):
+        return bawaan
+    bagian = urlsplit(teks)
+    if bagian.scheme not in ("http", "https") or not bagian.hostname:
+        return bawaan
+    return urlunsplit((bagian.scheme, bagian.netloc, bagian.path.rstrip("/"), "", ""))
+
+
 def _public_base_url(env: Mapping[str, str] | None = None) -> str:
     """Baca PUBLIC_BASE_URL (opsional) untuk tautan detail stasiun di WhatsApp."""
     sumber = env if env is not None else os.environ
-    mentah = str(sumber.get("PUBLIC_BASE_URL", "") or "").strip()
-    if not mentah or any(ch.isspace() or ord(ch) < 32 for ch in mentah):
-        return ""
-    if not mentah.startswith(("http://", "https://")):
-        return ""
-    bagian = urlsplit(mentah)
-    if not bagian.hostname:
-        return ""
-    return urlunsplit((bagian.scheme, bagian.netloc, bagian.path.rstrip("/"), "", ""))
+    return validasi_url_http(str(sumber.get("PUBLIC_BASE_URL", "") or ""), "")
 
 
 def _jendela_24jam_iso(sekarang: datetime) -> tuple[str, str]:

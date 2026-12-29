@@ -28,8 +28,18 @@
     sort: params.get('sort') || 'prioritas',
     showDiurnal: false,
     loading: false,
-    loadingDetail: false
+    loadingDetail: false,
+    rangeAbortCtrl: null,
+    detailAbortCtrl: null
   };
+
+  function scrollBehavior() {
+    try {
+      return (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) ? 'auto' : 'smooth';
+    } catch (e) {
+      return 'smooth';
+    }
+  }
 
   var NS = 'http://www.w3.org/2000/svg';
   var fmt1 = new Intl.NumberFormat('id-ID', { minimumFractionDigits: 1, maximumFractionDigits: 1 });
@@ -97,6 +107,10 @@
   var elResp = document.getElementById('ana-resp');
   var elSort = document.getElementById('ana-sort');
   var elBtnReset = document.getElementById('ana-btn-reset');
+  var elActiveFilters = document.getElementById('ana-active-filters');
+  var elBtnFilterMore = document.getElementById('ana-btn-filter-more');
+  var elFilterAdvanced = document.getElementById('filter-advanced-ana');
+  var elFilterMoreCnt = document.getElementById('ana-filter-more-cnt');
   var elCntAlat = document.getElementById('cnt-ana-alat');
   var elTbodyRingkasan = document.getElementById('tbody-ana-ringkasan');
   var elBtnSalinRingkasan = document.getElementById('btn-salin-ana-ringkasan');
@@ -355,8 +369,58 @@
       elBtnReset.disabled = !hasF;
       elBtnReset.setAttribute('aria-disabled', hasF ? 'false' : 'true');
     }
+    renderActiveFilters(rows.length, (((state.data && state.data.ringkasan_alat) || []).length));
     renderPresetButtons();
     syncLinksAndUrl();
+  }
+
+  function resetFilters() {
+    state.q = '';
+    state.area = '';
+    state.pt = '';
+    state.health = '';
+    state.resp = '';
+    state.sort = 'prioritas';
+    rebuildPtOptions();
+    renderRingkasan();
+  }
+
+  function renderActiveFilters(visibleLen, totalLen) {
+    var advCount = 0;
+    if (state.health) advCount += 1;
+    if (state.resp) advCount += 1;
+    if (state.sort && state.sort !== 'prioritas') advCount += 1;
+    if (elFilterMoreCnt) {
+      elFilterMoreCnt.textContent = String(advCount);
+      elFilterMoreCnt.hidden = advCount === 0;
+    }
+    if (!elActiveFilters) return;
+    var pills = [];
+    if (state.q.trim()) pills.push({ key: 'q', label: 'Cari: ' + state.q.trim() });
+    if (state.area) pills.push({ key: 'area', label: 'Area: ' + state.area });
+    if (state.pt) pills.push({ key: 'pt', label: 'PT: ' + state.pt });
+    if (state.health) pills.push({ key: 'health', label: 'Kesehatan: ' + state.health });
+    if (state.resp) pills.push({ key: 'resp', label: 'Respons: ' + state.resp });
+    if (state.sort && state.sort !== 'prioritas') {
+      var opt = elSort && elSort.options ? elSort.options[elSort.selectedIndex] : null;
+      pills.push({ key: 'sort', label: 'Urut: ' + (opt ? opt.text : state.sort) });
+    }
+    if (!pills.length) {
+      elActiveFilters.hidden = true;
+      elActiveFilters.innerHTML = '';
+      return;
+    }
+    var html = ['<span class="filter-count">Menampilkan ' + visibleLen + ' dari ' + totalLen + ' alat</span>'];
+    pills.forEach(function (p) {
+      html.push(
+        '<span class="filter-pill">' + esc(p.label) +
+        '<button type="button" class="filter-pill-x" data-ana-clear="' + esc(p.key) + '" aria-label="Hapus filter ' + esc(p.label) + '">×</button>' +
+        '</span>'
+      );
+    });
+    html.push('<button type="button" class="btn btn-sm btn-ghost" data-ana-clear="all">Hapus semua</button>');
+    elActiveFilters.innerHTML = html.join('');
+    elActiveFilters.hidden = false;
   }
 
   function renderSensorCards(rk) {
@@ -875,7 +939,7 @@
       lines.push('Curah hujan: ' + (typeof best[2] === 'number' ? (num1(best[2]) + ' mm') : '-'));
       var oList = geom.outMap[best[0]];
       if (oList && oList.length) {
-        lines.push('<span style="color:var(--danger)">Outlier disaring: ' + esc(oList.map(function (o) { return o.label; }).join(', ')) + '</span>');
+        lines.push('<span class="tip-danger">Outlier disaring: ' + esc(oList.map(function (o) { return o.label; }).join(', ')) + '</span>');
       }
       elTip.innerHTML = lines.join('<br>');
       elTip.hidden = false;
@@ -899,8 +963,20 @@
     }, { passive: true });
   }
 
+  function setBusyNode(el, busy) {
+    if (!el) return;
+    el.classList.toggle('is-busy', busy);
+    if (busy) el.setAttribute('aria-busy', 'true');
+    else el.removeAttribute('aria-busy');
+  }
+
   function muatRentang(hari, dari, sampai) {
-    if (state.loading) return;
+    if (state.rangeAbortCtrl) {
+      try { state.rangeAbortCtrl.abort(); } catch (e) { /* abaikan */ }
+      state.rangeAbortCtrl = null;
+    }
+    var ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+    state.rangeAbortCtrl = ctrl;
     state.loading = true;
     state.hari = hari;
     state.dari = dari || '';
@@ -912,27 +988,44 @@
       imei: state.imeiAktif
     });
     if (elSubtitle) elSubtitle.textContent = 'Memuat data analisis...';
-    fetch('/api/analisis.json' + apiQs, { headers: { Accept: 'application/json' } })
+    setBusyNode(elTbodyRingkasan ? elTbodyRingkasan.closest('.tabel-laporan-wrap') : null, true);
+    setBusyNode(document.getElementById('seksi-ana-detail'), true);
+    var opts = { headers: { Accept: 'application/json' } };
+    if (ctrl) opts.signal = ctrl.signal;
+    fetch('/api/analisis.json' + apiQs, opts)
       .then(function (r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
       .then(function (json) {
+        if (state.rangeAbortCtrl === ctrl) state.rangeAbortCtrl = null;
         state.data = json;
         state.imeiAktif = json.imei_aktif || '';
         state.detail = json.detail_aktif || null;
         state.loading = false;
+        setBusyNode(elTbodyRingkasan ? elTbodyRingkasan.closest('.tabel-laporan-wrap') : null, false);
+        setBusyNode(document.getElementById('seksi-ana-detail'), false);
         rebuildPtOptions();
         rebuildDeviceSelect();
         renderRingkasan();
         renderDetail();
       })
-      .catch(function () {
+      .catch(function (err) {
+        if (err && err.name === 'AbortError') return;
+        if (state.rangeAbortCtrl === ctrl) state.rangeAbortCtrl = null;
         state.loading = false;
+        setBusyNode(elTbodyRingkasan ? elTbodyRingkasan.closest('.tabel-laporan-wrap') : null, false);
+        setBusyNode(document.getElementById('seksi-ana-detail'), false);
         renderRingkasan();
         if (window.TMATGambar) window.TMATGambar.tampilToast('Gagal memuat rentang analisis. Coba lagi.');
       });
   }
 
   function muatDetail(imei) {
-    if (!imei || state.loadingDetail) return;
+    if (!imei) return;
+    if (state.detailAbortCtrl) {
+      try { state.detailAbortCtrl.abort(); } catch (e) { /* abaikan */ }
+      state.detailAbortCtrl = null;
+    }
+    var ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+    state.detailAbortCtrl = ctrl;
     state.loadingDetail = true;
     state.imeiAktif = imei;
     var apiQs = qs({
@@ -940,18 +1033,26 @@
       dari: state.dari,
       sampai: state.sampai
     });
-    fetch('/api/analisis/' + encodeURIComponent(imei) + '.json' + apiQs, { headers: { Accept: 'application/json' } })
+    var sec = document.getElementById('seksi-ana-detail');
+    setBusyNode(sec, true);
+    var opts = { headers: { Accept: 'application/json' } };
+    if (ctrl) opts.signal = ctrl.signal;
+    fetch('/api/analisis/' + encodeURIComponent(imei) + '.json' + apiQs, opts)
       .then(function (r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
       .then(function (json) {
+        if (state.detailAbortCtrl === ctrl) state.detailAbortCtrl = null;
         state.detail = json;
         state.loadingDetail = false;
+        setBusyNode(sec, false);
         renderRingkasan();
         renderDetail();
-        var sec = document.getElementById('seksi-ana-detail');
-        if (sec && sec.scrollIntoView) sec.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        if (sec && sec.scrollIntoView) sec.scrollIntoView({ behavior: scrollBehavior(), block: 'start' });
       })
-      .catch(function () {
+      .catch(function (err) {
+        if (err && err.name === 'AbortError') return;
+        if (state.detailAbortCtrl === ctrl) state.detailAbortCtrl = null;
         state.loadingDetail = false;
+        setBusyNode(sec, false);
         if (window.TMATGambar) window.TMATGambar.tampilToast('Gagal memuat detail alat.');
       });
   }
@@ -992,16 +1093,40 @@
       drawChart(elSvg, false);
     });
   }
-  if (elSearch) elSearch.addEventListener('input', function () { state.q = elSearch.value; renderRingkasan(); });
+  if (elSearch) {
+    var anaSearchTimer = null;
+    elSearch.addEventListener('input', function () {
+      state.q = elSearch.value;
+      clearTimeout(anaSearchTimer);
+      anaSearchTimer = setTimeout(renderRingkasan, 80);
+    });
+  }
   if (elArea) elArea.addEventListener('change', function () { state.area = elArea.value; rebuildPtOptions(); renderRingkasan(); });
   if (elPt) elPt.addEventListener('change', function () { state.pt = elPt.value; renderRingkasan(); });
   if (elHealth) elHealth.addEventListener('change', function () { state.health = elHealth.value; renderRingkasan(); });
   if (elResp) elResp.addEventListener('change', function () { state.resp = elResp.value; renderRingkasan(); });
   if (elSort) elSort.addEventListener('change', function () { state.sort = elSort.value; renderRingkasan(); });
   if (elBtnReset) {
-    elBtnReset.addEventListener('click', function () {
-      state.q = ''; state.area = ''; state.pt = ''; state.health = ''; state.resp = ''; state.sort = 'prioritas';
-      rebuildPtOptions();
+    elBtnReset.addEventListener('click', resetFilters);
+  }
+  if (elBtnFilterMore && elFilterAdvanced) {
+    elBtnFilterMore.addEventListener('click', function () {
+      var isOpen = elFilterAdvanced.classList.toggle('is-open');
+      elBtnFilterMore.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
+    });
+  }
+  if (elActiveFilters) {
+    elActiveFilters.addEventListener('click', function (e) {
+      var btn = e.target.closest('[data-ana-clear]');
+      if (!btn) return;
+      var k = btn.dataset.anaClear;
+      if (k === 'all') { resetFilters(); return; }
+      if (k === 'q') state.q = '';
+      else if (k === 'area') { state.area = ''; rebuildPtOptions(); }
+      else if (k === 'pt') state.pt = '';
+      else if (k === 'health') state.health = '';
+      else if (k === 'resp') state.resp = '';
+      else if (k === 'sort') state.sort = 'prioritas';
       renderRingkasan();
     });
   }
@@ -1224,8 +1349,12 @@
   document.addEventListener('tmat:theme-change', function () {
     drawChart(elSvg, false);
   });
+  var anaResizeTimer = null;
   window.addEventListener('resize', function () {
-    drawChart(elSvg, false);
+    clearTimeout(anaResizeTimer);
+    anaResizeTimer = setTimeout(function () {
+      drawChart(elSvg, false);
+    }, 150);
   });
 
   rebuildPtOptions();

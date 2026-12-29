@@ -140,12 +140,27 @@ Catatan: `Perlu dicek` di web, ringkasan bot, dan pesan WhatsApp hanya memuat ga
 - Sidebar dapat dilipat (desktop) atau menjadi laci geser (HP), lengkap dengan tombol ganti tema terang/gelap.
 - Command Palette global (`Ctrl+K` / `Cmd+K` / `/`) untuk lompat ke stasiun, PT, atau aksi.
 - Kartu distribusi bertumpuk yang bisa diklik sebagai filter cepat.
-- Pencarian, filter multi-kriteria, dan pengurutan instan tersinkron ke URL serta ekspor Excel.
-- Tooltip adaptif di setiap sel jam matriks 24 jam.
+- Pencarian, filter multi-kriteria, chip filter aktif dengan tombol `Hapus semua`, dan pengurutan instan tersinkron ke URL serta ekspor Excel. Di layar HP, filter tambahan terlipat di balik tombol `Filter lanjutan`.
+- Skip link navigasi, banner status luring, dan kerangka muat pada laci detail stasiun.
+- Tooltip adaptif di setiap sel jam matriks 24 jam (dapat disematkan dengan klik/Enter/Space untuk membuka laci ringkasan alat).
 - Laci detail cepat 3 hari dengan grafik mini SVG.
 - Modal pratinjau dan salin WhatsApp dengan tab `Gabungan`, `Tidak kirim data`, `Baterai lemah`, serta pilihan PT yang menampilkan jumlah alat perlu dicek.
-- Penyegaran JSON langsung dan sakelar muat ulang otomatis 5 menit (mati secara default).
-- Grafik stasiun 3 tab (`TMAT & hujan`, `Baterai`, `Jaringan`) dengan zoom dan ekspor PNG 2x sesuai tema.
+- Penyegaran JSON langsung dan sakelar muat ulang otomatis 5 menit (mati secara default, otomatis jeda saat tab tidak aktif).
+- Grafik stasiun 3 tab (`TMAT & hujan`, `Baterai`, `Jaringan`) dengan zoom via seret, tombol `+/−`, atau `Ctrl+gulir`, tombol salin IMEI, dan ekspor PNG 2x sesuai tema.
+
+## Keamanan & Batas Server Web
+
+`serve.py` menambahkan header keamanan HTTP (`X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, `Permissions-Policy`, COOP, CORP), Content Security Policy berbasis hash SHA-256 tanpa `'unsafe-inline'` pada `script-src`, batas koneksi konkuren, batas laju per IP, batas rentang tanggal kustom 90 hari, sanitasi log CRLF, serta netralisasi rumus Excel pada ekspor `.xlsx`.
+
+Variabel lingkungan opsional (dapat diatur di `.env`):
+
+| Variabel | Bawaan | Keterangan |
+|---|---|---|
+| `WEB_MAX_CONCURRENT` | `32` | Batas permintaan paralel sebelum server membalas `503`. |
+| `WEB_RATE_LIMIT_RPM` | `120` | Batas permintaan halaman/API umum per menit per IP. |
+| `WEB_HEAVY_RATE_LIMIT_RPM` | `25` | Batas permintaan berat (`/unduh/*`, `/api/analisis*`) per menit per IP. |
+| `TRUST_PROXY` | `0` | Isi `1` hanya jika berjalan di belakang reverse proxy tepercaya (`X-Forwarded-For` / `X-Forwarded-Proto`). |
+| `WEB_HSTS` | `0` | Isi `1` untuk selalu mengirim header `Strict-Transport-Security`. |
 
 ## Tes
 

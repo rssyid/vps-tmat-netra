@@ -52,6 +52,9 @@ def _parse_tgl_wib(teks: str) -> Any | None:
         return None
 
 
+MAX_RANGE_DAYS = 90
+
+
 def rentang_efektif(
     conn: sqlite3.Connection | None,
     dari: str = "",
@@ -65,7 +68,7 @@ def rentang_efektif(
     """
     _ = conn  # parameter disediakan agar tanda tangan konsisten dan siap bila butuh kalibrasi DB
     sekarang = sekarang or datetime.now(timezone.utc)
-    hari = max(1, min(90, int(hari or 7)))
+    hari = max(1, min(MAX_RANGE_DAYS, int(hari or 7)))
     hari_ini = sekarang.astimezone(WIB).date()
     jam_penuh_sekarang = sekarang.astimezone(timezone.utc).replace(
         minute=0, second=0, microsecond=0
@@ -89,6 +92,8 @@ def rentang_efektif(
         s_tgl = hari_ini
     if d_tgl > s_tgl:
         d_tgl, s_tgl = s_tgl, d_tgl
+    if (s_tgl - d_tgl).days >= MAX_RANGE_DAYS:
+        d_tgl = s_tgl - timedelta(days=MAX_RANGE_DAYS - 1)
 
     awal_utc = datetime(d_tgl.year, d_tgl.month, d_tgl.day, tzinfo=WIB).astimezone(
         timezone.utc
