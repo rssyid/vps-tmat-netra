@@ -576,6 +576,44 @@ def _nama_pt(pt: str) -> str:
     return f"PT {bersih}"
 
 
+def _waktu_kejadian_ts(
+    masalah: Sequence[tuple[str, str, str, str, str]],
+) -> float | None:
+    """Ambil stempel waktu UTC paling awal (detik) dari daftar masalah satu alat."""
+    awal: float | None = None
+    for teks, _kelas, _waktu, _sejak, sejak_iso in masalah:
+        if not sejak_iso or teks == "Tidak ada data":
+            continue
+        try:
+            ts = parse_hour(sejak_iso).timestamp()
+        except ValueError:
+            continue
+        if awal is None or ts < awal:
+            awal = ts
+    return awal
+
+
+def _kunci_urut_tidak_kirim(item: dict[str, Any]) -> tuple[int, float, str, str]:
+    s = item["s"]
+    ts = _waktu_kejadian_ts(item["masalah"])
+    nama_pt = str(s["pt"] or "").lower()
+    nama = str(s["name"] or "").lower()
+    if ts is None:
+        return (0, 0.0, nama_pt, nama)
+    return (1, ts, nama_pt, nama)
+
+
+def _kunci_urut_baterai(item: dict[str, Any]) -> tuple[int, float, float, str, str]:
+    s = item["s"]
+    ts = _waktu_kejadian_ts(item["masalah"])
+    soc = float(s["batt_soc"]) if s["batt_soc"] is not None else float("inf")
+    nama_pt = str(s["pt"] or "").lower()
+    nama = str(s["name"] or "").lower()
+    if ts is None:
+        return (1, float("inf"), soc, nama_pt, nama)
+    return (0, ts, soc, nama_pt, nama)
+
+
 def teks_whatsapp(
     daftar: list[dict[str, Any]],
     total: int,
@@ -607,6 +645,9 @@ def teks_whatsapp(
             kelompok_tidak_kirim.append({"s": d["s"], "masalah": m_tidak})
         if m_bat:
             kelompok_baterai.append({"s": d["s"], "masalah": m_bat})
+
+    kelompok_tidak_kirim.sort(key=_kunci_urut_tidak_kirim)
+    kelompok_baterai.sort(key=_kunci_urut_baterai)
 
     nama_pt = _nama_pt(pt)
     tempat = f" di {nama_pt}" if nama_pt else ""

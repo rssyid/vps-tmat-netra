@@ -501,6 +501,125 @@ class PemisahanPerluDicekTest(unittest.TestCase):
         teks_pt = teks_whatsapp(perlu, 1, "Kalbar", "AAJ", self.sekarang, "semua")
         self.assertIn("Filter: Area Kalbar, PT AAJ", teks_pt)
 
+    def test_urutan_wa_kejadian_paling_lama_tiap_bagian(self):
+        conn = _buat_db()
+        try:
+            sekarang = parse_hour("2026-12-26T10:00:00Z")
+
+            # Sengaja beri nama terbalik secara alfabet agar urutan hanya ditentukan oleh waktu kejadian
+            # 1. Belum ada data di arsip (harus paling atas di Tidak kirim data)
+            _tambah_stasiun(conn, "101", "Z_KOSONG", "Riau", "THIP")
+            _tambah_stasiun(conn, "102", "A_KOSONG", "Riau", "THIP")
+
+            # 2. Tidak kirim 5 hari (paling lama berstempel waktu)
+            _tambah_stasiun(conn, "103", "Y_MATI_5H", "Riau", "THIP")
+            _tambah_bacaan(conn, "103", "2026-12-21T08:00:00Z", -25.0, batt_soc=85.0)
+
+            # 3. Tidak kirim 2 hari
+            _tambah_stasiun(conn, "104", "B_MATI_2H", "Riau", "THIP")
+            _tambah_bacaan(conn, "104", "2026-12-24T08:00:00Z", -25.0, batt_soc=85.0)
+
+            # 4. Terlambat 8 jam
+            _tambah_stasiun(conn, "105", "X_TELAT_8J", "Riau", "THIP")
+            _tambah_bacaan(conn, "105", "2026-12-26T02:00:00Z", -25.0, batt_soc=85.0)
+
+            # 5. Ganda: baru terlambat 4 jam (paling bawah di Tidak kirim), tapi baterai lemah sejak 3 hari lalu (paling atas di Baterai lemah)
+            _tambah_stasiun(conn, "106", "A_GANDA_TELAT4J_BAT3H", "Riau", "THIP")
+            _tambah_bacaan(conn, "106", "2026-12-23T06:00:00Z", -25.0, batt_soc=25.0)
+            _tambah_bacaan(conn, "106", "2026-12-26T06:00:00Z", -25.0, batt_soc=22.0)
+
+            # 6. Baterai lemah sejak 6 jam lalu, SOC 28% vs 15% di jam onset sama (15% harus lebih dulu)
+            _tambah_stasiun(conn, "107", "A_BAT_6J_28", "Riau", "THIP")
+            _tambah_bacaan(conn, "107", "2026-12-26T03:00:00Z", -25.0, batt_soc=40.0)
+            _tambah_bacaan(conn, "107", "2026-12-26T04:00:00Z", -25.0, batt_soc=29.0)
+            _tambah_bacaan(conn, "107", "2026-12-26T09:00:00Z", -25.0, batt_soc=28.0)
+
+            _tambah_stasiun(conn, "108", "Z_BAT_6J_15", "Riau", "THIP")
+            _tambah_bacaan(conn, "108", "2026-12-26T03:00:00Z", -25.0, batt_soc=40.0)
+            _tambah_bacaan(conn, "108", "2026-12-26T04:00:00Z", -25.0, batt_soc=20.0)
+            _tambah_bacaan(conn, "108", "2026-12-26T09:00:00Z", -25.0, batt_soc=15.0)
+
+            # 7. Baterai lemah terbaru (1 jam lalu)
+            _tambah_stasiun(conn, "109", "A_BAT_1J", "Riau", "THIP")
+            _tambah_bacaan(conn, "109", "2026-12-26T08:00:00Z", -25.0, batt_soc=50.0)
+            _tambah_bacaan(conn, "109", "2026-12-26T09:00:00Z", -25.0, batt_soc=10.0)
+
+            stasiun = muat_stasiun(conn)
+            perlu = daftar_perlu_dicek(conn, stasiun, sekarang)
+            semua = teks_whatsapp(perlu, len(stasiun), "", "THIP", sekarang, "semua")
+            bagian_tidak, bagian_bat = semua.split("🔋 *Baterai lemah")
+
+            urutan_tidak = [
+                "1. *A_KOSONG*",
+                "2. *Z_KOSONG*",
+                "3. *Y_MATI_5H*",
+                "4. *B_MATI_2H*",
+                "5. *X_TELAT_8J*",
+                "6. *A_GANDA_TELAT4J_BAT3H*",
+            ]
+            pos_tidak = [bagian_tidak.index(item) for item in urutan_tidak]
+            self.assertEqual(pos_tidak, sorted(pos_tidak))
+
+            urutan_bat = [
+                "1. *A_GANDA_TELAT4J_BAT3H*",
+                "2. *Z_BAT_6J_15*",
+                "3. *A_BAT_6J_28*",
+                "4. *A_BAT_1J*",
+            ]
+            pos_bat = [bagian_bat.index(item) for item in urutan_bat]
+            self.assertEqual(pos_bat, sorted(pos_bat))
+
+            # Konsisten di kategori terpisah dan daftar_paket_wa
+            paket = daftar_paket_wa(stasiun, perlu, sekarang, "", "THIP")
+            for item in urutan_tidak:
+                self.assertIn(item, paket["tidak_upload"])
+            self.assertEqual(
+                [paket["tidak_upload"].index(item) for item in urutan_tidak],
+                sorted(paket["tidak_upload"].index(item) for item in urutan_tidak),
+            )
+            for item in urutan_bat:
+                self.assertIn(item, paket["baterai"])
+            self.assertEqual(
+                [paket["baterai"].index(item) for item in urutan_bat],
+                sorted(paket["baterai"].index(item) for item in urutan_bat),
+            )
+
+            # Data sintetis baterai tanpa sejak_iso diletakkan di akhir bagian baterai
+            tanpa_ts = [
+                {
+                    "s": {
+                        "name": "AAA_TANPA_TS",
+                        "pt": "THIP",
+                        "region": "Riau",
+                        "uplink_mode": "gsm",
+                        "batt_soc": 5.0,
+                    },
+                    "masalah": [("Baterai lemah 5%", "s-tidak", "", "", "")],
+                },
+                {
+                    "s": {
+                        "name": "ZZZ_ADA_TS",
+                        "pt": "THIP",
+                        "region": "Riau",
+                        "uplink_mode": "gsm",
+                        "batt_soc": 28.0,
+                    },
+                    "masalah": [
+                        (
+                            "Baterai lemah 28%",
+                            "s-tidak",
+                            "",
+                            "",
+                            "2026-12-26T09:00:00Z",
+                        )
+                    ],
+                },
+            ]
+            wa_bat = teks_whatsapp(tanpa_ts, 2, "", "THIP", sekarang, "baterai")
+            self.assertLess(wa_bat.index("1. *ZZZ_ADA_TS*"), wa_bat.index("2. *AAA_TANPA_TS*"))
+        finally:
+            conn.close()
+
     def test_teks_info(self):
         self.conn.execute(
             "INSERT INTO run (run_at, window_from, window_to, status, reading_count) "
@@ -1091,6 +1210,17 @@ class CliDanContohDbTest(unittest.TestCase):
             for isi in (paket["semua"], paket["tidak_upload"], paket["baterai"]):
                 self.assertNotIn("Baterai waspada", isi)
                 self.assertNotIn("Sinyal lemah", isi)
+
+            # Urutan pada contoh/tmat.db: Belum ada data di arsip dulu, lalu Terlambat;
+            # di bagian baterai, THIP TAY - 28 (6 jam) sebelum THIP MER - 71-03 (1 jam).
+            self.assertLess(
+                paket["tidak_upload"].index("THIP EBO - 75-11"),
+                paket["tidak_upload"].index("THIP BEL - 49-33"),
+            )
+            self.assertLess(
+                paket["baterai"].index("THIP TAY - 28"),
+                paket["baterai"].index("THIP MER - 71-03"),
+            )
 
             for p in paket["per_pt"]:
                 self.assertIn("jumlah_perlu", p)

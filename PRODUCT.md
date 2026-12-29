@@ -43,7 +43,7 @@ Dasbor operasional terstruktur bergaya CargoRix (mode terang default + mode gela
   - Status pemeriksaan dicatat di tabel SQLite `backfill_state` dengan jeda ulang 3 jam dan batas 3 kali kosong untuk lubang data internal.
   - Opsi `--backfill-force` memaksa pemeriksaan termasuk alat tidak aktif dan mengabaikan jeda ulang; `--backfill-chunk-stations` mengatur jumlah query per batch.
 - Pengiriman WhatsApp 1 bubble per PT dan menu bot (`aturan.py`, `wa_harian.py`, `wa_menu.py`, `kirim_wa.sh`):
-  - Setiap PT dikirim dalam satu pesan yang mengelompokkan alat `Tidak kirim data` lalu `Baterai lemah`, dipisahkan garis pemisah solid (`──────────────────────`).
+  - Setiap PT dikirim dalam satu pesan yang mengelompokkan alat `Tidak kirim data` lalu `Baterai lemah`, dipisahkan garis pemisah solid (`──────────────────────`). Di tiap bagian, alat diurutkan dari kejadian paling lama ke paling baru (pada `Tidak kirim data`, alat `Belum ada data di arsip` diletakkan paling atas).
   - Kepala pesan memakai tanggal penuh EYD (`27 Desember 2026 pukul 01.37 WIB`), sedangkan baris rincian alat memakai format ringkas `dd/mm/yy HH.MM WIB` (misalnya `07/12/26 05.00 WIB`).
   - `wa_harian.py` mendukung `daftar`, `<PT>`, dan kompatibel mundur untuk `<kategori> <PT>` (keluar kode `1` bila 0 masalah).
   - `wa_menu.py` mendukung `menu`, `ringkasan`, `perlu-dicek`, `pt [nama]`, `area [nama]`, `zona [PT|area]`, `cek [kata kunci]`, `info`, dan router teks bebas `jawab "<pesan>"`.
