@@ -2209,10 +2209,12 @@ def _bermasalah_cell_html(perlu_dicek: int, rincian: str) -> str:
 def _render_grafik_bermasalah_html(
     items: list[dict[str, Any]],
     total_alat: int,
-) -> tuple[str, str]:
-    """Render pil ringkasan kategori dan daftar batang horizontal alat bermasalah."""
+    strip_meta: dict[str, Any] | None = None,
+) -> tuple[str, str, str]:
+    """Render pil kategori, legenda strip, dan daftar status harian alat bermasalah."""
     if not items:
         return (
+            "",
             "",
             f'<div class="masalah-kosong">{IKON_CEK}'
             f'<strong>Semua alat normal</strong>'
@@ -2220,14 +2222,10 @@ def _render_grafik_bermasalah_html(
         )
 
     counts = {"tidak-kirim": 0, "terlambat": 0, "tanpa-data": 0, "baterai-lemah": 0}
-    max_jam = 24.0
     for it in items:
         kode = str(it.get("gangguan_kode") or "tidak-kirim")
         if kode in counts:
             counts[kode] += 1
-        dj = it.get("durasi_jam")
-        if isinstance(dj, (int, float)) and dj > max_jam:
-            max_jam = float(dj)
 
     chip_specs = [
         ("tidak-kirim", "tidak kirim"),
@@ -2241,15 +2239,41 @@ def _render_grafik_bermasalah_html(
         if counts[kode] > 0
     )
 
+    sm = strip_meta or {}
+    slots_meta = sm.get("slots") or []
+    rentang_ringkas = str(sm.get("rentang_ringkas") or "")
+    legend_html = (
+        '<div class="legend-items">'
+        '<span class="legend-item"><i class="legend-dot is-ok" aria-hidden="true"></i>Lancar (&gt;=90%)</span>'
+        '<span class="legend-item"><i class="legend-dot is-partial" aria-hidden="true"></i>Sebagian</span>'
+        '<span class="legend-item"><i class="legend-dot is-off" aria-hidden="true"></i>Tidak kirim (0%)</span>'
+        '</div>'
+        + (f'<span class="legend-range">{esc(rentang_ringkas)}</span>' if rentang_ringkas else "")
+    )
+
+    ket_status = {
+        "ok": "lancar",
+        "partial": "sebagian",
+        "off": "tidak kirim",
+    }
+
     rows_html: list[str] = []
     for it in items:
         kode = str(it.get("gangguan_kode") or "tidak-kirim")
         lbl_g = str(it.get("gangguan_label") or it.get("status") or "Bermasalah")
-        dj = it.get("durasi_jam")
-        if kode == "tanpa-data" or dj is None:
-            pct_w = 100.0
-        else:
-            pct_w = max(14.0, min(100.0, (float(dj) / max_jam) * 100.0))
+        up_lbl = str(it.get("uplink_label") or "")
+        up_kode = str(it.get("uplink_kode") or "")
+        if not up_lbl:
+            raw_up = str(it.get("uplink") or "").strip().lower()
+            if raw_up == "gsm":
+                up_lbl, up_kode = "GSM", "gsm"
+            elif raw_up == "starlink":
+                up_lbl, up_kode = "Starlink", "starlink"
+            elif raw_up:
+                up_lbl, up_kode = raw_up.upper(), "lain"
+            else:
+                up_lbl, up_kode = "Tidak tercatat", "kosong"
+
         durasi_teks = str(it.get("durasi_teks") or "Belum ada data")
         meta_parts: list[str] = []
         if kode == "tanpa-data":
@@ -2268,25 +2292,43 @@ def _render_grafik_bermasalah_html(
             for p in meta_parts
         )
         pt_reg = " · ".join(x for x in (str(it.get("pt") or ""), str(it.get("region") or "")) if x)
+
+        strip_cells = it.get("strip") or [{"s": "off", "j": 0, "t": 24}]
+        n_cells = len(strip_cells)
+        dense_cls = " is-dense" if n_cells > 14 else ""
+        cells_html = []
+        ok_cnt = 0
+        for idx, cell in enumerate(strip_cells):
+            cs = str(cell.get("s") or "off")
+            if cs not in ket_status:
+                cs = "off"
+            if cs == "ok":
+                ok_cnt += 1
+            cj = cell.get("j", 0)
+            ct = cell.get("t", 24)
+            slbl = str(slots_meta[idx].get("label")) if idx < len(slots_meta) else f"Slot {idx + 1}"
+            tip = f"{slbl}: {cj}/{ct} jam ({ket_status[cs]})"
+            cells_html.append(f'<span class="strip-cell is-{cs}" title="{esc(tip)}"></span>')
+        aria_strip = f"Strip status {n_cells} periode: {ok_cnt} lancar"
+
         rows_html.append(
-            f'<div class="masalah-bar-item">'
+            f'<div class="masalah-bar-item" role="listitem">'
             f'<div class="masalah-bar-head">'
             f'<div class="masalah-nama-wrap">'
             f'<a class="nama-link" href="/stasiun/{esc(it["imei"])}">{esc(it["name"])}</a>'
+            f'<span class="uplink-pill is-{esc(up_kode)}">{esc(up_lbl)}</span>'
             f'<span class="masalah-pt-meta">{esc(pt_reg)}</span>'
             f'</div>'
             f'<span class="masalah-badge is-{esc(kode)}">{esc(lbl_g)}</span>'
             f'</div>'
             f'<div class="masalah-bar-row">'
-            f'<span class="masalah-bar-track" aria-hidden="true">'
-            f'<span class="masalah-bar-fill is-{esc(kode)}" style="width:{pct_w:.1f}%"></span>'
-            f'</span>'
+            f'<div class="masalah-strip{dense_cls}" style="--strip-n:{n_cells}" role="img" aria-label="{esc(aria_strip)}">{"".join(cells_html)}</div>'
             f'<span class="masalah-durasi is-{esc(kode)}">{esc(durasi_teks)}</span>'
             f'</div>'
             f'<div class="masalah-meta">{meta_html}</div>'
             f'</div>'
         )
-    return chips_html, "".join(rows_html)
+    return chips_html, legend_html, "".join(rows_html)
 
 
 def halaman_laporan(
@@ -2344,8 +2386,8 @@ def halaman_laporan(
         for r in pt_rows
     )
 
-    chips_masalah_html, chart_masalah_html = _render_grafik_bermasalah_html(
-        bermasalah_rows, g["total"]
+    chips_masalah_html, legend_masalah_html, chart_masalah_html = _render_grafik_bermasalah_html(
+        bermasalah_rows, g["total"], payload.get("strip_meta")
     )
 
     baris_alat_html = "".join(
@@ -2447,10 +2489,11 @@ def halaman_laporan(
 <button type="button" class="btn btn-sm" id="btn-salin-lap-masalah">{IKON_GAMBAR} Salin grafik</button>
 </div>
 </div>
-<p class="note">Diurutkan dari durasi gangguan terlama. Gambar slide menampilkan paling banyak 8 alat teratas agar tulisan tetap terbaca.</p>
+<p class="note">Diurutkan dari durasi gangguan terlama. Setiap kotak menunjukkan status kirim per hari (atau per 3 jam pada preset 24 jam). Gambar slide menampilkan paling banyak 8 alat teratas.</p>
 <div class="masalah-chips" id="lap-masalah-chips">{chips_masalah_html}</div>
+<div class="masalah-legend" id="lap-masalah-legend">{legend_masalah_html}</div>
 <p class="catatan" id="lap-masalah-status" role="status" aria-live="polite"></p>
-<div class="masalah-chart" id="lap-masalah-chart" role="list" aria-label="Daftar grafik durasi gangguan alat bermasalah">{chart_masalah_html}</div>
+<div class="masalah-chart" id="lap-masalah-chart" role="list" aria-label="Daftar strip status alat bermasalah">{chart_masalah_html}</div>
 </section>
 </div>
 <section class="card seksi" id="seksi-lap-alat">

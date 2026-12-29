@@ -531,12 +531,13 @@ def _sel_laporan_alat(detail_alat: list[dict]) -> list[list[dict[str, Any]]]:
 
 
 def _kolom_laporan_bermasalah(periode_label: str = "7 hari") -> list[tuple[str, int, str, str]]:
-    """Definisi 13 kolom Sheet 3: Alat bermasalah (urut durasi terlama)."""
+    """Definisi 14 kolom Sheet 3: Alat bermasalah (urut durasi terlama)."""
     return [
         ("No", 6, "0", "center"),
         ("Alat", 26, "", "left"),
         ("PT", 9, "", "left"),
         ("Area", 10, "", "left"),
+        ("Uplink", 14, "", "center"),
         ("Jenis gangguan", 16, "", "center"),
         ("Durasi gangguan", 18, "", "left"),
         ("Durasi (jam)", 13, "0.0", "right"),
@@ -555,6 +556,7 @@ def _sel_laporan_bermasalah(alat_bermasalah: list[dict]) -> list[list[dict[str, 
             [
                 {"value": "-", "color": _WARNA_HIJAU_TEKS},
                 {"value": "Semua alat normal", "bold": True, "color": _WARNA_HIJAU_TEKS},
+                {"value": "-"},
                 {"value": "-"},
                 {"value": "-"},
                 {"value": "Normal", "bold": True, "color": _WARNA_HIJAU_TEKS},
@@ -587,12 +589,14 @@ def _sel_laporan_bermasalah(alat_bermasalah: list[dict]) -> list[list[dict[str, 
         is_kering = bool(x.get("blok_kering")) or zona_lbl == "Kering"
         pct_v = x.get("ketersediaan_pct")
         kirim_lbl = str(x.get("kirim_terakhir_label") or x.get("update_terakhir_label") or "Belum ada data")
+        uplink_lbl = str(x.get("uplink_label") or x.get("uplink") or "Tidak tercatat")
         hasil.append(
             [
                 {"value": idx, "color": _WARNA_AREA_TEKS},
                 {"value": x.get("name") or "-", "bold": True, "color": _WARNA_GELAP_TEKS},
                 {"value": x.get("pt") or "-", "color": _WARNA_GELAP_TEKS},
                 {"value": x.get("region") or "-", "color": _WARNA_AREA_TEKS},
+                {"value": uplink_lbl, "color": _WARNA_AREA_TEKS},
                 {"value": lbl_g, "bold": True, "color": g_color},
                 {"value": durasi_teks, "bold": True, "color": g_color},
                 {"value": durasi_jam if durasi_jam is not None else "-", "color": _WARNA_GELAP_TEKS},

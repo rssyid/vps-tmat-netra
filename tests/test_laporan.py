@@ -16,6 +16,7 @@ from ekspor import (
 )
 from laporan import (
     _durasi_rinci,
+    _label_uplink,
     bersihkan_seri_sensor,
     build_analisis_payload,
     build_laporan_payload,
@@ -255,6 +256,75 @@ class RentangDanKetersediaanTest(unittest.TestCase):
         self.assertIn("30%", p["catatan_ambang"])
         self.assertIn("24 jam", p["catatan_ambang"])
         self.assertIn("3 sampai 24 jam", p["catatan_ambang"])
+        conn.close()
+
+    def test_strip_status_dan_label_uplink(self):
+        self.assertEqual(_label_uplink("gsm"), ("GSM", "gsm"))
+        self.assertEqual(_label_uplink("Starlink"), ("Starlink", "starlink"))
+        self.assertEqual(_label_uplink(None), ("Tidak tercatat", "kosong"))
+        self.assertEqual(_label_uplink(""), ("Tidak tercatat", "kosong"))
+
+        conn = _buat_db()
+        # 26 Des 2026 16:30 UTC = 23:30 WIB (24 jam penuh hari berjalan)
+        now = datetime(2026, 12, 26, 16, 30, tzinfo=timezone.utc)
+        conn.execute("INSERT INTO station VALUES (?,?,?,?,?,?,?)", ("S1", "THIP - GSM", "Riau", "THIP", "THIP", "01", _iso(now)))
+        conn.execute("INSERT INTO station VALUES (?,?,?,?,?,?,?)", ("S2", "PTW - SLK", "Kalbar", "PTW", "PTW", "02", _iso(now)))
+        conn.execute("INSERT INTO station VALUES (?,?,?,?,?,?,?)", ("S3", "BAS - EMPTY", "Kalbar", "BAS", "BAS", "03", _iso(now)))
+
+        rows = []
+        # S1 (gsm): 20-21 Des 0 jam (off), 22 Des 24 jam (ok), 23 Des 10 jam (partial), 24-26 Des 0 jam (off)
+        d22 = datetime(2026, 12, 21, 17, 0, tzinfo=timezone.utc)  # 22 Des 00:00 WIB
+        for h in range(24):
+            iso = _iso(d22 + timedelta(hours=h))
+            rows.append(("S1", iso, -25.0, 0.0, 75.0, None, None, 8, 12.6, 80.0, 0.1, 28.0, 40.0, "gsm", iso))
+        d23 = datetime(2026, 12, 22, 17, 0, tzinfo=timezone.utc)  # 23 Des 00:00 WIB
+        for h in range(10):
+            iso = _iso(d23 + timedelta(hours=h))
+            rows.append(("S1", iso, -25.0, 0.0, 75.0, None, None, 8, 12.6, 80.0, 0.1, 28.0, 40.0, "gsm", iso))
+        # S2 (starlink): hanya 2 jam pada 26 Des (sebagian) + baterai lemah
+        d26 = datetime(2026, 12, 26, 15, 0, tzinfo=timezone.utc)  # 26 Des 22:00 WIB
+        for h in range(2):
+            iso = _iso(d26 + timedelta(hours=h))
+            rows.append(("S2", iso, -30.0, 0.0, 70.0, None, None, 8, 12.0, 20.0, 0.1, 28.0, 40.0, "starlink", iso))
+        conn.executemany(
+            """INSERT INTO reading (imei, hour_iso, tmat_cm, rain_mm, soil_pct, lat, lon,
+               sat, batt_v, batt_soc, batt_cur, batt_temp, rtt_ms, uplink_mode, collected_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            rows,
+        )
+
+        # Preset 7 hari -> 7 kotak harian
+        p7 = build_laporan_payload(conn, hari=7, sekarang=now)
+        self.assertEqual(p7["strip_meta"]["mode"], "harian")
+        self.assertEqual(p7["strip_meta"]["jumlah"], 7)
+        self.assertFalse(p7["strip_meta"]["dipotong"])
+        by_im = {x["imei"]: x for x in p7["alat_bermasalah"]}
+        self.assertEqual(by_im["S1"]["uplink_label"], "GSM")
+        self.assertEqual(by_im["S1"]["uplink_kode"], "gsm")
+        self.assertEqual(
+            [c["s"] for c in by_im["S1"]["strip"]],
+            ["off", "off", "ok", "partial", "off", "off", "off"],
+        )
+        self.assertEqual(by_im["S2"]["uplink_label"], "Starlink")
+        self.assertEqual(by_im["S2"]["uplink_kode"], "starlink")
+        self.assertEqual(by_im["S3"]["uplink_label"], "Tidak tercatat")
+        self.assertEqual(by_im["S3"]["uplink_kode"], "kosong")
+
+        # Preset 24 jam -> 8 kotak per 3 jam
+        p1 = build_laporan_payload(conn, hari=1, sekarang=now)
+        self.assertEqual(p1["strip_meta"]["mode"], "3jam")
+        self.assertEqual(p1["strip_meta"]["jumlah"], 8)
+        by_im1 = {x["imei"]: x for x in p1["alat_bermasalah"]}
+        self.assertEqual(len(by_im1["S2"]["strip"]), 8)
+        self.assertEqual(by_im1["S2"]["strip"][-1]["s"], "partial")
+        self.assertEqual(by_im1["S2"]["strip"][-1]["j"], 2)
+        self.assertEqual(by_im1["S2"]["strip"][-1]["t"], 3)
+
+        # Rentang >30 hari -> dipotong ke 30 kotak terakhir
+        p40 = build_laporan_payload(conn, dari="2026-11-10", sampai="2026-12-26", sekarang=now)
+        self.assertEqual(p40["strip_meta"]["mode"], "harian")
+        self.assertEqual(p40["strip_meta"]["jumlah"], 30)
+        self.assertTrue(p40["strip_meta"]["dipotong"])
         conn.close()
 
 
@@ -611,8 +681,28 @@ class AnalisisSensorTest(unittest.TestCase):
             ws_k = wb_lengkap[ws_name]
             self.assertTrue(str(ws_k["A1"].value).startswith("Pembaruan terakhir: "))
             self.assertTrue(str(ws_k["A2"].fill.fgColor.rgb).endswith("A61414"))
-        self.assertEqual(wb_lengkap["Alat bermasalah"].max_column, 13)
+        self.assertEqual(wb_lengkap["Alat bermasalah"].max_column, 14)
+        self.assertEqual(wb_lengkap["Alat bermasalah"]["E2"].value, "Uplink")
         self.assertEqual(wb_lengkap["Alat bermasalah"]["B3"].value, "Semua alat normal")
+
+        wb_bermasalah = load_workbook(BytesIO(xlsx_laporan_lengkap(
+            lp["ringkasan_pt"],
+            lp["detail_alat"],
+            lp["ringkasan_global"],
+            periode_label=lp["periode_label"],
+            batas_kering_label=lp["batas_kering_label"],
+            last_update=lp["last_update_eyd"],
+            catatan_ambang=lp["catatan_ambang"],
+            alat_bermasalah=[{
+                "name": "THIP - 01", "pt": "THIP", "region": "Riau",
+                "uplink_label": "Starlink", "gangguan_kode": "tidak-kirim",
+                "gangguan_label": "Tidak kirim", "durasi_teks": "2 hari 1 jam",
+                "durasi_jam": 49.0, "kirim_terakhir_label": "24 Des 2026 pukul 10.00 WIB",
+                "tmat_cm": -30.0, "zona_label": "Aman", "batt_soc": 80.0,
+                "ketersediaan_pct": 50.0, "masalah_teks": "Tidak kirim",
+            }],
+        )))
+        self.assertEqual(wb_bermasalah["Alat bermasalah"]["E3"].value, "Starlink")
 
         wb_ana = load_workbook(BytesIO(xlsx_analisis_ringkasan(ap["ringkasan_alat"])))
         self.assertEqual(wb_ana.sheetnames, ["Analisis sensor"])

@@ -662,6 +662,42 @@
     'baterai-lemah': { bar: '#C2410C', pillBg: '#FFF1EB', pillFg: '#9A3412' }
   };
 
+  var STRIP_WARNA = {
+    ok: '#1B7F46',
+    partial: '#D97706',
+    off: '#A61414'
+  };
+
+  var UPLINK_TEMA = {
+    gsm: { bg: '#E8F4F8', fg: '#0F5C7A', label: 'GSM' },
+    starlink: { bg: '#EEF2FF', fg: '#4338CA', label: 'Starlink' },
+    kosong: { bg: '#F1F3F5', fg: '#5A6570', label: 'Tidak tercatat' },
+    lain: { bg: '#F1F3F5', fg: '#374151', label: '' }
+  };
+
+  function resolveUplinkCanvas(it) {
+    var lbl = it && it.uplink_label ? String(it.uplink_label) : '';
+    var kode = it && it.uplink_kode ? String(it.uplink_kode) : '';
+    if (!lbl) {
+      var raw = it && it.uplink ? String(it.uplink).trim().toLowerCase() : '';
+      if (raw === 'gsm') {
+        lbl = 'GSM';
+        kode = 'gsm';
+      } else if (raw === 'starlink') {
+        lbl = 'Starlink';
+        kode = 'starlink';
+      } else if (raw) {
+        lbl = raw.toUpperCase();
+        kode = 'lain';
+      } else {
+        lbl = 'Tidak tercatat';
+        kode = 'kosong';
+      }
+    }
+    var tema = UPLINK_TEMA[kode] || UPLINK_TEMA.kosong;
+    return { label: lbl, bg: tema.bg, fg: tema.fg };
+  }
+
   function fmtAngkaId(v, dec) {
     if (typeof v !== 'number' || !isFinite(v)) return '-';
     return v.toFixed(dec).replace('.', ',');
@@ -679,16 +715,17 @@
       var visible = items.slice(0, maxItems);
       var sisa = Math.max(0, items.length - visible.length);
       var totalAlat = Number(spec.totalAlat) || 0;
+      var stripMeta = spec.stripMeta || {};
       var topNoteText = spec.catatanAtas ? String(spec.catatanAtas) : '';
       var padX = spec.padX !== undefined ? Number(spec.padX) : 16;
       var padTop = spec.padTop !== undefined ? Number(spec.padTop) : 14;
       var padBottom = spec.padBottom !== undefined ? Number(spec.padBottom) : 16;
-      var panelW = Math.max(400, Number(spec.width) || 520);
+      var panelW = Math.max(420, Number(spec.width) || 520);
       var innerPadX = 16;
       var innerW = panelW - innerPadX * 2;
       var topNoteH = topNoteText ? 24 : 0;
-      var headerH = 52;
-      var itemH = 66;
+      var headerH = visible.length > 0 ? 70 : 54;
+      var itemH = 68;
       var emptyH = 170;
       var overflowH = sisa > 0 ? 36 : 0;
 
@@ -739,7 +776,7 @@
       ctx.font = '600 13.5px ' + FONT_SANS;
       ctx.textAlign = 'left';
       ctx.textBaseline = 'middle';
-      ctx.fillText(judul, px + innerPadX, py + 20);
+      ctx.fillText(judul, px + innerPadX, py + 19);
       var titleW = ctx.measureText(judul).width;
 
       // Pil jumlah unit
@@ -747,7 +784,7 @@
       ctx.font = '600 11px ' + FONT_SANS;
       var cpW = ctx.measureText(countTxt).width + 16;
       var cpX = px + innerPadX + titleW + 8;
-      var cpY = py + 10;
+      var cpY = py + 9;
       ctx.fillStyle = items.length > 0 ? '#FDECEC' : '#EBF7EE';
       drawRoundedRect(ctx, cpX, cpY, cpW, 20, 999);
       ctx.fill();
@@ -776,7 +813,39 @@
       ctx.fillStyle = '#5A6570';
       ctx.font = '400 10.5px ' + FONT_SANS;
       ctx.textAlign = 'left';
-      ctx.fillText(truncateText(ctx, subRingkas, innerW), px + innerPadX, py + 39);
+      ctx.fillText(truncateText(ctx, subRingkas, innerW), px + innerPadX, py + 37);
+
+      // Baris 3 header: legenda strip + rentang tanggal
+      if (visible.length > 0) {
+        var legY = py + 55;
+        var lx = px + innerPadX;
+        var legendSpecs = [
+          { color: STRIP_WARNA.ok, text: 'Lancar (>=90%)' },
+          { color: STRIP_WARNA.partial, text: 'Sebagian' },
+          { color: STRIP_WARNA.off, text: 'Tidak kirim (0%)' }
+        ];
+        ctx.font = '400 9.8px ' + FONT_SANS;
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'middle';
+        for (var li = 0; li < legendSpecs.length; li += 1) {
+          var lg = legendSpecs[li];
+          ctx.fillStyle = lg.color;
+          drawRoundedRect(ctx, lx, legY - 4, 8, 8, 2);
+          ctx.fill();
+          lx += 12;
+          ctx.fillStyle = '#4B5563';
+          ctx.fillText(lg.text, lx, legY + 0.5);
+          lx += ctx.measureText(lg.text).width + 10;
+        }
+        var rangeTxt = stripMeta.rentang_ringkas ? String(stripMeta.rentang_ringkas) : '';
+        if (rangeTxt) {
+          var maxRangeW = Math.max(80, px + panelW - innerPadX - lx - 4);
+          ctx.fillStyle = '#6B7280';
+          ctx.font = '500 9.8px ' + FONT_SANS;
+          ctx.textAlign = 'right';
+          ctx.fillText(truncateText(ctx, rangeTxt, maxRangeW), px + panelW - innerPadX, legY + 0.5);
+        }
+      }
 
       // Isi panel
       var cy = py + headerH;
@@ -817,13 +886,6 @@
         ctx.font = '400 11.5px ' + FONT_SANS;
         ctx.fillText('Seluruh ' + totalAlat + ' alat aktif dan baterai di atas ambang aman.', iconCx, boxY + 86);
       } else {
-        var maxJam = 24;
-        visible.forEach(function (it) {
-          if (typeof it.durasi_jam === 'number' && isFinite(it.durasi_jam) && it.durasi_jam > maxJam) {
-            maxJam = it.durasi_jam;
-          }
-        });
-
         for (var idx = 0; idx < visible.length; idx += 1) {
           var item = visible[idx];
           var tema = GANGGUAN_WARNA[item.gangguan_kode] || GANGGUAN_WARNA['tidak-kirim'];
@@ -839,7 +901,7 @@
             ctx.stroke();
           }
 
-          // Baris 1: nama alat + PT/area di kiri, pil kategori di kanan
+          // Baris 1: pil status gangguan di kanan
           var badgeTxt = item.gangguan_label || 'Bermasalah';
           ctx.font = '600 10.5px ' + FONT_SANS;
           var badgeW = ctx.measureText(badgeTxt).width + 14;
@@ -852,47 +914,70 @@
           ctx.textAlign = 'center';
           ctx.fillText(badgeTxt, badgeX + badgeW / 2, badgeY + 9.5);
 
-          var nameMaxW = Math.max(120, badgeX - (px + innerPadX) - 10);
+          // Baris 1 kiri: nama alat + pil GSM/Starlink + PT · Area
+          var up = resolveUplinkCanvas(item);
+          ctx.font = '600 9.5px ' + FONT_SANS;
+          var upW = ctx.measureText(up.label).width + 12;
+          var availLeftW = Math.max(120, badgeX - (px + innerPadX) - 10);
+          var nameMaxW = Math.max(80, availLeftW - upW - 6);
+
           ctx.fillStyle = '#1F2937';
           ctx.font = '600 12px ' + FONT_SANS;
           ctx.textAlign = 'left';
           var labelName = String(item.name || item.imei || '-');
-          var ptMeta = [item.pt, item.region].filter(Boolean).join(' · ');
           var nameShown = truncateText(ctx, labelName, nameMaxW);
           ctx.fillText(nameShown, px + innerPadX, ry + 18);
-          var usedW = ctx.measureText(nameShown).width;
-          if (ptMeta && usedW + 24 < nameMaxW) {
+          var nameW = ctx.measureText(nameShown).width;
+
+          var upX = px + innerPadX + nameW + 6;
+          var upY = ry + 10;
+          ctx.fillStyle = up.bg;
+          drawRoundedRect(ctx, upX, upY, upW, 16, 999);
+          ctx.fill();
+          ctx.fillStyle = up.fg;
+          ctx.font = '600 9.5px ' + FONT_SANS;
+          ctx.textAlign = 'center';
+          ctx.fillText(up.label, upX + upW / 2, upY + 8.5);
+
+          var ptMeta = [item.pt, item.region].filter(Boolean).join(' · ');
+          var afterUpX = upX + upW + 6;
+          var ptMaxW = badgeX - afterUpX - 8;
+          if (ptMeta && ptMaxW > 28) {
             ctx.fillStyle = '#6B7280';
             ctx.font = '400 10.5px ' + FONT_SANS;
-            ctx.fillText(truncateText(ctx, '  ' + ptMeta, nameMaxW - usedW), px + innerPadX + usedW, ry + 18.5);
+            ctx.textAlign = 'left';
+            ctx.fillText(truncateText(ctx, ptMeta, ptMaxW), afterUpX, ry + 18.5);
           }
 
-          // Baris 2: batang horizontal + durasi monospace kanan
+          // Baris 2: strip kotak status + durasi monospace kanan
           var durasiTxt = String(item.durasi_teks || 'Belum ada data');
           ctx.font = '600 11px ' + FONT_MONO;
           var durasiReserve = Math.max(108, ctx.measureText(durasiTxt).width + 12);
           var trackW = Math.max(120, innerW - durasiReserve);
           var trackX = px + innerPadX;
           var trackY = ry + 32;
-          var trackH = 9;
+          var cellH = 11;
 
-          ctx.fillStyle = '#F1F3F5';
-          drawRoundedRect(ctx, trackX, trackY, trackW, trackH, 4);
-          ctx.fill();
-
-          var fillRatio = 1;
-          if (item.gangguan_kode !== 'tanpa-data' && typeof item.durasi_jam === 'number' && isFinite(item.durasi_jam)) {
-            fillRatio = Math.max(0.14, Math.min(1, item.durasi_jam / maxJam));
+          var stripCells = (Array.isArray(item.strip) && item.strip.length > 0)
+            ? item.strip
+            : [{ s: 'off', j: 0, t: 24 }];
+          var nCells = stripCells.length;
+          var cellGap = nCells > 14 ? 2 : 3;
+          var cellW = Math.max(3, (trackW - cellGap * (nCells - 1)) / nCells);
+          var cellR = nCells > 14 ? 1.5 : 2.5;
+          for (var si = 0; si < nCells; si += 1) {
+            var sc = stripCells[si];
+            var stKode = sc && sc.s ? sc.s : 'off';
+            ctx.fillStyle = STRIP_WARNA[stKode] || STRIP_WARNA.off;
+            var sx = trackX + si * (cellW + cellGap);
+            drawRoundedRect(ctx, sx, trackY, cellW, cellH, cellR);
+            ctx.fill();
           }
-          var fillW = Math.max(14, Math.round(trackW * fillRatio));
-          ctx.fillStyle = tema.bar;
-          drawRoundedRect(ctx, trackX, trackY, fillW, trackH, 4);
-          ctx.fill();
 
           ctx.fillStyle = tema.pillFg;
           ctx.font = '600 11px ' + FONT_MONO;
           ctx.textAlign = 'right';
-          ctx.fillText(durasiTxt, px + panelW - innerPadX, trackY + trackH / 2 + 0.5);
+          ctx.fillText(durasiTxt, px + panelW - innerPadX, trackY + cellH / 2 + 0.5);
 
           // Baris 3: metadata ringkas (kirim terakhir, TMAT, baterai)
           var metaParts = [];
@@ -910,7 +995,7 @@
           ctx.fillStyle = '#4B5563';
           ctx.font = '400 10px ' + FONT_SANS;
           ctx.textAlign = 'left';
-          ctx.fillText(truncateText(ctx, metaParts.join(' · '), innerW), px + innerPadX, ry + 53);
+          ctx.fillText(truncateText(ctx, metaParts.join(' · '), innerW), px + innerPadX, ry + 55);
         }
 
         if (sisa > 0) {

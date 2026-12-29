@@ -123,6 +123,7 @@
 
   var elCntMasalah = document.getElementById('cnt-lap-masalah');
   var elMasalahChips = document.getElementById('lap-masalah-chips');
+  var elMasalahLegend = document.getElementById('lap-masalah-legend');
   var elMasalahChart = document.getElementById('lap-masalah-chart');
 
   var elThKering = document.getElementById('th-lap-kering');
@@ -332,7 +333,29 @@
     return tot;
   }
 
-  function renderGrafikBermasalah(items, totalAlat) {
+  function uplinkInfo(it) {
+    var lbl = it && it.uplink_label ? String(it.uplink_label) : '';
+    var kode = it && it.uplink_kode ? String(it.uplink_kode) : '';
+    if (!lbl) {
+      var raw = it && it.uplink ? String(it.uplink).trim().toLowerCase() : '';
+      if (raw === 'gsm') {
+        lbl = 'GSM';
+        kode = 'gsm';
+      } else if (raw === 'starlink') {
+        lbl = 'Starlink';
+        kode = 'starlink';
+      } else if (raw) {
+        lbl = raw.toUpperCase();
+        kode = 'lain';
+      } else {
+        lbl = 'Tidak tercatat';
+        kode = 'kosong';
+      }
+    }
+    return { label: lbl, kode: kode || 'kosong' };
+  }
+
+  function renderGrafikBermasalah(items, totalAlat, stripMeta) {
     if (elCntMasalah) elCntMasalah.textContent = String(items.length);
     if (elMasalahChips) {
       if (!items.length) {
@@ -355,6 +378,23 @@
         }).join('');
       }
     }
+    var sm = stripMeta || {};
+    var slotsMeta = Array.isArray(sm.slots) ? sm.slots : [];
+    if (elMasalahLegend) {
+      if (!items.length) {
+        elMasalahLegend.innerHTML = '';
+      } else {
+        var rRingkas = sm.rentang_ringkas ? String(sm.rentang_ringkas) : '';
+        elMasalahLegend.innerHTML = (
+          '<div class="legend-items">' +
+          '<span class="legend-item"><i class="legend-dot is-ok" aria-hidden="true"></i>Lancar (&gt;=90%)</span>' +
+          '<span class="legend-item"><i class="legend-dot is-partial" aria-hidden="true"></i>Sebagian</span>' +
+          '<span class="legend-item"><i class="legend-dot is-off" aria-hidden="true"></i>Tidak kirim (0%)</span>' +
+          '</div>' +
+          (rRingkas ? '<span class="legend-range">' + esc(rRingkas) + '</span>' : '')
+        );
+      }
+    }
     if (!elMasalahChart) return;
     if (!items.length) {
       elMasalahChart.innerHTML = (
@@ -366,18 +406,11 @@
       );
       return;
     }
-    var maxJam = 24;
-    items.forEach(function (it) {
-      if (typeof it.durasi_jam === 'number' && isFinite(it.durasi_jam) && it.durasi_jam > maxJam) {
-        maxJam = it.durasi_jam;
-      }
-    });
+    var ketStatus = { ok: 'lancar', partial: 'sebagian', off: 'tidak kirim' };
     elMasalahChart.innerHTML = items.map(function (it) {
       var kode = it.gangguan_kode || 'tidak-kirim';
       var lblG = it.gangguan_label || it.status || 'Bermasalah';
-      var pctW = (kode === 'tanpa-data' || typeof it.durasi_jam !== 'number' || !isFinite(it.durasi_jam))
-        ? 100
-        : Math.max(14, Math.min(100, (it.durasi_jam / maxJam) * 100));
+      var up = uplinkInfo(it);
       var metaParts = [];
       if (kode === 'tanpa-data') {
         metaParts.push(esc('Belum ada riwayat kirim'));
@@ -391,19 +424,34 @@
         metaParts.push(esc('Baterai ' + num0(it.batt_soc) + '%'));
       }
       var ptReg = [it.pt, it.region].filter(Boolean).join(' · ');
+
+      var stripCells = (Array.isArray(it.strip) && it.strip.length) ? it.strip : [{ s: 'off', j: 0, t: 24 }];
+      var nCells = stripCells.length;
+      var denseCls = nCells > 14 ? ' is-dense' : '';
+      var okCnt = 0;
+      var cellsHtml = stripCells.map(function (cell, idx) {
+        var cs = (cell && ketStatus[cell.s]) ? cell.s : 'off';
+        if (cs === 'ok') okCnt += 1;
+        var cj = (cell && cell.j !== undefined) ? cell.j : 0;
+        var ct = (cell && cell.t !== undefined) ? cell.t : 24;
+        var slbl = (slotsMeta[idx] && slotsMeta[idx].label) ? slotsMeta[idx].label : ('Slot ' + (idx + 1));
+        var tip = slbl + ': ' + cj + '/' + ct + ' jam (' + ketStatus[cs] + ')';
+        return '<span class="strip-cell is-' + cs + '" title="' + esc(tip) + '"></span>';
+      }).join('');
+      var ariaStrip = 'Strip status ' + nCells + ' periode: ' + okCnt + ' lancar';
+
       return (
         '<div class="masalah-bar-item" role="listitem">' +
         '<div class="masalah-bar-head">' +
         '<div class="masalah-nama-wrap">' +
         '<a class="nama-link" href="/stasiun/' + esc(it.imei) + '">' + esc(it.name) + '</a>' +
+        '<span class="uplink-pill is-' + esc(up.kode) + '">' + esc(up.label) + '</span>' +
         '<span class="masalah-pt-meta">' + esc(ptReg) + '</span>' +
         '</div>' +
         '<span class="masalah-badge is-' + esc(kode) + '">' + esc(lblG) + '</span>' +
         '</div>' +
         '<div class="masalah-bar-row">' +
-        '<span class="masalah-bar-track" aria-hidden="true">' +
-        '<span class="masalah-bar-fill is-' + esc(kode) + '" style="width:' + pctW.toFixed(1) + '%"></span>' +
-        '</span>' +
+        '<div class="masalah-strip' + denseCls + '" style="--strip-n:' + nCells + '" role="img" aria-label="' + esc(ariaStrip) + '">' + cellsHtml + '</div>' +
         '<span class="masalah-durasi is-' + esc(kode) + '">' + esc(it.durasi_teks || 'Belum ada data') + '</span>' +
         '</div>' +
         '<div class="masalah-meta">' + metaParts.join(' · ') + '</div>' +
@@ -549,7 +597,7 @@
     }
 
     // Grafik kanan: Alat bermasalah
-    renderGrafikBermasalah(bermasalahRows, g.total);
+    renderGrafikBermasalah(bermasalahRows, g.total, d.strip_meta);
 
     // Tabel 2: Detail per alat (14 kolom)
     if (elCntAlat) elCntAlat.textContent = String(alatRows.length);
@@ -948,6 +996,7 @@
       judul: 'Alat bermasalah',
       totalAlat: g.total,
       items: items,
+      stripMeta: d.strip_meta || null,
       maxItems: 8,
       width: 520
     };

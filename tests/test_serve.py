@@ -817,6 +817,9 @@ class ServerHttpTest(unittest.TestCase):
         self.assertIn('id="tabel-lap-pt"', body_lap)
         self.assertIn('id="tabel-lap-alat"', body_lap)
         self.assertIn('id="seksi-lap-masalah"', body_lap)
+        self.assertIn('id="lap-masalah-legend"', body_lap)
+        self.assertIn('uplink-pill', body_lap)
+        self.assertIn('masalah-strip', body_lap)
         self.assertIn('id="btn-salin-lap-pt"', body_lap)
         self.assertIn('id="btn-salin-lap-masalah"', body_lap)
         self.assertIn('id="btn-salin-lap-slide"', body_lap)
@@ -839,8 +842,15 @@ class ServerHttpTest(unittest.TestCase):
         self.assertEqual(l_json["periode_label"], "7 hari")
         self.assertIn("blok_kering", l_json["ringkasan_global"])
         self.assertIn("alat_bermasalah", l_json)
+        self.assertIn("strip_meta", l_json)
+        self.assertEqual(l_json["strip_meta"]["jumlah"], 7)
         self.assertIn("catatan_ambang", l_json)
         self.assertIn("last_update_eyd", l_json)
+        if l_json["alat_bermasalah"]:
+            item0 = l_json["alat_bermasalah"][0]
+            self.assertIn("uplink_label", item0)
+            self.assertIn("strip", item0)
+            self.assertEqual(len(item0["strip"]), 7)
 
         for path_xlsx, expected_sheets in (
             ("/unduh/laporan-pt.xlsx?hari=7", ["Ringkasan per PT"]),
@@ -860,7 +870,9 @@ class ServerHttpTest(unittest.TestCase):
                 if "Detail per alat" in expected_sheets:
                     self.assertEqual(wb["Detail per alat"].max_column, 19)
                 if "Alat bermasalah" in expected_sheets:
-                    self.assertEqual(wb["Alat bermasalah"].max_column, 13)
+                    ws_b = wb["Alat bermasalah"]
+                    self.assertEqual(ws_b.max_column, 14)
+                    self.assertEqual(ws_b["E2"].value, "Uplink")
 
         # /analisis + API + 2 Excel + 404
         status_ana, _, body_ana = self._get("/analisis")

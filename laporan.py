@@ -226,6 +226,113 @@ _URUT_GANGGUAN = {
 }
 
 
+def _label_uplink(raw: str | None) -> tuple[str, str]:
+    """Ubah uplink_mode mentah menjadi (label_tampil, kode_css)."""
+    teks = (raw or "").strip()
+    k = teks.lower()
+    if k == "gsm":
+        return "GSM", "gsm"
+    if k == "starlink":
+        return "Starlink", "starlink"
+    if teks:
+        return teks.upper(), "lain"
+    return "Tidak tercatat", "kosong"
+
+
+def _bangun_slot_strip(
+    dari_iso: str,
+    sampai_iso: str,
+    dari_s: str,
+    sampai_s: str,
+    hari: int,
+    dari_param: str,
+    sampai_param: str,
+) -> tuple[dict[str, Any], list[tuple[int, int, int]], str, str]:
+    """Bangun definisi slot strip status (3 jam untuk 24 jam, harian maks 30 hari)."""
+    is_24jam = (
+        hari == 1
+        and not _parse_tgl_wib(dari_param)
+        and not _parse_tgl_wib(sampai_param)
+    )
+    if is_24jam:
+        awal_dt = parse_hour(dari_iso)
+        slots: list[dict[str, Any]] = []
+        rentang_ms: list[tuple[int, int, int]] = []
+        for idx in range(8):
+            s_dt = awal_dt + timedelta(hours=idx * 3)
+            e_dt = s_dt + timedelta(hours=3)
+            s_wib = s_dt.astimezone(WIB)
+            e_wib = e_dt.astimezone(WIB)
+            lbl = (
+                f"{s_wib.day} {BULAN_SINGKAT[s_wib.month]} "
+                f"{s_wib.strftime('%H.%M')}-{e_wib.strftime('%H.%M')} WIB"
+            )
+            slots.append({"key": f"{idx}", "label": lbl, "target": 3})
+            rentang_ms.append((int(s_dt.timestamp() * 1000), int(e_dt.timestamp() * 1000), 3))
+        meta = {
+            "mode": "3jam",
+            "jumlah": len(slots),
+            "rentang_ringkas": "24 jam terakhir (per 3 jam)",
+            "awal_label": slots[0]["label"],
+            "akhir_label": slots[-1]["label"],
+            "dipotong": False,
+            "slots": slots,
+        }
+        return meta, rentang_ms, dari_iso, "3jam"
+
+    d1 = _parse_tgl_wib(dari_s) or datetime.now(WIB).date()
+    d2 = _parse_tgl_wib(sampai_s) or d1
+    if d1 > d2:
+        d1, d2 = d2, d1
+    if (d2 - d1).days + 1 > 30:
+        dipotong = True
+        d_start = d2 - timedelta(days=29)
+    else:
+        dipotong = False
+        d_start = d1
+
+    awal_efektif = parse_hour(dari_iso)
+    akhir_efektif = parse_hour(sampai_iso)
+    strip_dari_dt = datetime(d_start.year, d_start.month, d_start.day, tzinfo=WIB).astimezone(
+        timezone.utc
+    )
+    slots = []
+    rentang_ms = []
+    cur = d_start
+    while cur <= d2:
+        c_awal = datetime(cur.year, cur.month, cur.day, tzinfo=WIB).astimezone(timezone.utc)
+        c_akhir = c_awal + timedelta(days=1)
+        eff_s = max(c_awal, awal_efektif)
+        eff_e = min(c_akhir, akhir_efektif)
+        if eff_e > eff_s:
+            target = max(1, int(round((eff_e - eff_s).total_seconds() / 3600.0)))
+        else:
+            target = 24
+        lbl = f"{cur.day} {BULAN_SINGKAT[cur.month]}"
+        slots.append({"key": cur.strftime("%Y-%m-%d"), "label": lbl, "target": target})
+        rentang_ms.append((int(c_awal.timestamp() * 1000), int(c_akhir.timestamp() * 1000), target))
+        cur += timedelta(days=1)
+
+    awal_lbl = slots[0]["label"]
+    akhir_lbl = slots[-1]["label"]
+    if len(slots) == 1:
+        ringkas = awal_lbl
+    elif dipotong:
+        ringkas = f"30 hari terakhir ({awal_lbl} sampai {akhir_lbl})"
+    else:
+        ringkas = f"{awal_lbl} sampai {akhir_lbl} ({len(slots)} hari)"
+    meta = {
+        "mode": "harian",
+        "jumlah": len(slots),
+        "rentang_ringkas": ringkas,
+        "awal_label": awal_lbl,
+        "akhir_label": akhir_lbl,
+        "dipotong": dipotong,
+        "slots": slots,
+    }
+    return meta, rentang_ms, _iso_utc(strip_dari_dt), "harian"
+
+
 def kelas_ketersediaan(pct: float) -> tuple[str, str]:
     """Klasifikasi persentase ketersediaan data TMAT."""
     if pct >= 90.0:
@@ -511,6 +618,7 @@ def build_laporan_payload(
                     if g_sejak_iso
                     else None
                 )
+            uplink_label, uplink_kode = _label_uplink(s["uplink_mode"])
             alat_bermasalah.append(
                 {
                     "imei": imei,
@@ -518,6 +626,8 @@ def build_laporan_payload(
                     "pt": pt_n,
                     "region": reg,
                     "uplink": (s["uplink_mode"] or "").upper(),
+                    "uplink_label": uplink_label,
+                    "uplink_kode": uplink_kode,
                     "status": status_lbl,
                     "gangguan_kode": g_kode,
                     "gangguan_label": g_label,
@@ -671,6 +781,49 @@ def build_laporan_payload(
         )
     )
 
+    strip_meta, strip_ranges_ms, strip_dari_iso, _strip_mode = _bangun_slot_strip(
+        dari_iso, sampai_iso, dari_s, sampai_s, hari, dari, sampai
+    )
+    if alat_bermasalah and strip_ranges_ms:
+        bermasalah_imeis = {str(x["imei"]) for x in alat_bermasalah}
+        slot_counts: dict[str, list[int]] = {
+            im: [0] * len(strip_ranges_ms) for im in bermasalah_imeis
+        }
+        strip_rows = conn.execute(
+            """SELECT DISTINCT imei, hour_iso
+               FROM reading
+               WHERE tmat_cm IS NOT NULL AND hour_iso >= ? AND hour_iso < ?""",
+            (strip_dari_iso, sampai_iso),
+        ).fetchall()
+        for sr in strip_rows:
+            im = str(sr["imei"])
+            if im not in slot_counts:
+                continue
+            try:
+                ts_ms = int(parse_hour(str(sr["hour_iso"])).timestamp() * 1000)
+            except (ValueError, TypeError):
+                continue
+            for idx, (s_ms, e_ms, _tgt) in enumerate(strip_ranges_ms):
+                if s_ms <= ts_ms < e_ms:
+                    slot_counts[im][idx] += 1
+                    break
+        for x in alat_bermasalah:
+            cnts = slot_counts.get(str(x["imei"])) or [0] * len(strip_ranges_ms)
+            sel_strip = []
+            for idx, (_s_ms, _e_ms, tgt) in enumerate(strip_ranges_ms):
+                j = min(tgt, cnts[idx])
+                if j <= 0:
+                    st_kode = "off"
+                elif (j / tgt) >= 0.9:
+                    st_kode = "ok"
+                else:
+                    st_kode = "partial"
+                sel_strip.append({"s": st_kode, "j": j, "t": tgt})
+            x["strip"] = sel_strip
+    else:
+        for x in alat_bermasalah:
+            x["strip"] = [{"s": "off", "j": 0, "t": tgt} for _s, _e, tgt in strip_ranges_ms]
+
     ringkasan_global = hitung_ringkasan_global_pt(ringkasan_pt, fallback_sampai=sampai_s)
     ringkasan_global["alat_baik_count"] = g_baik
     ringkasan_global["alat_rendah_count"] = g_rendah
@@ -698,6 +851,7 @@ def build_laporan_payload(
         "pt_list": sorted({str(s["pt"]) for s in stasiun if s["pt"]}),
         "ringkasan_global": ringkasan_global,
         "ringkasan_pt": ringkasan_pt,
+        "strip_meta": strip_meta,
         "alat_bermasalah": alat_bermasalah,
         "detail_alat": detail_alat,
     }
