@@ -72,41 +72,100 @@ if [ "${WA_DRY:-0}" = "1" ]; then
     exit 0
 fi
 
-if [ -n "${WA_NOMOR:-}" ]; then
-    DAFTAR="$WA_NOMOR"
-else
-    RAW_LINE="$(grep -m1 '^WHATSAPP_ALLOWED_USERS=' "$HERMES_ENV" 2>/dev/null || true)"
-    DAFTAR="${RAW_LINE#WHATSAPP_ALLOWED_USERS=}"
-    DAFTAR="$(printf '%s' "$DAFTAR" | tr -d "\"'\r " | tr ',' ' ')"
-fi
-read -ra NOMOR_LIST <<<"$DAFTAR"
-if [ "${#NOMOR_LIST[@]}" = "0" ] || [ -z "${NOMOR_LIST[0]:-}" ]; then
-    catat_gagal "WHATSAPP_ALLOWED_USERS kosong atau tidak ditemukan di $HERMES_ENV"
-    exit 1
-fi
+# Ambil fallback daftar nomor (dipakai jika wa-routes.json belum ada).
+FALLBACK_NOMOR_LIST=()
+baca_fallback_nomor() {
+    if [ "${#FALLBACK_NOMOR_LIST[@]}" -gt 0 ]; then
+        return 0
+    fi
+    local DAFTAR=""
+    if [ -n "${WA_NOMOR:-}" ]; then
+        DAFTAR="$WA_NOMOR"
+    else
+        local RAW_LINE
+        RAW_LINE="$(grep -m1 '^WHATSAPP_ALLOWED_USERS=' "$HERMES_ENV" 2>/dev/null || true)"
+        DAFTAR="${RAW_LINE#WHATSAPP_ALLOWED_USERS=}"
+        DAFTAR="$(printf '%s' "$DAFTAR" | tr -d "\"'\r " | tr ',' ' ')"
+    fi
+    read -ra FALLBACK_NOMOR_LIST <<<"$DAFTAR"
+}
 
 PT_LIST=()
+FILTER_NORM="$(printf '%s' "${WA_FILTER_PT:-}" | tr '[:upper:]' '[:lower:]')"
 while IFS= read -r PT; do
     [ -z "$PT" ] && continue
+    if [ -n "$FILTER_NORM" ]; then
+        PT_LOWER="$(printf '%s' "$PT" | tr '[:upper:]' '[:lower:]')"
+        MATCH=0
+        IFS=',' read -ra F_ARR <<<"$FILTER_NORM"
+        for F_ITEM in "${F_ARR[@]}"; do
+            F_TRIM="$(printf '%s' "$F_ITEM" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+            if [ -n "$F_TRIM" ] && [ "$F_TRIM" = "$PT_LOWER" ]; then
+                MATCH=1
+                break
+            fi
+        done
+        [ "$MATCH" = "0" ] && continue
+    fi
     PT_LIST+=("$PT")
 done <<<"$DAFTAR_PESAN"
 
-TOTAL_KIRIM=$(( ${#PT_LIST[@]} * ${#NOMOR_LIST[@]} ))
-SUDAH_KIRIM=0
+if [ "${#PT_LIST[@]}" = "0" ]; then
+    echo "$LOG_PREFIX tidak ada PT yang cocok dengan filter WA_FILTER_PT, tidak mengirim"
+    exit 0
+fi
+
 GAGAL=0
+ADA_PENGIRIMAN=0
 for PT in "${PT_LIST[@]}"; do
+    NOMOR_LIST=()
+    if [ -n "${WA_NOMOR:-}" ]; then
+        read -ra NOMOR_LIST <<<"$WA_NOMOR"
+    else
+        ROUTE_ERR=0
+        ROUTE_OUT="$("$PY" wa_harian.py penerima "$PT" 2>&1)" || ROUTE_ERR=$?
+        if [ "$ROUTE_ERR" = "4" ]; then
+            baca_fallback_nomor
+            if [ "${#FALLBACK_NOMOR_LIST[@]}" = "0" ] || [ -z "${FALLBACK_NOMOR_LIST[0]:-}" ]; then
+                catat_gagal "WHATSAPP_ALLOWED_USERS kosong atau tidak ditemukan di $HERMES_ENV"
+                exit 1
+            fi
+            NOMOR_LIST=("${FALLBACK_NOMOR_LIST[@]}")
+        elif [ "$ROUTE_ERR" != "0" ]; then
+            catat_gagal "Gagal membaca penerima PT $PT dari wa-routes.json (kode $ROUTE_ERR): $ROUTE_OUT"
+            GAGAL=1
+            continue
+        else
+            while IFS= read -r NO_LINE; do
+                NO_CLEAN="$(printf '%s' "$NO_LINE" | tr -d '\r ')"
+                [ -n "$NO_CLEAN" ] && NOMOR_LIST+=("$NO_CLEAN")
+            done <<<"$ROUTE_OUT"
+            if [ "${#NOMOR_LIST[@]}" = "0" ]; then
+                echo "$LOG_PREFIX tidak ada penerima aktif untuk PT $PT di wa-routes.json, melewati (wa_state tidak diubah)"
+                continue
+            fi
+        fi
+    fi
+
     KELUAR=0
     TEKS="$("$PY" wa_harian.py "$PT" 2>&1)" || KELUAR=$?
     if [ "$KELUAR" != "0" ]; then
         catat_gagal "Pesan untuk PT $PT gagal dibuat (kode $KELUAR): $TEKS"
         GAGAL=1
-        SUDAH_KIRIM=$(( SUDAH_KIRIM + ${#NOMOR_LIST[@]} ))
         continue
     fi
     PT_GAGAL=0
+    PT_TERKIRIM=0
     for NOMOR in "${NOMOR_LIST[@]}"; do
         [ -z "$NOMOR" ] && continue
-        SUDAH_KIRIM=$(( SUDAH_KIRIM + 1 ))
+        if [ "$ADA_PENGIRIMAN" = "1" ] && [ "$WA_JEDA" -gt 0 ]; then
+            JEDA_AKTUAL="$WA_JEDA"
+            if [ "$WA_JEDA_JITTER" -gt 0 ]; then
+                JEDA_AKTUAL=$(( WA_JEDA + (RANDOM % (WA_JEDA_JITTER + 1)) ))
+            fi
+            sleep "$JEDA_AKTUAL"
+        fi
+        ADA_PENGIRIMAN=1
         HASIL=""
         TERKIRIM=0
         for COBA in 1 2 3; do
@@ -114,6 +173,7 @@ for PT in "${PT_LIST[@]}"; do
             if printf '%s' "$HASIL" | grep -q '"success": *true'; then
                 echo "$LOG_PREFIX terkirim ke $NOMOR (PT $PT, percobaan $COBA)"
                 TERKIRIM=1
+                PT_TERKIRIM=$(( PT_TERKIRIM + 1 ))
                 break
             fi
             echo "$LOG_PREFIX gagal ke $NOMOR (PT $PT) percobaan $COBA: $(printf '%s' "$HASIL" | tr '\n' ' ' | cut -c1-200)" >&2
@@ -124,15 +184,8 @@ for PT in "${PT_LIST[@]}"; do
             GAGAL=1
             catat_gagal "Laporan PT $PT gagal dikirim ke $NOMOR setelah 3 percobaan: $(printf '%s' "$HASIL" | tr '\n' ' ' | cut -c1-300)"
         fi
-        if [ "$SUDAH_KIRIM" -lt "$TOTAL_KIRIM" ] && [ "$WA_JEDA" -gt 0 ]; then
-            JEDA_AKTUAL="$WA_JEDA"
-            if [ "$WA_JEDA_JITTER" -gt 0 ]; then
-                JEDA_AKTUAL=$(( WA_JEDA + (RANDOM % (WA_JEDA_JITTER + 1)) ))
-            fi
-            sleep "$JEDA_AKTUAL"
-        fi
     done
-    if [ "$PT_GAGAL" = "0" ]; then
+    if [ "$PT_GAGAL" = "0" ] && [ "$PT_TERKIRIM" -gt 0 ] && [ "${WA_NO_STATE:-0}" != "1" ]; then
         STATE_ERR=0
         STATE_OUT="$("$PY" wa_harian.py catat-terkirim "$PT" 2>&1)" || STATE_ERR=$?
         if [ "$STATE_ERR" != "0" ]; then
