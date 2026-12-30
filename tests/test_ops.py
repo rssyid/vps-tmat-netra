@@ -81,6 +81,8 @@ class KirimWaScriptTest(unittest.TestCase):
             "PY": sys.executable,
             "WA_JEDA": "0",
             "WA_LOCK_FILE": str(tmp_path / "kirim.lock"),
+            # isolasi dari wa-routes.json asli di ~/.hermes supaya fallback .env teruji
+            "WA_ROUTES_FILE": str(tmp_path / "wa-routes-tidak-ada.json"),
         }
 
     def test_stale_db_holds_wa_and_alerts_telegram(self):

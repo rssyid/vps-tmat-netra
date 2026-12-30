@@ -171,12 +171,12 @@ for PT in "${PT_LIST[@]}"; do
         for COBA in 1 2 3; do
             HASIL="$("$HERMES" send --to "whatsapp:$NOMOR" --json <<<"$TEKS" 2>&1 || true)"
             if printf '%s' "$HASIL" | grep -q '"success": *true'; then
-                echo "$LOG_PREFIX terkirim ke $NOMOR (PT $PT, percobaan $COBA)"
+                echo "$LOG_PREFIX terkirim ke $NOMOR (${WA_TOPIC_ID:-laporan_harian} | PT $PT, percobaan $COBA)"
                 TERKIRIM=1
                 PT_TERKIRIM=$(( PT_TERKIRIM + 1 ))
                 break
             fi
-            echo "$LOG_PREFIX gagal ke $NOMOR (PT $PT) percobaan $COBA: $(printf '%s' "$HASIL" | tr '\n' ' ' | cut -c1-200)" >&2
+            echo "$LOG_PREFIX gagal ke $NOMOR (${WA_TOPIC_ID:-laporan_harian} | PT $PT) percobaan $COBA: $(printf '%s' "$HASIL" | tr '\n' ' ' | cut -c1-200)" >&2
             [ "$COBA" -lt 3 ] && [ "$WA_RETRY_JEDA" -gt 0 ] && sleep "$WA_RETRY_JEDA"
         done
         if [ "$TERKIRIM" = "0" ]; then

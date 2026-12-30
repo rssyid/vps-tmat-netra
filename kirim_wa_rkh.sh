@@ -34,6 +34,7 @@ RKH_WA_RETRY_JEDA="${RKH_WA_RETRY_JEDA:-20}"
 
 catat_gagal() {
     echo "$LOG_PREFIX GAGAL: $1" >&2
+    catat_wa "GAGAL: $1" >/dev/null
     if [ "${RKH_WA_DRY:-0}" = "1" ] || [ -n "${RKH_WA_TEST_NOMOR:-}" ]; then
         echo "[notifikasi telegram] $1"
         return 0
@@ -44,6 +45,13 @@ catat_gagal() {
             | "$HERMES" send --to telegram \
             || echo "$LOG_PREFIX notifikasi Telegram juga gagal" >&2
     fi
+}
+
+WA_LOG_FILE="${WA_LOG_FILE:-$SCRIPT_DIR/logs/wa.log}"
+catat_wa() {
+    echo "$LOG_PREFIX $1"
+    mkdir -p "$(dirname "$WA_LOG_FILE")"
+    printf '%s\n' "$LOG_PREFIX $1" >> "$WA_LOG_FILE"
 }
 
 if [ "$#" -lt 1 ]; then
@@ -132,11 +140,11 @@ for (( i=0; i<COUNT; i++ )); do
     for COBA in 1 2 3; do
         HASIL="$("$HERMES" send --to "whatsapp:$NOMOR" --json < "$TEXT_FILE" 2>&1 || true)"
         if printf '%s' "$HASIL" | grep -q '"success": *true'; then
-            echo "$LOG_PREFIX terkirim [$AREA | $JENIS] ke $NOMOR (percobaan $COBA)"
+            catat_wa "terkirim ke $NOMOR (${WA_TOPIC_ID:-$MODE} | $AREA | $JENIS, percobaan $COBA)"
             TERKIRIM=1
             break
         fi
-        echo "$LOG_PREFIX gagal [$AREA | $JENIS] ke $NOMOR percobaan $COBA: $(printf '%s' "$HASIL" | tr '\n' ' ' | cut -c1-200)" >&2
+        catat_wa "gagal ke $NOMOR (${WA_TOPIC_ID:-$MODE} | $AREA | $JENIS) percobaan $COBA: $(printf '%s' "$HASIL" | tr '\n' ' ' | cut -c1-200)"
         [ "$COBA" -lt 3 ] && [ "$RKH_WA_RETRY_JEDA" -gt 0 ] && sleep "$RKH_WA_RETRY_JEDA"
     done
 
