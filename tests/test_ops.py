@@ -260,6 +260,52 @@ class KirimWaScriptTest(unittest.TestCase):
             self.assertEqual(r3.returncode, 0, msg=r3.stderr)
             self.assertFalse(log.exists())
 
+    def test_wa_routes_per_pt_zero_recipient_and_no_state(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            db = t / "tmat.db"
+            log = t / "hermes.log"
+            hermes = t / "hermes"
+            env_file = t / "hermes.env"
+            routes_file = t / "wa-routes.json"
+            env_file.write_text("WHATSAPP_ALLOWED_USERS=628999999999\n", encoding="utf-8")
+            _write_mock_hermes(hermes, log)
+            _create_db(db, run_offset_hours=0.5, run_status="ok")
+
+            # Case 1: PT THIP has 0 matching recipients -> skip sending AND skip wa_state
+            routes_file.write_text(
+                '{"version":1,"recipients":[{"id":"r1","name":"Other","phone":"628111222333","enabled":true,'
+                '"subscriptions":[{"appId":"tmat","topicId":"laporan_harian","filters":["JJP"]}]}]}',
+                encoding="utf-8",
+            )
+            env = self._base_env(t, db, hermes, env_file)
+            env["WA_ROUTES_FILE"] = str(routes_file)
+            env["WA_DRY"] = "0"
+            r1 = subprocess.run(["bash", str(PROJECT_ROOT / "kirim_wa.sh")], env=env, capture_output=True, text=True)
+            self.assertEqual(r1.returncode, 0, msg=r1.stderr)
+            self.assertFalse(log.exists())
+            conn = sqlite3.connect(db)
+            ada = conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='wa_state'").fetchone()
+            conn.close()
+            self.assertIsNone(ada)
+
+            # Case 2: Matching PT recipient with WA_NO_STATE=1 -> sends, does not write wa_state
+            routes_file.write_text(
+                '{"version":1,"recipients":[{"id":"r1","name":"Rasyid","phone":"6281234567890","enabled":true,'
+                '"subscriptions":[{"appId":"tmat","topicId":"laporan_harian","filters":["thip"]}]}]}',
+                encoding="utf-8",
+            )
+            env["WA_NO_STATE"] = "1"
+            r2 = subprocess.run(["bash", str(PROJECT_ROOT / "kirim_wa.sh")], env=env, capture_output=True, text=True)
+            self.assertEqual(r2.returncode, 0, msg=r2.stderr)
+            logged = log.read_text(encoding="utf-8")
+            self.assertIn("whatsapp:6281234567890", logged)
+            self.assertNotIn("628999999999", logged)
+            conn = sqlite3.connect(db)
+            ada2 = conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='wa_state'").fetchone()
+            conn.close()
+            self.assertIsNone(ada2)
+
     def test_partial_recipient_failure_holds_wa_state(self):
         with tempfile.TemporaryDirectory() as tmp:
             t = Path(tmp)

@@ -6,6 +6,8 @@ Tanpa argumen: satu pesan gabungan semua PT (untuk menu).
 "<PT>": satu pesan gabungan (1 bubble) untuk PT tersebut.
 "<kategori> <PT>": teks pesan kategori itu untuk PT tersebut (kompatibel mundur).
 "catat-terkirim <PT>": simpan snapshot masalah aktif PT ke tabel wa_state setelah kirim sukses.
+"penerima <PT>": cetak daftar nomor aktif dari ~/.hermes/wa-routes.json (kode 4 bila file belum ada).
+"daftar-pt": cetak seluruh nama PT unik dari tabel station.
 
 Keluar dengan kode 1 kalau tidak ada yang perlu dikirim, supaya cron tidak mengirim
 pesan kosong.
@@ -37,19 +39,37 @@ from aturan import (  # noqa: E402
     status_kesegaran_arsip,
     teks_whatsapp,
 )
+from src.wa_routes import muat_wa_routes, penerima_topik  # noqa: E402
 
 KATEGORI = KATEGORI_WA
 
 
 def main() -> int:
     muat_env()
+    arg = sys.argv[1:]
+
+    if arg and arg[0] == "penerima":
+        if len(arg) != 2 or not arg[1].strip():
+            print("Pemakaian: wa_harian.py penerima <PT>", file=sys.stderr)
+            return 2
+        try:
+            routes = muat_wa_routes()
+        except Exception as exc:
+            print(f"Gagal membaca wa-routes.json: {exc}", file=sys.stderr)
+            return 2
+        if routes is None:
+            # Kode 4 menandakan wa-routes.json belum ada -> fallback ke WHATSAPP_ALLOWED_USERS.
+            return 4
+        for rcpt in penerima_topik(routes, "tmat", "laporan_harian", arg[1].strip()):
+            print(rcpt["phone"])
+        return 0
+
     aturan = muat_aturan()
     db = Path(os.getenv("TMAT_DB", ROOT / "data" / "tmat.db"))
     if not db.exists():
         print("Arsip belum ada di " + str(db), file=sys.stderr)
         return 2
     sekarang = datetime.now(timezone.utc)
-    arg = sys.argv[1:]
 
     if arg and arg[0] == "catat-terkirim":
         if len(arg) != 2 or not arg[1].strip():
@@ -101,6 +121,10 @@ def main() -> int:
             print(info["alasan"], file=sys.stderr)
             return 3
         stasiun = muat_stasiun(conn)
+        if arg == ["daftar-pt"]:
+            for pt_nama in sorted({s["pt"] for s in stasiun if s["pt"]}):
+                print(pt_nama)
+            return 0
         daftar = daftar_perlu_dicek(conn, stasiun, sekarang, "", "", aturan)
         pulih = daftar_kembali_normal(conn, stasiun, sekarang, "", "", aturan)
         per_pt: dict[str, list[dict]] = {}

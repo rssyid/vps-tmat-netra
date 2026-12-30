@@ -166,6 +166,53 @@ Variabel lingkungan opsional (dapat diatur di `.env`):
 
 ```bash
 .venv/bin/python -m unittest discover -s tests -v
-bash -n kirim_wa.sh
+bash -n kirim_wa.sh kirim_wa_rkh.sh
 node --check assets/dashboard.js assets/grafik.js assets/tabel_gambar.js assets/laporan.js assets/analisis.js
 ```
+
+## Notifikasi WhatsApp RKH & Realisasi WM (Google Sheets read-only)
+
+Modul `rkh_auth.py`, `rkh_wa.py`, `src/rkh_sheets.py`, `src/rkh_aturan.py`, dan `kirim_wa_rkh.sh` membaca langsung Google Sheet RKH & Realisasi WM tanpa mengubah kode Google Apps Script, lalu mengirim notifikasi lewat Hermes:
+
+- **Pengingat personal gabungan** (1 bubble per Asisten/PIC aktif di `Wilayah 1..n` dan `KPP`, mengikuti filter `rkhPersonal` di `~/.hermes/wa-routes.json`).
+- **Rekap pengingat (> 15.00 WIB)** untuk admin/verifikator, termasuk catatan PIC yang belum punya nomor WA di tab `Akses`.
+- **Rekap status RKH & Realisasi (`rekapWA`)** untuk admin/verifikator.
+- Lewati otomatis hari Minggu dan tab `Hari Libur`; pada Sabtu sore target RKH otomatis bergeser ke hari kerja berikutnya.
+
+### 1. Setup OAuth 2.0 Google Cloud (sekali saja)
+
+1. Buka Google Cloud Console → aktifkan **Google Sheets API**.
+2. Buka **OAuth consent screen** → pilih tipe akun Anda → **penting: ubah Publishing status ke `In production`** (jika dibiarkan `Testing`, Google mencabut `refresh_token` setiap 7 hari).
+3. Buat kredensial **OAuth client ID** tipe **Desktop app**, unduh JSON-nya, lalu simpan sebagai `data/google_oauth_client.json`.
+4. Isi `RKH_SHEETS` di `.env` (contoh `RKH_SHEETS=THIP:<ID1>,SNT:<ID2>` atau URL penuh Sheet).
+5. Jalankan login read-only (scope `spreadsheets.readonly`):
+   ```bash
+   .venv/bin/python rkh_auth.py login
+   .venv/bin/python rkh_auth.py cek
+   ```
+
+### 2. Uji coba aman sebelum live
+
+```bash
+.venv/bin/python rkh_wa.py pratinjau pengingat
+.venv/bin/python rkh_wa.py pratinjau rekap
+RKH_WA_DRY=1 bash kirim_wa_rkh.sh pengingat --slot 1500
+RKH_WA_OVERRIDE_NOMOR=628XXXXXXXXXX bash kirim_wa_rkh.sh pengingat --slot uji
+```
+
+### 3. Integrasi dengan `server-monitor` (`~/.hermes/wa-routes.json`)
+
+Jika file `~/.hermes/wa-routes.json` (dikelola dari tab **Hermes** di dashboard `server-monitor`) tersedia:
+- `kirim_wa.sh` otomatis menyaring penerima per PT (`wa_harian.py penerima <PT>`). Jika suatu PT tidak punya penerima aktif, pengiriman dan pembaruan `wa_state` dilewati.
+- `kirim_wa_rkh.sh` otomatis membaca penerima `rekap_status`, `pengingat_rekap`, serta konfigurasi `rkhPersonal` (`off` / `override` / `live`).
+- Jika `~/.hermes/wa-routes.json` belum ada, kedua script tetap memakai fallback `.env` (`WHATSAPP_ALLOWED_USERS` / `RKH_WA_REKAP`).
+
+Contoh cron WIB (jika dikelola manual, bukan lewat `server-monitor`):
+
+```
+0 15 * * 1-6 /path/ke/vps-tmat-netra/kirim_wa_rkh.sh pengingat --slot 1500 >> logs/rkh_wa.log 2>&1
+30 16 * * 1-6 /path/ke/vps-tmat-netra/kirim_wa_rkh.sh pengingat --slot 1630 >> logs/rkh_wa.log 2>&1
+15 17 * * 1-6 /path/ke/vps-tmat-netra/kirim_wa_rkh.sh rekap --slot 1715 >> logs/rkh_wa.log 2>&1
+0 8 * * 1-6 /path/ke/vps-tmat-netra/kirim_wa_rkh.sh rekap --slot 0800 >> logs/rkh_wa.log 2>&1
+```
+
